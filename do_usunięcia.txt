@@ -1,0 +1,27 @@
+.\nf_cli.exe run --model C:\Engines\nanoforge\weights\granite_weights\model.nfw --tok C:\Engines\nanoforge\weights\granite_weights\tokenizer.nft --ctx 1024 --prompt "int main() {" --tokens 64
+
+.\python.exe C:\Engines\nanoforge\tools\converter\fix_tokenizer.py --tok-dir C:\Engines\nanoforge\weights\granite_weights
+
+.\nf_cli.exe run `
+    --model C:\Engines\nanoforge\weights\granite_weights\model.nfw `
+    --tok   C:\Engines\nanoforge\weights\granite_weights\tokenizer.nft `
+    --ctx 1024 --tokens 64`
+    --prompt "int main() {"
+
+.\nf_cli.exe run `
+    --model C:\Engines\nanoforge\weights\gpt2large\model.nfw `
+    --tok   C:\Engines\nanoforge\weights\gpt2large\tokenizer.nft `
+    --ctx 1024 --tokens 64`
+    --prompt "int main() {"
+
+.\nf_cli.exe run `
+    --model C:\Engines\nanoforge\weights\granite350m\model.nfw `
+    --tok   C:\Engines\nanoforge\weights\granite350m\tokenizer.nft `
+    --ctx 1024 --tokens 64`
+    --prompt "int main() {"
+
+.\nf_cli.exe info `
+--model C:\Engines\nanoforge\weights\granite_weights\model.nfw
+
+and now, the moment you've all been waiting for we proudly present for your viewing pleasure:
+    22:00;28.06.2026 pierwszy działający test llm

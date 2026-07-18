@@ -1,0 +1,127 @@
+﻿{
+  "configurations": [
+    {
+      "name": "x64-Debug",
+      "generator": "Ninja",
+      "configurationType": "Debug",
+      "inheritEnvironments": [ "msvc_x64_x64" ],
+      "buildRoot": "${projectDir}\\out\\build\\${name}",
+      "installRoot": "${projectDir}\\out\\install\\${name}",
+      "cmakeCommandArgs": "",
+      "buildCommandArgs": "",
+      "ctestCommandArgs": "",
+      "variables": [
+        {
+          "name": "NF_BUILD_TESTS",
+          "value": "True",
+          "type": "BOOL"
+        }
+      ]
+    },
+    {
+      "name": "x64-Release",
+      "generator": "Ninja",
+      "configurationType": "Release",
+      "buildRoot": "${projectDir}\\out\\build\\${name}",
+      "installRoot": "${projectDir}\\out\\install\\${name}",
+      "cmakeCommandArgs": "",
+      "buildCommandArgs": "",
+      "ctestCommandArgs": "",
+      "inheritEnvironments": [ "msvc_x64_x64" ]
+    },
+    {
+      "name": "x64-Release-SYCL",
+      "generator": "Ninja",
+      "configurationType": "Release",
+      "buildRoot": "${projectDir}\\out\\build\\${name}",
+      "installRoot": "${projectDir}\\out\\install\\${name}",
+      "cmakeCommandArgs": "",
+      "buildCommandArgs": "",
+      "ctestCommandArgs": "",
+      "inheritEnvironments": [ "msvc_x64_x64" ],
+      "environmentVariables": {
+        "INCLUDE": "C:\\PROGRA~2\\Intel\\oneAPI\\compiler\\2026.0\\include;%INCLUDE%",
+        "LIB": "C:\\PROGRA~2\\Intel\\oneAPI\\compiler\\2026.0\\lib;%LIB%",
+        "PATH": "C:\\PROGRA~2\\Intel\\oneAPI\\compiler\\2026.0\\bin;%PATH%"
+      },
+      "variables": [
+        {
+          "name": "CMAKE_C_COMPILER",
+          "value": "C:/PROGRA~2/Intel/oneAPI/compiler/2026.0/bin/icx.exe",
+          "type": "FILEPATH"
+        },
+        {
+          "name": "CMAKE_CXX_COMPILER",
+          "value": "C:/Program Files (x86)/Intel/oneAPI/compiler/2026.0/bin/icx.exe",
+          "type": "STRING"
+        },
+        {
+          "name": "IntelSYCL_DIR",
+          "value": "C:/PROGRA~2/Intel/oneAPI/compiler/2026.0/lib/cmake/IntelSYCL",
+          "type": "PATH"
+        },
+        {
+          "name": "NF_USE_SYCL",
+          "value": "True",
+          "type": "BOOL"
+        },
+        {
+          "name": "CMAKE_MAKE_PROGRAM",
+          "value": "C:/Program Files/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe",
+          "type": "FILEPATH"
+        }
+      ]
+    },
+    {
+      "name": "x64-Release-OpenCL",
+      "generator": "Ninja",
+      "configurationType": "Release",
+      "buildRoot": "${projectDir}\\out\\build\\${name}",
+      "installRoot": "${projectDir}\\out\\install\\${name}",
+      "cmakeCommandArgs": "",
+      "buildCommandArgs": "",
+      "ctestCommandArgs": "",
+      "inheritEnvironments": [ "msvc_x64_x64" ],
+      "variables": [
+        {
+          "name": "NF_USE_OPENCL",
+          "value": "True",
+          "type": "BOOL"
+        },
+        {
+          "name": "OpenCL_INCLUDE_DIR",
+          "value": "C:/Program Files (x86)/Intel/oneAPI/compiler/2026.0/include",
+          "type": "PATH"
+        },
+        {
+          "name": "OpenCL_LIBRARY",
+          "value": "C:/Program Files (x86)/Intel/oneAPI/compiler/2026.0/lib/OpenCL.lib",
+          "type": "FILEPATH"
+        }
+      ]
+    },
+    {
+      "name": "x64-Release-AVX2",
+      "generator": "Ninja",
+      "configurationType": "Release",
+      "buildRoot": "${projectDir}\\out\\build\\${name}",
+      "installRoot": "${projectDir}\\out\\install\\${name}",
+      "cmakeCommandArgs": "",
+      "buildCommandArgs": "",
+      "ctestCommandArgs": "",
+      "inheritEnvironments": [ "msvc_x64_x64" ],
+      "variables": [
+        {
+          "name": "NF_BUILD_TOOLS",
+          "value": "True",
+          "type": "BOOL"
+        },
+        {
+          "name": "NF_USE_AVX2",
+          "value": "True",
+          "type": "BOOL"
+        }
+      ]
+    }
+  ]
+}
