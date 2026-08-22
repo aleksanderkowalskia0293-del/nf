@@ -246,9 +246,10 @@ if(NF_BUILD_TESTS)
     add_executable(test_model    tests/test_model.cpp)
     add_executable(test_api      tests/test_api.cpp)
     add_executable(test_tokenizer tests/test_tokenizer.cpp)
+    add_executable(test_tokenizer_fixes tests/test_tokenizer_fixes.cpp)
 
     foreach(tgt
-        test_tensor test_ops test_model test_api test_tokenizer)
+        test_tensor test_ops test_model test_api test_tokenizer test_tokenizer_fixes)
         target_include_directories(${tgt} PRIVATE ${NF_INCLUDE_DIRS})
         target_link_libraries(${tgt} PRIVATE nanoforge_static Threads::Threads)
         add_test(NAME ${tgt} COMMAND ${tgt})
