@@ -67,7 +67,7 @@ if(MSVC)
     # AVX2 support (anything older than ~2013 Intel Haswell / AMD Excavator).
     # If you need to support pre-AVX2 CPUs, build a second binary with
     # /arch:AVX (or no /arch flag) and ship both, selecting at install time.
-    add_compile_options(/W3 /fp:fast /openmp)
+    add_compile_options(/W3 /openmp) # /fp:fast
     add_compile_definitions(_USE_MATH_DEFINES)
     if(NOT NF_USE_ONEMKL)
         if(NF_TARGET_ARCH STREQUAL "AVX2")
