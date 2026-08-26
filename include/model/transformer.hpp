@@ -18,6 +18,7 @@
 #include "weights.hpp"
 #include "tensor.hpp"
 #include "ops.hpp"
+#include "compute.hpp"
 #include "attention.hpp"
 #include "feedforward.hpp"
 #include "transformer_block.hpp"
@@ -55,7 +56,11 @@ inline int sample(Tensor& logits, float temperature, float top_p, int top_k,
     // Temperature scaling
     for (int i = 0; i < n; ++i) p[i] /= temperature;
 
-    // Softmax into probability space
+    // Softmax into probability space. Deliberately CPU (ops::, not
+    // compute::) even when a GPU backend is active: this is a single
+    // [vocab_size] vector, run once per generated token, already back on
+    // host after the LM-head matmul above — round-tripping it to device and
+    // back would add transfer overhead with no parallelism win at this size.
     ops::softmax_inplace(logits);
 
     // Top-k: zero out everything outside the k highest-probability tokens
@@ -197,10 +202,12 @@ public:
         if (cfg.pos_embedding == PosEmbedding::SINUSOIDAL) {
             ops::add_sinusoidal_pe(x, pos_offset);
         } else if (cfg.pos_embedding == PosEmbedding::LEARNED && pos_embed_w) {
-            int safe_pos = std::min(pos_offset, cfg.max_seq_len - T);
-            if (safe_pos < 0) safe_pos = 0;
+            if (pos_offset + T > cfg.max_seq_len) {
+                throw std::runtime_error("TransformerModel::forward: learned positional embeddings exceed max_seq_len");
+            }
+            int safe_pos = (pos_offset < 0) ? 0 : pos_offset;
             Tensor pe = pos_embed_w->row_slice(safe_pos, T);
-            ops::add_inplace(x, pe);
+            compute::add_inplace(x, pe);
         }
         // PosEmbedding::ROTARY: nothing to add here; RoPE runs in AttentionBlock
 
@@ -222,13 +229,21 @@ public:
         // 4. Final layer normalisation
         Tensor normed = like(x);
         if (cfg.use_rms_norm)
-            ops::rms_norm(x, *ln_final_w, normed, cfg.layer_norm_eps);
+            ops::rms_norm(x, *ln_final_w, normed, cfg.layer_norm_eps);  // no IBackend equivalent
         else
-            ops::layer_norm(x, *ln_final_w, *ln_final_b, normed, cfg.layer_norm_eps);
+            compute::layer_norm(x, *ln_final_w, *ln_final_b, normed, cfg.layer_norm_eps);
 
         // 5. LM head: last token row  [1, d_model] × W^T → [1, vocab_size]
+        // Single-row matmul run once per generated token — small enough that
+        // the host<->device transfer cost of routing it to GPU (each
+        // compute:: call does its own independent transfer; see
+        // sycl_backend.hpp's per-op residency limitation) may outweigh the
+        // benefit versus just running it on CPU. Routed anyway for
+        // consistency now that a GPU backend, once selected, drives the
+        // whole forward pass; revisit if profiling shows this specific call
+        // is a bottleneck.
         Tensor last   = normed.row_slice(T - 1, 1);
-        Tensor logits = ops::matmul(last, ops::transpose_last2(*lm_head_w));
+        Tensor logits = compute::matmul(last, ops::transpose_last2(*lm_head_w));
 
         // MuP logits scaling (IBM Granite 4.0+): divide AFTER the LM head
         // matmul, matching modeling_granitemoehybrid.py's

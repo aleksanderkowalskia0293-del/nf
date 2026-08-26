@@ -16,6 +16,7 @@
 // =============================================================================
 #include "tensor.hpp"
 #include "ops.hpp"
+#include "compute.hpp"
 #include "config.hpp"
 #include "weights.hpp"
 #include <string>
@@ -46,25 +47,29 @@ public:
     // x: [T, d_model]  -> [T, d_model]
     Tensor forward(Tensor const& x) const {
         // h = x @ W1^T  + b1    [T, d_ff]
-        Tensor h = ops::matmul(x, ops::transpose_last2(*W1));
+        // GEMM routes to GPU when active; transpose and bias-add have no
+        // IBackend equivalent and stay on CPU either way.
+        Tensor h = compute::matmul(x, ops::transpose_last2(*W1));
         if (b1) ops::add_bias_inplace(h, *b1);
 
         if (gated) {
-            // gate path for SwiGLU
-            Tensor g = ops::matmul(x, ops::transpose_last2(*Wg));
+            // gate path for SwiGLU — silu_inplace/multiply_inplace have no
+            // IBackend equivalent, always CPU.
+            Tensor g = compute::matmul(x, ops::transpose_last2(*Wg));
             ops::silu_inplace(g);        // sigmoid-gated linear unit
             ops::multiply_inplace(h, g); // element-wise gate
         } else {
-            // Standard activation
+            // Standard activation. Only GELU has an IBackend method;
+            // SiLU/ReLU stay CPU regardless of active backend.
             switch (act) {
-                case Activation::GELU: ops::gelu_inplace(h); break;
+                case Activation::GELU: compute::gelu_inplace(h); break;
                 case Activation::SILU: ops::silu_inplace(h); break;
                 case Activation::RELU: ops::relu_inplace(h); break;
             }
         }
 
         // out = h @ W2^T + b2   [T, d_model]
-        Tensor out = ops::matmul(h, ops::transpose_last2(*W2));
+        Tensor out = compute::matmul(h, ops::transpose_last2(*W2));
         if (b2) ops::add_bias_inplace(out, *b2);
         return out;
     }

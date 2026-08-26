@@ -6,6 +6,7 @@
 // =============================================================================
 #include "tensor.hpp"
 #include "ops.hpp"
+#include "compute.hpp"
 #include "config.hpp"
 #include "weights.hpp"
 #include "rope.hpp"
@@ -59,6 +60,7 @@ public:
     int   d_head{};
     int   d_kv{};          // n_kv_heads * d_head
     bool  use_rope{false};
+    bool  use_causal_mask{true};
     float rope_theta{10000.f};
     float attention_multiplier{0.0f};  // MuP override (IBM Granite 4.0+); 0.0 = "unset"
 
@@ -80,6 +82,7 @@ public:
         if (wm.has(prefix + ".o_proj.bias")) bo = &wm.get(prefix + ".o_proj.bias");
 
         use_rope   = (cfg.pos_embedding == PosEmbedding::ROTARY);
+        use_causal_mask = cfg.use_causal_mask;
         rope_theta = cfg.rope_theta;
         attention_multiplier = cfg.attention_multiplier;
 
@@ -100,10 +103,15 @@ public:
 
         // --- Projections ---------------------------------------------------
         // Q: [T, d_model]   K,V: [T, d_kv]
-        Tensor Q = ops::matmul(x, ops::transpose_last2(*Wq)); // x*Wq^T
-        Tensor K = ops::matmul(x, ops::transpose_last2(*Wk));
-        Tensor V = ops::matmul(x, ops::transpose_last2(*Wv));
+        // GEMM itself routes to the GPU backend when one is active (see
+        // compute::matmul); the transpose stays on CPU (IBackend has no
+        // transpose op), so there's still a small CPU step here even in the
+        // GPU case.
+        Tensor Q = compute::matmul(x, ops::transpose_last2(*Wq)); // x*Wq^T
+        Tensor K = compute::matmul(x, ops::transpose_last2(*Wk));
+        Tensor V = compute::matmul(x, ops::transpose_last2(*Wv));
 
+        // add_bias_inplace has no IBackend equivalent — always CPU.
         if (bq) ops::add_bias_inplace(Q, *bq);
         if (bk) ops::add_bias_inplace(K, *bk);
         if (bv) ops::add_bias_inplace(V, *bv);
@@ -156,10 +164,15 @@ public:
         }
 
         // --- Scaled dot-product attention ----------------------------------
-        // Only apply causal mask when not using KV cache or when T > 1
-        bool causal = (kv_cache == nullptr) || (T > 1);
-        // When KV cache used with T==1: new token attends all past → no mask needed
-        if (kv_cache && T == 1) causal = false;
+        bool causal = use_causal_mask;
+        if (causal) {
+            // Causal mask is only meaningful for autoregressive decoding.
+            // When using KV cache with T==1, the new token should attend to all past tokens,
+            // so no mask is applied in that single-token decode case.
+            if (kv_cache && T == 1) causal = false;
+            else if (kv_cache == nullptr || T > 1) causal = true;
+            else causal = false;
+        }
 
         Tensor attn_out = sdp_heads(Qr, Kr_exp, Vr_exp, T, ctx_len, causal);
 
@@ -168,7 +181,7 @@ public:
         merge_heads(attn_out, merged, T, n_heads, d_head);
 
         // --- Output projection ---------------------------------------------
-        Tensor out = ops::matmul(merged, ops::transpose_last2(*Wo));
+        Tensor out = compute::matmul(merged, ops::transpose_last2(*Wo));
         if (bo) ops::add_bias_inplace(out, *bo);
         return out;
     }
@@ -221,34 +234,49 @@ private:
                      : 1.f / std::sqrt((float)d_h);
         Tensor out({n_h, T, d_h});
 
-        ops::parallel_for(n_h, [&](int64_t h0, int64_t h1) {
-            for (int64_t h = h0; h < h1; ++h) {
-                Tensor Qh = Tensor::from_ptr(
-                    const_cast<float*>(Q.data_ptr()) + h * T * d_h, {T, d_h});
-                Tensor Kh = Tensor::from_ptr(
-                    const_cast<float*>(K.data_ptr()) + h * ctx_len * d_h, {ctx_len, d_h});
-                Tensor Vh = Tensor::from_ptr(
-                    const_cast<float*>(V.data_ptr()) + h * ctx_len * d_h, {ctx_len, d_h});
+        auto per_head = [&](int64_t h) {
+            Tensor Qh = Tensor::from_ptr(
+                const_cast<float*>(Q.data_ptr()) + h * T * d_h, {T, d_h});
+            Tensor Kh = Tensor::from_ptr(
+                const_cast<float*>(K.data_ptr()) + h * ctx_len * d_h, {ctx_len, d_h});
+            Tensor Vh = Tensor::from_ptr(
+                const_cast<float*>(V.data_ptr()) + h * ctx_len * d_h, {ctx_len, d_h});
 
-                Tensor Kht = ops::transpose_last2(Kh);     // [d_h, ctx_len]
-                Tensor scores({T, ctx_len});
-                ops::gemm(Qh, Kht, scores, scale, 0.f, false, false);
+            Tensor Kht = ops::transpose_last2(Kh);     // [d_h, ctx_len] — CPU (no IBackend transpose)
+            Tensor scores({T, ctx_len});
+            compute::gemm(Qh, Kht, scores, scale, 0.f, false, false);
 
-                if (causal) {
-                    // Causal mask: query at pos p can only attend to k <= p
-                    // With KV cache, past_offset shifts things
-                    float* ps = scores.data_ptr();
-                    int past = ctx_len - T;
-                    for (int qi = 0; qi < T; ++qi)
-                        for (int ki = qi + past + 1; ki < ctx_len; ++ki)
-                            ps[qi * ctx_len + ki] = -1e30f;
-                }
-
-                ops::softmax_inplace(scores);
-                Tensor outh = Tensor::from_ptr(out.data_ptr() + h * T * d_h, {T, d_h});
-                ops::gemm(scores, Vh, outh, 1.f, 0.f, false, false);
+            if (causal) {
+                // Causal mask: query at pos p can only attend to k <= p
+                // With KV cache, past_offset shifts things
+                float* ps = scores.data_ptr();
+                int past = ctx_len - T;
+                for (int qi = 0; qi < T; ++qi)
+                    for (int ki = qi + past + 1; ki < ctx_len; ++ki)
+                        ps[qi * ctx_len + ki] = -1e30f;
             }
-        });
+
+            compute::softmax_inplace(scores);
+            Tensor outh = Tensor::from_ptr(out.data_ptr() + h * T * d_h, {T, d_h});
+            compute::gemm(scores, Vh, outh, 1.f, 0.f, false, false);
+        };
+
+        if (compute::gpu_active()) {
+            // GPU backends (sycl_backend.hpp / OpenCLBackend's dispatch_*)
+            // use a single command queue / SYCL queue with no internal
+            // locking. Calling compute::gemm/softmax_inplace concurrently
+            // from multiple CPU threads (as ops::parallel_for would do)
+            // races on that queue. Since the actual math work is offloaded
+            // to the GPU here anyway, running the per-head loop
+            // sequentially on the calling thread is the correct tradeoff —
+            // losing CPU-side head parallelism is expected once the GEMMs
+            // themselves are no longer running on CPU.
+            for (int64_t h = 0; h < n_h; ++h) per_head(h);
+        } else {
+            ops::parallel_for(n_h, [&](int64_t h0, int64_t h1) {
+                for (int64_t h = h0; h < h1; ++h) per_head(h);
+            });
+        }
         return out;
     }
 

@@ -38,11 +38,13 @@
       "cmakeCommandArgs": "",
       "buildCommandArgs": "",
       "ctestCommandArgs": "",
-      "inheritEnvironments": [ "msvc_x64_x64" ],
+      "inheritEnvironments": [ "clang_cl_x64_x64" ],
       "environmentVariables": {
         "INCLUDE": "C:\\PROGRA~2\\Intel\\oneAPI\\compiler\\2026.0\\include;%INCLUDE%",
         "LIB": "C:\\PROGRA~2\\Intel\\oneAPI\\compiler\\2026.0\\lib;%LIB%",
-        "PATH": "C:\\PROGRA~2\\Intel\\oneAPI\\compiler\\2026.0\\bin;%PATH%"
+        "PATH": "C:\\PROGRA~2\\Intel\\oneAPI\\compiler\\2026.0\\bin;%PATH%",
+        "TMP": "C:\\ProgramData\\oneapi-temp",
+        "TEMP": "C:\\ProgramData\\oneapi-temp"
       },
       "variables": [
         {
@@ -52,7 +54,7 @@
         },
         {
           "name": "CMAKE_CXX_COMPILER",
-          "value": "C:/Program Files (x86)/Intel/oneAPI/compiler/2026.0/bin/icx.exe",
+          "value": "C:/PROGRA~2/Intel/oneAPI/compiler/2026.0/bin/icx-cl.exe",
           "type": "STRING"
         },
         {
@@ -69,6 +71,16 @@
           "name": "CMAKE_MAKE_PROGRAM",
           "value": "C:/Program Files/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe",
           "type": "FILEPATH"
+        },
+        {
+          "name": "CMAKE_EXE_LINKER_FLAGS",
+          "value": "/link /LIBPATH:\"C:/PROGRA~2/Intel/oneAPI/compiler/2026.0/lib\"",
+          "type": "STRING"
+        },
+        {
+          "name": "CMAKE_SHARED_LINKER_FLAGS",
+          "value": "/link /LIBPATH:\"C:/PROGRA~2/Intel/oneAPI/compiler/2026.0/lib\"",
+          "type": "STRING"
         }
       ]
     },
@@ -90,7 +102,7 @@
         },
         {
           "name": "OpenCL_INCLUDE_DIR",
-          "value": "C:/Program Files (x86)/Intel/oneAPI/compiler/2026.0/include",
+          "value": "C:/Program Files (x86)/Intel/oneAPI/compiler/2026.0/include/",
           "type": "PATH"
         },
         {

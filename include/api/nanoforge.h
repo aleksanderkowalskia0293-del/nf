@@ -184,6 +184,16 @@ typedef enum NfBackend {
 NF_API NfStatus nf_set_backend(NfBackend backend);
 NF_API const char* nf_backend_info(void);
 
+// Returns a per-op breakdown of what actually runs on the active backend's
+// device vs. falling back to CPU — e.g. for OpenCL, gemm/softmax may run on
+// GPU while layer_norm/gelu still run on CPU (no kernel implemented yet for
+// those). This is a multi-line string; each line after the first describes
+// one op. For the CPU backend this just reports the active SIMD GEMM
+// kernel (same info as nf_simd_kernel_info(), included here for symmetry
+// with the GPU backends). Complements nf_backend_info(), which only
+// reports the device name/init status, not per-op dispatch.
+NF_API const char* nf_backend_capabilities(void);
+
 // Returns which SIMD GEMM kernel is active for matrix multiplication:
 // e.g. "AVX2+FMA (hand-written 8-wide micro-kernel)",
 //      "AVX1 (hand-written 8-wide micro-kernel, no FMA — e.g. Ivy Bridge/Sandy Bridge)",

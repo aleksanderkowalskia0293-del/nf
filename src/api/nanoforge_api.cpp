@@ -13,11 +13,15 @@
 #include "../../include/backend/backend.hpp"
 #include "../../include/backend/simd_gemm.hpp"
 
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <cstring>
 #include <stdexcept>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -435,6 +439,12 @@ NF_API const char* nf_backend_info(void) {
     return s.c_str();
 }
 
+NF_API const char* nf_backend_capabilities(void) {
+    static std::string s;
+    s = nf::backend::active_backend().capabilities();
+    return s.c_str();
+}
+
 NF_API const char* nf_simd_kernel_info(void) {
     return nf::simd::active_kernel_name();
 }
@@ -454,7 +464,7 @@ NF_API const char* nf_status_str(NfStatus s) {
     }
 }
 
-NF_API const char* nf_version(void) { return "NanoForge 1.0.0"; }
+NF_API const char* nf_version(void) { return "NanoForge 1.1.0"; }
 
 NF_API const char* nf_model_summary(NfModel h) {
     if (!h || !h->ready()) return "(no model loaded)";

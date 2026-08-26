@@ -191,6 +191,25 @@ void test_generate_eos_stops() {
     CHECK(result.tokens_generated <= gc.max_new_tokens);
 }
 
+void test_learned_pe_rejects_overflow() {
+    auto cfg = make_test_cfg();
+    cfg.pos_embedding = PosEmbedding::LEARNED;
+    cfg.max_seq_len = 2;
+
+    TransformerModel m;
+    m.init(cfg);
+    m.wm = WeightMap::random_init(cfg);
+    m.bind_weights();
+
+    bool threw = false;
+    try {
+        (void)m.forward({1, 2, 3}, false);
+    } catch (...) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
 void test_reset_context() {
     TransformerModel m = make_model();
     m.forward({1, 2, 3}, true);
@@ -241,6 +260,70 @@ void test_model_presets() {
     std::cout << "  " << medium.summary() << "\n";
 }
 
+#if defined(NF_USE_SYCL) || defined(NF_USE_OPENCL)
+// ---------------------------------------------------------------------------
+// GPU routing tests — only built when a GPU backend is compiled in. Verifies
+// (a) forward() actually takes the compute::* GPU path when a non-CPU
+// backend is active rather than silently staying on CPU, and (b) the GPU
+// path produces numerically equivalent output to the CPU path, since
+// nf::compute's whole premise is that routing must be behavior-preserving.
+void test_gpu_routing_matches_cpu() {
+    auto cfg = make_test_cfg();
+    std::vector<int> ids = {1, 5, 10, 15, 20};
+
+    // CPU reference: default-constructed BackendRegistry starts on CpuBackend.
+    nf::backend::BackendRegistry::instance().set_cpu();
+    CHECK(!compute::gpu_active());
+    TransformerModel m_cpu;
+    m_cpu.init(cfg);
+    m_cpu.wm = WeightMap::random_init(cfg);
+    m_cpu.bind_weights();
+    Tensor logits_cpu = m_cpu.forward(ids, false);
+
+    // GPU path: same weights (WeightMap::random_init uses a fixed seed —
+    // verify that assumption holds, otherwise this comparison is meaningless).
+    bool got_gpu = nf::backend::BackendRegistry::instance().try_sycl()
+                || nf::backend::BackendRegistry::instance().try_opencl();
+    if (!got_gpu) {
+        std::cout << "  (no SYCL/OpenCL device available in this environment — "
+                     "skipping GPU-vs-CPU comparison)\n";
+        nf::backend::BackendRegistry::instance().set_cpu();
+        return;
+    }
+    CHECK(compute::gpu_active());
+
+    TransformerModel m_gpu;
+    m_gpu.init(cfg);
+    m_gpu.wm = WeightMap::random_init(cfg);
+    m_gpu.bind_weights();
+    Tensor logits_gpu = m_gpu.forward(ids, false);
+
+    nf::backend::BackendRegistry::instance().set_cpu();  // restore for other tests
+
+    CHECK(logits_cpu.numel() == logits_gpu.numel());
+    float max_diff = 0.f;
+    float const* a = logits_cpu.data_ptr();
+    float const* b = logits_gpu.data_ptr();
+    for (int64_t i = 0; i < logits_cpu.numel(); ++i)
+        max_diff = std::max(max_diff, std::fabs(a[i] - b[i]));
+    // Loose tolerance: GPU kernels (SYCL/OpenCL) may accumulate in a
+    // different order than the CPU SIMD path, so bit-exactness isn't
+    // expected — but a real routing bug (e.g. wrong kernel args, uninitialised
+    // buffers) would show up as a large, not marginal, discrepancy.
+    CHECK(max_diff < 1e-2f);
+    std::cout << "  GPU vs CPU forward max_diff = " << max_diff << "\n";
+}
+
+void test_gpu_routing_falls_back_on_cpu_backend() {
+    // Explicitly on CpuBackend: compute:: calls must be indistinguishable
+    // from calling ops:: directly (this is the "only routes when non-CPU"
+    // requirement) — checked here via gpu_active() rather than output
+    // comparison, since output would be identical either way by construction.
+    nf::backend::BackendRegistry::instance().set_cpu();
+    CHECK(!compute::gpu_active());
+}
+#endif // NF_USE_SYCL || NF_USE_OPENCL
+
 // ---------------------------------------------------------------------------
 int main() {
     std::cout << "=== NanoForge Model Tests ===\n";
@@ -254,9 +337,15 @@ int main() {
     test_kvcache_incremental_equals_full();
     test_generate_returns_tokens();
     test_generate_eos_stops();
+    test_learned_pe_rejects_overflow();
     test_reset_context();
     test_weights_save_load(get_tmp_dir());
     test_model_presets();
+
+#if defined(NF_USE_SYCL) || defined(NF_USE_OPENCL)
+    test_gpu_routing_falls_back_on_cpu_backend();
+    test_gpu_routing_matches_cpu();
+#endif
 
     std::cout << "Results: " << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail > 0 ? 1 : 0;
