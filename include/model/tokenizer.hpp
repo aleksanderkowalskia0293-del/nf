@@ -45,6 +45,7 @@
 #include <sstream>
 #include <functional>
 #include <array>
+#include <cstring>
 
 namespace nf {
 
@@ -115,6 +116,278 @@ namespace nf {
 
     } // namespace bpe_byte_escape
 
+    // ---------------------------------------------------------------------------
+    // GPT-2 regex pre-tokenizer
+    // ---------------------------------------------------------------------------
+    // Before byte-level BPE ever runs, GPT-2 (and every tiktoken-derived
+    // vocabulary descended from it) first splits the input into chunks using
+    // the pattern:
+    //
+    //   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+    //
+    // BPE merges are then applied independently within each chunk -- merges
+    // never cross a chunk boundary. Skipping this step doesn't break vocab
+    // lookup (byte-escaping already handles that), but it silently produces
+    // a different token stream than the reference tokenizer: e.g. "Hello,
+    // world" and "Hello,  world" (two spaces) will merge differently, and
+    // punctuation runs attach to the wrong side of a word, because nothing
+    // stops a merge from spanning a word/punctuation/whitespace boundary.
+    //
+    // `\p{L}` / `\p{N}` require actual Unicode letter/number classification,
+    // which std::regex (byte-oriented, no Unicode property escapes) cannot
+    // express -- so this is a small hand-rolled UTF-8-aware scanner, which
+    // is also how tiktoken/HF implement this internally (not a generic
+    // regex engine).
+    namespace gpt2_pretokenize {
+
+        // Decode one UTF-8 codepoint starting at s[i]. Returns the codepoint
+        // and advances `len` to the number of bytes consumed. Malformed
+        // sequences are treated as a single raw byte (fail-safe passthrough,
+        // matching unescape_bytes()'s philosophy elsewhere in this file).
+        inline int decode_utf8(std::string const& s, size_t i, int& len) {
+            unsigned char c0 = (unsigned char)s[i];
+            if (c0 < 0x80) { len = 1; return c0; }
+            if ((c0 & 0xE0) == 0xC0 && i + 1 < s.size()) {
+                len = 2;
+                return ((c0 & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F);
+            }
+            if ((c0 & 0xF0) == 0xE0 && i + 2 < s.size()) {
+                len = 3;
+                return ((c0 & 0x0F) << 12) | (((unsigned char)s[i + 1] & 0x3F) << 6)
+                     | ((unsigned char)s[i + 2] & 0x3F);
+            }
+            if ((c0 & 0xF8) == 0xF0 && i + 3 < s.size()) {
+                len = 4;
+                return ((c0 & 0x07) << 18) | (((unsigned char)s[i + 1] & 0x3F) << 12)
+                     | (((unsigned char)s[i + 2] & 0x3F) << 6) | ((unsigned char)s[i + 3] & 0x3F);
+            }
+            len = 1;
+            return c0;
+        }
+
+        // Minimal approximation of Unicode \p{L} (letter) categories:
+        // ASCII letters plus the common multi-script letter ranges. This
+        // covers Latin-1 Supplement, Latin Extended, Greek, Cyrillic, Hebrew,
+        // Arabic, and the CJK/Hiragana/Katakana/Hangul blocks likely to
+        // appear in real prompts. Not a full Unicode database, but far more
+        // correct than byte-level ASCII-only classification.
+        inline bool is_letter(int cp) {
+            if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
+            if (cp < 0x80) return false; // other ASCII: digits/punct handled elsewhere
+            if (cp >= 0x00C0 && cp <= 0x02AF) return true; // Latin-1 Supp. + Latin Extended A/B
+            if (cp >= 0x0370 && cp <= 0x03FF) return true; // Greek
+            if (cp >= 0x0400 && cp <= 0x04FF) return true; // Cyrillic
+            if (cp >= 0x0590 && cp <= 0x05FF) return true; // Hebrew
+            if (cp >= 0x0600 && cp <= 0x06FF) return true; // Arabic
+            if (cp >= 0x3040 && cp <= 0x30FF) return true; // Hiragana + Katakana
+            if (cp >= 0x3400 && cp <= 0x9FFF) return true; // CJK unified + extension A
+            if (cp >= 0xAC00 && cp <= 0xD7A3) return true; // Hangul syllables
+            return false;
+        }
+
+        // Approximation of Unicode \p{N} (number).
+        inline bool is_number(int cp) {
+            if (cp >= '0' && cp <= '9') return true;
+            if (cp >= 0x0660 && cp <= 0x0669) return true; // Arabic-Indic digits
+            if (cp >= 0xFF10 && cp <= 0xFF19) return true; // fullwidth digits
+            return false;
+        }
+
+        inline bool is_space(int cp) {
+            return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f';
+        }
+
+        // Split `text` into chunks following the GPT-2 pattern's precedence
+        // order: contractions, then " ?letters+", " ?digits+",
+        // " ?punct-run+", then whitespace (with the "\s+(?!\S)" vs "\s+"
+        // distinction: a run of whitespace not followed by a non-space
+        // character keeps its last space attached to itself rather than to
+        // the next word).
+        inline std::vector<std::string> split(std::string const& text) {
+            std::vector<std::string> chunks;
+            size_t n = text.size();
+            size_t i = 0;
+
+            // Contractions checked literally (case-sensitive, as GPT-2 does)
+            // at the current position before falling through to the
+            // general-category rules.
+            static const char* contractions[] = { "'s", "'t", "'re", "'ve", "'m", "'ll", "'d" };
+
+            while (i < n) {
+                // 1) Literal contraction match.
+                bool matched_contraction = false;
+                for (const char* c : contractions) {
+                    size_t clen = std::strlen(c);
+                    if (i + clen <= n && text.compare(i, clen, c) == 0) {
+                        chunks.push_back(text.substr(i, clen));
+                        i += clen;
+                        matched_contraction = true;
+                        break;
+                    }
+                }
+                if (matched_contraction) continue;
+
+                int len = 0;
+                int cp = decode_utf8(text, i, len);
+
+                // 2) " ?\p{L}+" -- optional leading space, then a run of letters.
+                if (cp == ' ' && i + len < n) {
+                    int len2 = 0;
+                    int cp2 = decode_utf8(text, i + len, len2);
+                    if (is_letter(cp2)) {
+                        size_t start = i;
+                        size_t j = i + len;
+                        while (j < n) {
+                            int l = 0; int c = decode_utf8(text, j, l);
+                            if (!is_letter(c)) break;
+                            j += l;
+                        }
+                        chunks.push_back(text.substr(start, j - start));
+                        i = j;
+                        continue;
+                    }
+                    if (is_number(cp2)) {
+                        size_t start = i;
+                        size_t j = i + len;
+                        while (j < n) {
+                            int l = 0; int c = decode_utf8(text, j, l);
+                            if (!is_number(c)) break;
+                            j += l;
+                        }
+                        chunks.push_back(text.substr(start, j - start));
+                        i = j;
+                        continue;
+                    }
+                    if (!is_space(cp2)) {
+                        // " ?[^\s\p{L}\p{N}]+" -- leading space + punctuation run.
+                        size_t start = i;
+                        size_t j = i + len;
+                        while (j < n) {
+                            int l = 0; int c = decode_utf8(text, j, l);
+                            if (is_space(c) || is_letter(c) || is_number(c)) break;
+                            j += l;
+                        }
+                        chunks.push_back(text.substr(start, j - start));
+                        i = j;
+                        continue;
+                    }
+                }
+
+                if (is_letter(cp)) {
+                    size_t start = i;
+                    size_t j = i + len;
+                    while (j < n) {
+                        int l = 0; int c = decode_utf8(text, j, l);
+                        if (!is_letter(c)) break;
+                        j += l;
+                    }
+                    chunks.push_back(text.substr(start, j - start));
+                    i = j;
+                    continue;
+                }
+
+                if (is_number(cp)) {
+                    size_t start = i;
+                    size_t j = i + len;
+                    while (j < n) {
+                        int l = 0; int c = decode_utf8(text, j, l);
+                        if (!is_number(c)) break;
+                        j += l;
+                    }
+                    chunks.push_back(text.substr(start, j - start));
+                    i = j;
+                    continue;
+                }
+
+                if (!is_space(cp)) {
+                    // "[^\s\p{L}\p{N}]+" -- punctuation/symbol run with no
+                    // leading space (letter/number cases above have already
+                    // been ruled out by this point, so `cp` here is
+                    // necessarily punctuation).
+                    size_t start = i;
+                    size_t j = i + len;
+                    while (j < n) {
+                        int l = 0; int c = decode_utf8(text, j, l);
+                        if (is_space(c) || is_letter(c) || is_number(c)) break;
+                        j += l;
+                    }
+                    chunks.push_back(text.substr(start, j - start));
+                    i = j;
+                    continue;
+                }
+
+                {
+                    // is_space(cp) at this point (only remaining case).
+                    // "\s+(?!\S)" vs "\s+": consume a whitespace run, but if
+                    // it's followed by more (non-space) text, leave the last
+                    // space behind to start the next chunk -- this is what
+                    // makes " ?\p{L}+" able to pick up a leading space on
+                    // the following word instead of it being swallowed here.
+                    size_t start = i;
+                    size_t j = i + len;
+                    while (j < n) {
+                        int l = 0; int c = decode_utf8(text, j, l);
+                        if (!is_space(c)) break;
+                        j += l;
+                    }
+                    bool followed_by_more = (j < n);
+                    if (followed_by_more) {
+                        // "\s+(?!\S)" only matches a whitespace run that is
+                        // NOT followed by non-space text; since this run IS
+                        // followed by more text, the regex instead falls
+                        // through to plain "\s+" matching everything except
+                        // its last codepoint -- that last codepoint is left
+                        // behind to become a leading " ?" for the next
+                        // chunk (e.g. " ?\p{L}+"). Find where the last
+                        // codepoint of [start, j) begins.
+                        size_t last_cp_start = start;
+                        size_t k = start;
+                        while (k < j) {
+                            last_cp_start = k;
+                            int l = 0; decode_utf8(text, k, l);
+                            k += l;
+                        }
+                        if (last_cp_start > start) {
+                            // Run has more than one codepoint: emit
+                            // everything before the last one as its own
+                            // chunk, then continue the loop with `i` at the
+                            // last codepoint (single-space run, always
+                            // makes progress next iteration).
+                            chunks.push_back(text.substr(start, last_cp_start - start));
+                            i = last_cp_start;
+                        } else {
+                            // Run is exactly one codepoint wide and is
+                            // followed by more text: nothing to peel off
+                            // ahead of it, so it stands alone as its own
+                            // single-codepoint chunk (this is what lets the
+                            // NEXT chunk's " ?\p{L}+"/" ?\p{N}+"/" ?punct+"
+                            // rule attach it as a leading space instead).
+                            chunks.push_back(text.substr(start, len));
+                            i = start + len;
+                        }
+                        continue;
+                    } else {
+                        chunks.push_back(text.substr(start, j - start));
+                        i = j;
+                        continue;
+                    }
+                }
+
+                // Defensive fallback: every codepoint is classified as
+                // either space or non-space above and both branches always
+                // advance `i` and `continue`, so this is unreachable in
+                // practice. Kept so that any future edit which narrows one
+                // of those branches fails safe -- emitting the codepoint on
+                // its own -- rather than looping forever or dropping input.
+                chunks.push_back(text.substr(i, len));
+                i += len;
+            }
+
+            return chunks;
+        }
+
+    } // namespace gpt2_pretokenize
+
     class Tokenizer {
     public:
         // ---- Special tokens ---------------------------------------------------
@@ -138,11 +411,22 @@ namespace nf {
         // Auto-detected in load() / init_byte_vocab().
         bool uses_byte_escaping{ false };
 
+        // Whether encode() should run the GPT-2 regex pre-tokenizer before
+        // BPE. Tied to the same signal as byte escaping: every vocabulary
+        // that uses the byte<->unicode escape table (GPT-2, GPT-NeoX,
+        // Granite, most tiktoken-derived vocabs) also uses this splitting
+        // scheme, since both come from the same reference implementation.
+        // Plain byte vocabs and the char-level test tokenizer (which have no
+        // notion of "words") leave this off and BPE the whole input as one
+        // chunk, same as before.
+        bool uses_gpt2_pretokenizer{ false };
+
         void detect_byte_escaping() {
             bool has_literal_space = vocab_index.count(" ") > 0;
             std::string escaped_space = bpe_byte_escape::byte_to_escaped_utf8(' ');
             bool has_escaped_space = vocab_index.count(escaped_space) > 0;
             uses_byte_escaping = has_escaped_space && !has_literal_space;
+            uses_gpt2_pretokenizer = uses_byte_escaping;
         }
 
         // ---- Init from scratch (for testing / bootstrap) ---------------------
@@ -175,29 +459,51 @@ namespace nf {
             std::vector<int> ids;
             if (add_bos) ids.push_back(bos_id);
 
-            // Byte-level tokenization first.
+            // GPT-2 regex pre-tokenization first (if this vocab uses it):
+            // split the input into chunks (contractions / word runs / digit
+            // runs / punctuation runs / whitespace runs) and BPE each chunk
+            // independently -- merges never cross a chunk boundary. This
+            // matches the reference tokenizer's behavior at word/punctuation
+            // boundaries; without it, BPE runs over the raw input as one
+            // continuous stream and can merge across boundaries the
+            // reference implementation never would (e.g. across a
+            // punctuation/whitespace/word transition), producing a
+            // different-but-plausible-looking token sequence.
             //
-            // If this vocabulary uses GPT-2/tiktoken-style byte escaping
-            // (detected in load()), each raw input byte must be converted to
-            // its escaped Unicode form BEFORE lookup -- e.g. a literal space
-            // (0x20) becomes 'Ġ' (U+0120) because that is how the vocabulary
-            // actually stores it. Without this, every space/newline/control
-            // byte in real text falls through to <unk>, and essentially all
-            // word-boundary BPE merges never fire.
-            std::vector<int> tokens;
-            tokens.reserve(text.size());
-            for (unsigned char c : text) {
-                std::string s = uses_byte_escaping
-                    ? bpe_byte_escape::byte_to_escaped_utf8(c)
-                    : std::string(1, (char)c);
-                auto it = vocab_index.find(s);
-                tokens.push_back(it != vocab_index.end() ? it->second : unk_id);
+            // When this vocab doesn't use the scheme (plain byte vocabs,
+            // char-level test tokenizers), fall back to the previous
+            // behavior of treating the whole input as a single chunk.
+            std::vector<std::string> chunks = uses_gpt2_pretokenizer
+                ? gpt2_pretokenize::split(text)
+                : std::vector<std::string>{ text };
+
+            for (std::string const& chunk : chunks) {
+                // Byte-level tokenization within this chunk.
+                //
+                // If this vocabulary uses GPT-2/tiktoken-style byte escaping
+                // (detected in load()), each raw input byte must be converted
+                // to its escaped Unicode form BEFORE lookup -- e.g. a literal
+                // space (0x20) becomes 'Ġ' (U+0120) because that is how the
+                // vocabulary actually stores it. Without this, every
+                // space/newline/control byte in real text falls through to
+                // <unk>, and essentially all word-boundary BPE merges never
+                // fire.
+                std::vector<int> tokens;
+                tokens.reserve(chunk.size());
+                for (unsigned char c : chunk) {
+                    std::string s = uses_byte_escaping
+                        ? bpe_byte_escape::byte_to_escaped_utf8(c)
+                        : std::string(1, (char)c);
+                    auto it = vocab_index.find(s);
+                    tokens.push_back(it != vocab_index.end() ? it->second : unk_id);
+                }
+
+                // Apply BPE merges within this chunk only.
+                tokens = apply_merges(tokens);
+
+                ids.insert(ids.end(), tokens.begin(), tokens.end());
             }
 
-            // Apply BPE merges
-            tokens = apply_merges(tokens);
-
-            ids.insert(ids.end(), tokens.begin(), tokens.end());
             return ids;
         }
 
