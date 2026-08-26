@@ -10,28 +10,11 @@
 #include "config.hpp"
 #include "weights.hpp"
 #include "rope.hpp"
+#include "kv_cache.hpp"
 #include <string>
 #include <vector>
 
 namespace nf {
-
-// ---------------------------------------------------------------------------
-// KVCache  — per-layer key/value store for autoregressive generation
-// ---------------------------------------------------------------------------
-struct KVCache {
-    Tensor K;       // [max_seq_len, n_kv_heads * d_head]
-    Tensor V;       // [max_seq_len, n_kv_heads * d_head]
-    int    used{0}; // tokens stored so far
-
-    KVCache() = default;
-    KVCache(int max_seq_len, int n_kv_heads, int d_head) {
-        K = Tensor({max_seq_len, n_kv_heads * d_head});
-        V = Tensor({max_seq_len, n_kv_heads * d_head});
-        K.zero(); V.zero();
-    }
-
-    void reset() { used = 0; K.zero(); V.zero(); }
-};
 
 // ---------------------------------------------------------------------------
 // AttentionBlock
@@ -130,20 +113,31 @@ public:
         // --- KV-Cache append -----------------------------------------------
         int ctx_len = T;
         Tensor K_ctx, V_ctx;
+        // Owns dequantized storage when the cache dtype isn't F32 (F16/Q8_0
+        // paths materialize a contiguous f32 buffer for the GEMMs below;
+        // F32 caches skip this copy entirely via has_raw_f32()). Declared
+        // here so its lifetime covers the Tensor::from_ptr views into it.
+        std::vector<float> K_dequant, V_dequant;
 
         if (kv_cache) {
-            int past = kv_cache->used;
-            // Append new K, V
-            float* Kd = kv_cache->K.data_ptr() + (int64_t)past * d_kv;
-            float* Vd = kv_cache->V.data_ptr() + (int64_t)past * d_kv;
-            std::copy(K.data_ptr(), K.data_ptr() + T * d_kv, Kd);
-            std::copy(V.data_ptr(), V.data_ptr() + T * d_kv, Vd);
-            kv_cache->used += T;
+            kv_cache->append(K.data_ptr(), V.data_ptr(), T);
             ctx_len = kv_cache->used;
 
-            // Wrap full cached KV as 2D views
-            K_ctx = Tensor::from_ptr(kv_cache->K.data_ptr(), {ctx_len, d_kv});
-            V_ctx = Tensor::from_ptr(kv_cache->V.data_ptr(), {ctx_len, d_kv});
+            if (kv_cache->has_raw_f32()) {
+                // No copy needed — view directly into the cache's f32 storage.
+                K_ctx = Tensor::from_ptr(const_cast<float*>(kv_cache->raw_f32_K()), {ctx_len, d_kv});
+                V_ctx = Tensor::from_ptr(const_cast<float*>(kv_cache->raw_f32_V()), {ctx_len, d_kv});
+            } else {
+                // F16/Q8_0: dequantize the whole used range into scratch
+                // buffers. Cost is O(ctx_len * d_kv) per forward call —
+                // small next to the GEMMs it feeds, and the point of
+                // quantizing is to shrink resident memory, not compute.
+                K_dequant.resize((size_t)ctx_len * d_kv);
+                V_dequant.resize((size_t)ctx_len * d_kv);
+                kv_cache->dequant_into(ctx_len, K_dequant.data(), V_dequant.data());
+                K_ctx = Tensor::from_ptr(K_dequant.data(), {ctx_len, d_kv});
+                V_ctx = Tensor::from_ptr(V_dequant.data(), {ctx_len, d_kv});
+            }
         } else {
             K_ctx = K;
             V_ctx = V;

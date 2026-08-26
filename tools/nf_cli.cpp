@@ -30,7 +30,21 @@ struct Args {
     bool greedy = false;
     unsigned int seed = 42;
     std::string backend = "auto";   // auto|cpu|opencl|sycl
+    std::string kv_cache = "f32";   // f32|f16|q8_0 — see NfKVCacheType
 };
+
+// Maps the --kv-cache string to an NfKVCacheType. Returns false (and prints
+// an error) on an unrecognized value.
+static bool parse_kv_cache_type(std::string const& name, NfKVCacheType& out) {
+    if (name == "f32")       out = NF_KV_F32;
+    else if (name == "f16")  out = NF_KV_F16;
+    else if (name == "q8_0" || name == "q8") out = NF_KV_Q8_0;
+    else {
+        std::cerr << "Unknown --kv-cache '" << name << "' (expected f32|f16|q8_0)\n";
+        return false;
+    }
+    return true;
+}
 
 // Maps the --backend string to an NfBackend and applies it via
 // nf_set_backend(). Prints what was requested and what actually ended up
@@ -75,6 +89,7 @@ static Args parse_args(int argc, char** argv) {
         if (s == "--temp" && i + 1 < argc) a.temperature = std::stof(argv[++i]);
         if (s == "--seed" && i + 1 < argc) a.seed = std::stoul(argv[++i]);
         if (s == "--backend" && i + 1 < argc) a.backend = argv[++i];
+        if (s == "--kv-cache" && i + 1 < argc) a.kv_cache = argv[++i];
         if (s == "--greedy")               a.greedy = true;
     }
     return a;
@@ -89,16 +104,22 @@ static void print_usage() {
         "         convert them with tools/converter/ instead (see below).\n\n"
         "  run    --model <file.nfw> [--tok <file.nft>] --prompt \"...\"\n"
         "         [--tokens N] [--ctx N] [--temp F] [--seed N] [--greedy]\n"
-        "         [--backend auto|cpu|opencl|sycl]\n"
+        "         [--backend auto|cpu|opencl|sycl] [--kv-cache f32|f16|q8_0]\n"
         "         Run inference on a prompt.\n\n"
-        "  info   --model <file.nfw> [--backend auto|cpu|opencl|sycl]\n"
+        "  info   --model <file.nfw> [--backend auto|cpu|opencl|sycl] [--kv-cache f32|f16|q8_0]\n"
         "         Print model architecture summary.\n\n"
         "Getting a model:\n"
         "  Download pretrained weights from https://huggingface.co and use the\n"
         "  converters in tools/converter/ (convert_safetensors.py, convert_gguf.py,\n"
         "  convert_llama.py, convert_gpt2.py) to produce a .nfw file.\n\n"
+        "KV cache dtype (--kv-cache):\n"
+        "  f32   full precision, default, largest memory footprint\n"
+        "  f16   half precision, ~2x smaller, effectively lossless\n"
+        "  q8_0  8-bit + per-token scale, ~4x smaller, small quantization noise\n"
+        "  Lower precision lets a longer --ctx fit in the same RAM budget.\n\n"
         "Examples:\n"
         "  nf_cli run    --model small.nfw --prompt \"int main\" --tokens 64\n"
+        "  nf_cli run    --model small.nfw --prompt \"int main\" --kv-cache q8_0 --ctx 8192\n"
         "  nf_cli info   --model small.nfw\n";
 }
 
@@ -158,6 +179,21 @@ static int cmd_run(Args const& a) {
             std::cout << "Context set to " << a.ctx_len << " tokens\n";
     }
 
+    // Apply --kv-cache dtype (default f32 is a no-op vs. what nf_load_weights
+    // already allocated; f16/q8_0 reallocate the cache at the smaller size).
+    {
+        NfKVCacheType kvt;
+        if (!parse_kv_cache_type(a.kv_cache, kvt)) { nf_free_model(h); return 1; }
+        NfStatus ks = nf_set_kv_cache_type(h, kvt);
+        if (ks != NF_OK) {
+            std::cerr << "Warning: nf_set_kv_cache_type(\"" << a.kv_cache
+                      << "\") failed: " << nf_status_str(ks) << "\n";
+        } else {
+            std::cout << "KV cache dtype   : " << a.kv_cache
+                      << "  (" << (nf_kv_cache_bytes(h) / 1024 / 1024) << " MB)\n";
+        }
+    }
+
     std::cout << nf_model_summary(h) << "\n";
     std::cout << "SIMD kernel: " << nf_simd_kernel_info() << "\n";
     std::cout << "Capabilities (GPU/CPU): " << nf_backend_capabilities() << "\n";
@@ -213,6 +249,14 @@ static int cmd_info(Args const& a) {
         return 1;
     }
 
+    // Apply --kv-cache so the printed estimate reflects the dtype the user
+    // is actually asking about, not just whatever nf_load_weights defaulted to.
+    {
+        NfKVCacheType kvt;
+        if (!parse_kv_cache_type(a.kv_cache, kvt)) { nf_free_model(h); return 1; }
+        nf_set_kv_cache_type(h, kvt);  // best-effort; falls back silently on error
+    }
+
     NfModelParams p{};
     nf_get_params(h, &p);
 
@@ -227,11 +271,10 @@ static int cmd_info(Args const& a) {
     std::cout << "  Layers           : " << p.n_layers << "\n";
     std::cout << "  Context window   : " << p.max_seq_len << " tokens\n";
 
-    // Show KV cache memory estimate
-    int d_head = (p.n_heads > 0) ? (p.d_model / p.n_heads) : 64;
-    int64_t kv_bytes = (int64_t)p.n_layers * 2 * p.max_seq_len *
-        p.n_kv_heads * d_head * sizeof(float);
-    std::cout << "  KV cache size    : " << (kv_bytes / 1024 / 1024)
+    // Show KV cache memory at the currently-configured dtype (accurate for
+    // f32/f16/q8_0, unlike a hardcoded sizeof(float) estimate).
+    std::cout << "  KV cache dtype   : " << a.kv_cache << "\n";
+    std::cout << "  KV cache size    : " << (nf_kv_cache_bytes(h) / 1024 / 1024)
         << " MB  (at max context)\n\n";
     std::cout << "Sampling defaults:\n";
     std::cout << "  Temperature      : " << p.temperature << "\n";

@@ -352,9 +352,10 @@ if(NF_BUILD_TESTS)
     add_executable(test_api      tests/test_api.cpp)
     add_executable(test_tokenizer tests/test_tokenizer.cpp)
     add_executable(test_gpt2_pretokenizer tests/test_gpt2_pretokenizer.cpp)
+    add_executable(test_kv_cache_quant tests/test_kv_cache_quant.cpp)
 
     foreach(tgt
-        test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer)
+        test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer test_kv_cache_quant)
         target_include_directories(${tgt} PRIVATE ${NF_INCLUDE_DIRS})
         if(NF_USE_OPENCL)
             target_compile_definitions(${tgt} PRIVATE NF_USE_OPENCL)

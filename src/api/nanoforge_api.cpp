@@ -10,6 +10,7 @@
 #include "../../include/model/transformer.hpp"
 #include "../../include/model/tokenizer.hpp"
 #include "../../include/model/generation_config.hpp"
+#include "../../include/model/kv_cache.hpp"
 #include "../../include/backend/backend.hpp"
 #include "../../include/backend/simd_gemm.hpp"
 
@@ -35,9 +36,17 @@ static nf::ModelConfig load_config_json(std::string const& path,
 // Leaves at least 1 GB headroom beyond the model weights.
 static int cap_ctx_to_ram(int desired_ctx, nf::ModelConfig const& cfg) {
     int d_head  = (cfg.n_heads > 0) ? (cfg.d_model / cfg.n_heads) : 64;
-    // KV cache per token (all layers, K+V, both heads)
-    int64_t bytes_per_token = (int64_t)cfg.n_layers * 2 *
-                               cfg.n_kv_heads * d_head * sizeof(float);
+    // KV cache per token (all layers, K+V, both heads), at whichever dtype
+    // cfg.kv_cache_dtype selects — F16/Q8_0 shrink this and so let more
+    // context fit in the same RAM budget than the old fixed-F32 assumption did.
+    auto  kv_dtype = static_cast<nf::KVCacheDType>(cfg.kv_cache_dtype);
+    double bytes_per_elem = nf::kv_cache_bytes_per_element(kv_dtype);
+    int64_t bytes_per_token = (int64_t)(cfg.n_layers * 2.0 *
+                               cfg.n_kv_heads * d_head * bytes_per_elem);
+    // Q8_0 also carries a small per-token scale (2 floats/token/layer,
+    // K+V) — fold it in so the estimate isn't optimistic.
+    if (kv_dtype == nf::KVCacheDType::Q8_0)
+        bytes_per_token += (int64_t)cfg.n_layers * 2 * sizeof(float);
     if (bytes_per_token <= 0) return desired_ctx;
 
     int64_t avail    = nf::available_ram_bytes();
@@ -95,6 +104,7 @@ static NfModelParams config_to_params(nf::ModelConfig const& c) {
     p.top_k          = c.top_k;
     p.max_new_tokens = c.max_new_tokens;
     p.use_sampling   = c.do_sample ? 1 : 0;
+    p.kv_cache_dtype = c.kv_cache_dtype;
     return p;
 }
 
@@ -115,6 +125,7 @@ static nf::ModelConfig params_to_config(NfModelParams const& p) {
     c.top_k          = p.top_k;
     c.max_new_tokens = p.max_new_tokens;
     c.do_sample      = p.use_sampling != 0;
+    c.kv_cache_dtype = p.kv_cache_dtype;
     return c;
 }
 
@@ -244,6 +255,27 @@ NF_API NfStatus nf_set_ctx(NfModel h, int32_t ctx_len) {
         h->summary_cache = h->model->cfg.summary();
         return NF_OK;
     NF_CATCH
+}
+
+// Change KV cache storage dtype at runtime (reallocates all layers' caches,
+// discarding any in-progress conversation — same caveat as nf_set_ctx).
+NF_API NfStatus nf_set_kv_cache_type(NfModel h, NfKVCacheType dtype) {
+    NF_GUARD(h); NF_READY(h);
+    if (dtype != NF_KV_F32 && dtype != NF_KV_F16 && dtype != NF_KV_Q8_0)
+        return NF_ERR_INVALID_ARG;
+    NF_TRY
+        std::lock_guard<std::mutex> lk(h->mtx);
+        h->model->cfg.kv_cache_dtype = (int32_t)dtype;
+        h->model->reset_kv_cache();
+        h->summary_cache = h->model->cfg.summary();
+        return NF_OK;
+    NF_CATCH
+}
+
+NF_API int64_t nf_kv_cache_bytes(NfModel h) {
+    if (!h || !h->ready()) return -1;
+    std::lock_guard<std::mutex> lk(h->mtx);
+    return h->model->kv_cache_bytes();
 }
 
 NF_API void nf_free_model(NfModel h) {

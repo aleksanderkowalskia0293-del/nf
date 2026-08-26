@@ -63,8 +63,23 @@ typedef struct NfModelParams {
     int32_t top_k;
     int32_t max_new_tokens;
     int32_t use_sampling;    // 0 = greedy, 1 = sample
-    int32_t _reserved[16];
+    int32_t kv_cache_dtype;  // NfKVCacheType: 0=F32, 1=F16, 2=Q8_0 (see below)
+    int32_t _reserved[15];
 } NfModelParams;
+
+// ---------------------------------------------------------------------------
+// KV cache storage type
+// Lower precision shrinks the KV cache's resident memory footprint
+// (F16 = 2x smaller, Q8_0 = 4x smaller than F32), letting a longer context
+// window fit in the same RAM budget. Trades a small amount of numerical
+// precision in attention for that memory headroom. Set via
+// NfModelParams::kv_cache_dtype or nf_set_kv_cache_type().
+// ---------------------------------------------------------------------------
+typedef enum NfKVCacheType {
+    NF_KV_F32  = 0,   // full precision, baseline
+    NF_KV_F16  = 1,   // half float, ~2x smaller, effectively lossless in practice
+    NF_KV_Q8_0 = 2,   // int8 + per-token scale, ~4x smaller, small quantization noise
+} NfKVCacheType;
 
 // ---------------------------------------------------------------------------
 // Token streaming callback
@@ -212,6 +227,18 @@ NF_API const char* nf_simd_kernel_info(void);
 // but you can reduce further with this call.
 // Cannot increase beyond the value set at load time.
 NF_API NfStatus nf_set_ctx(NfModel model, int32_t ctx_len);
+
+// Set the KV cache storage dtype and reallocate the cache accordingly.
+// Call before generation starts (or after nf_reset_context — this call
+// itself resets the cache, discarding any in-progress conversation).
+// Lowering precision (F16/Q8_0) shrinks resident memory, which — combined
+// with nf_set_ctx — lets a longer context fit in a fixed RAM budget than
+// F32 would allow. See NfKVCacheType above for the tradeoffs.
+NF_API NfStatus nf_set_kv_cache_type(NfModel model, NfKVCacheType dtype);
+
+// Return the KV cache's current total resident bytes across all layers
+// (reflects whatever dtype/ctx length is currently configured).
+NF_API int64_t  nf_kv_cache_bytes(NfModel model);
 
 // Free all model resources.
 NF_API void     nf_free_model(NfModel model);

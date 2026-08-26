@@ -167,8 +167,16 @@ public:
     // KV-cache helpers
     // -----------------------------------------------------------------------
     void reset_kv_cache() {
+        auto dtype = static_cast<KVCacheDType>(cfg.kv_cache_dtype);
         for (int l = 0; l < cfg.n_layers; ++l)
-            kv_caches[l] = KVCache(cfg.max_seq_len, cfg.n_kv_heads, cfg.d_head());
+            kv_caches[l] = KVCache(cfg.max_seq_len, cfg.n_kv_heads, cfg.d_head(), dtype);
+    }
+
+    // Total resident bytes across all layers' KV caches at the current dtype.
+    int64_t kv_cache_bytes() const {
+        int64_t total = 0;
+        for (auto const& c : kv_caches) total += c.bytes();
+        return total;
     }
 
     int context_used() const {
