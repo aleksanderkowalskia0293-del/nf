@@ -161,15 +161,21 @@ static constexpr char GEMM_SOURCE_PLAIN[] =
     "}\n";
 
 // -----------------------------------------------------------------------
-// softmax_inplace — unchanged from the original: block-level max/sum
-// reduction over a row, 256 threads per work-group.
+// softmax_inplace — block-level max/sum reduction over a row, one
+// 256-thread work-group per row (rid = get_group_id(0), NOT
+// get_global_id(0) — the caller launches rows*256 total work-items so
+// each work-group's 256 threads cooperatively reduce exactly one row;
+// using get_global_id(0) here would make every thread think it owns a
+// distinct row while still sharing one __local reduction buffer across
+// the whole group, corrupting results / reading uninitialised __local
+// memory whenever rows != 256).
 // -----------------------------------------------------------------------
 static constexpr char SOFTMAX_SOURCE_PLAIN[] =
     "__kernel __attribute__((reqd_work_group_size(256, 1, 1))) void softmax_inplace(\n"
     "    __global float* x,\n"
     "    const int rows,\n"
     "    const int cols) {\n"
-    "    const int rid = get_global_id(0);\n"
+    "    const int rid = get_group_id(0);\n"
     "    const int lid = get_local_id(0);\n"
     "    if (rid >= rows) return;\n"
     "    const int base = rid * cols;\n"

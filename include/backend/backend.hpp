@@ -250,10 +250,13 @@ private:
         clSetKernelArg(k, 1, sizeof(int), &r);
         clSetKernelArg(k, 2, sizeof(int), &c);
 
-        // Work-group size fixed at 256 via reqd_work_group_size — global
-        // size must be a multiple of 256 along dim 0.
+        // One work-group (256 threads) per row — matches layer_norm's
+        // launch geometry and the kernel's get_group_id(0)-based row
+        // indexing (softmax_inplace's block reduction needs the full
+        // 256-thread group cooperating on a single row, not one thread
+        // per row).
         size_t local = 256;
-        size_t global = ((static_cast<size_t>(rows) + 255) / 256) * 256;
+        size_t global = static_cast<size_t>(rows) * 256;
         err = clEnqueueNDRangeKernel(q, k, 1, nullptr, &global, &local, 0, nullptr, nullptr);
         bool ok = (err == CL_SUCCESS);
         if (ok) {
