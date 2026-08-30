@@ -60,16 +60,32 @@ public:
         // silently falls back to CPU per-call otherwise, not just when the
         // backend as a whole is unavailable.
 #if defined(NF_USE_OPENCL)
-        oss << "\n  gemm            : " << (available_ ? "GPU (OpenCL kernel, 2D, any transA/transB combination — else CPU fallback)" : "CPU (fallback — backend not initialised)")
-            << "\n  layer_norm      : " << (available_ ? "GPU (OpenCL kernel)" : "CPU (fallback — backend not initialised)")
-            << "\n  softmax_inplace : " << (available_ ? "GPU (OpenCL kernel)" : "CPU (fallback — backend not initialised)")
-            << "\n  gelu_inplace    : " << (available_ ? "GPU (OpenCL kernel)" : "CPU (fallback — backend not initialised)")
-            << "\n  add_inplace     : " << (available_ ? "GPU (OpenCL kernel)" : "CPU (fallback — backend not initialised)")
-            << "\n  attention (fused): " << (available_ ? "GPU (fused flash_attention kernel: QK^T + online softmax + weighted-V in one launch)" : "CPU (fallback — backend not initialised)");
+        const std::string dev = available_ ? device_kind() : std::string("CPU");
+        oss << "\n  gemm            : " << (available_ ? (dev + " (OpenCL kernel, 2D, any transA/transB combination — else CPU fallback)") : "CPU (fallback — backend not initialised)")
+            << "\n  layer_norm      : " << (available_ ? (dev + " (OpenCL kernel)") : "CPU (fallback — backend not initialised)")
+            << "\n  softmax_inplace : " << (available_ ? (dev + " (OpenCL kernel)") : "CPU (fallback — backend not initialised)")
+            << "\n  gelu_inplace    : " << (available_ ? (dev + " (OpenCL kernel)") : "CPU (fallback — backend not initialised)")
+            << "\n  add_inplace     : " << (available_ ? (dev + " (OpenCL kernel)") : "CPU (fallback — backend not initialised)")
+            << "\n  attention (fused): " << (available_ ? (dev + " (fused flash_attention kernel: QK^T + online softmax + weighted-V in one launch)") : "CPU (fallback — backend not initialised)");
 #else
         oss << "\n  (compiled without NF_USE_OPENCL — all ops CPU)";
 #endif
         return oss.str();
+    }
+
+    // Human-readable classification of the currently selected OpenCL
+    // device's type (GPU / CPU / accelerator / device), shared by
+    // device_info() and capabilities() so both report the same thing.
+    std::string device_kind() const {
+#if defined(NF_USE_OPENCL)
+        cl_device_type t = kernel_manager_.device_type();
+        if (t & CL_DEVICE_TYPE_GPU)         return "GPU";
+        if (t & CL_DEVICE_TYPE_CPU)         return "CPU";
+        if (t & CL_DEVICE_TYPE_ACCELERATOR) return "accelerator";
+        return "device";
+#else
+        return "CPU";
+#endif
     }
 
     bool try_init() {
@@ -85,8 +101,13 @@ public:
         clGetCommandQueueInfo(kernel_manager_.queue(), CL_QUEUE_DEVICE, sizeof(device), &device, &size);
         if (device) {
             char name[256] = {0};
+            char vendor[256] = {0};
             clGetDeviceInfo(device, CL_DEVICE_NAME, sizeof(name), name, nullptr);
-            info_ = std::string("OpenCL: ") + name + " (gemm/softmax/layer_norm/gelu/add/attention on GPU)";
+            clGetDeviceInfo(device, CL_DEVICE_VENDOR, sizeof(vendor), vendor, nullptr);
+            const std::string kind = device_kind();
+            info_ = std::string("OpenCL: ") + name + " (" + vendor + ") ["
+                  + kind + "] (gemm/softmax/layer_norm/gelu/add/attention on "
+                  + kind + ")";
             available_ = true;
         } else {
             info_ = "OpenCL: device information unavailable";

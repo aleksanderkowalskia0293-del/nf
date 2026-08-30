@@ -149,11 +149,18 @@ public:
         // ...) are outside any backend's control and always run on CPU
         // regardless — see include/model/compute.hpp's header comment for
         // the full list.
-        oss << "\n  gemm            : " << (queue_ ? "GPU (SYCL kernel)" : "CPU (fallback — no active queue)")
-            << "\n  layer_norm      : " << (queue_ ? "GPU (SYCL kernel)" : "CPU (fallback — no active queue)")
-            << "\n  softmax_inplace : " << (queue_ ? "GPU (SYCL kernel)" : "CPU (fallback — no active queue)")
-            << "\n  gelu_inplace    : " << (queue_ ? "GPU (SYCL kernel)" : "CPU (fallback — no active queue)")
-            << "\n  add_inplace     : " << (queue_ ? "GPU (SYCL kernel)" : "CPU (fallback — no active queue)")
+        //
+        // The reported device kind reflects whatever SYCL actually selected
+        // (see select_preferred_device()) — that may be a CPU or
+        // accelerator device, not necessarily a GPU, so this must not be
+        // hardcoded to "GPU".
+        const std::string dev = queue_ ? selected_device_type(queue_->get_device()) : std::string("cpu");
+        const std::string dev_upper = dev.empty() ? dev : (std::string(1, static_cast<char>(std::toupper(dev[0]))) + dev.substr(1));
+        oss << "\n  gemm            : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
+            << "\n  layer_norm      : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
+            << "\n  softmax_inplace : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
+            << "\n  gelu_inplace    : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
+            << "\n  add_inplace     : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
             << "\n  attention (fused): CPU (no fused SYCL attention kernel exists — "
                "the softmax-attention core is built from the ops above, called once per head)";
         return oss.str();

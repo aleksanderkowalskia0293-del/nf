@@ -26,6 +26,11 @@ public:
     cl_context context() const { return context_; }
     cl_command_queue queue() const { return queue_; }
     cl_device_id device() const;
+    // Actual type of the selected device (CL_DEVICE_TYPE_GPU / _CPU /
+    // _ACCELERATOR / etc.) — set by init(), useful for reporting to the
+    // user whether OpenCL is actually running on a GPU or fell back to
+    // whatever OpenCL device was available.
+    cl_device_type device_type() const { return device_type_; }
 
     // Compiled kernel handles, built lazily on first use and cached for the
     // lifetime of this KernelManager. Returns nullptr if init() wasn't
@@ -63,6 +68,7 @@ private:
 
     cl_platform_id platform_{nullptr};
     cl_device_id device_{nullptr};
+    cl_device_type device_type_{0};
     cl_context context_{nullptr};
     cl_command_queue queue_{nullptr};
     bool initialised_{false};
@@ -125,23 +131,39 @@ inline bool KernelManager::init() {
         return false;
     }
 
-    for (auto platform : platforms) {
-        cl_uint num_devices = 0;
-        if (clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, 0, nullptr, &num_devices) != CL_SUCCESS || num_devices == 0) {
-            continue;
+    // Prefer a real GPU device (the common/fast case), but don't treat the
+    // absence of one as "no OpenCL available" — plenty of valid OpenCL
+    // setups only expose CL_DEVICE_TYPE_CPU (e.g. pocl) or
+    // CL_DEVICE_TYPE_ACCELERATOR (e.g. some FPGA/Xeon Phi ICDs), and those
+    // are still usable, just slower than a GPU. Two passes: first look for
+    // CL_DEVICE_TYPE_GPU across all platforms, then fall back to
+    // CL_DEVICE_TYPE_ALL (any device type) across all platforms.
+    for (cl_device_type wanted : {(cl_device_type)CL_DEVICE_TYPE_GPU, (cl_device_type)CL_DEVICE_TYPE_ALL}) {
+        for (auto platform : platforms) {
+            cl_uint num_devices = 0;
+            if (clGetDeviceIDs(platform, wanted, 0, nullptr, &num_devices) != CL_SUCCESS || num_devices == 0) {
+                continue;
+            }
+            std::vector<cl_device_id> devices(num_devices);
+            if (clGetDeviceIDs(platform, wanted, num_devices, devices.data(), nullptr) != CL_SUCCESS) {
+                continue;
+            }
+            platform_ = platform;
+            device_ = devices[0];
+            break;
         }
-        std::vector<cl_device_id> devices(num_devices);
-        if (clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, num_devices, devices.data(), nullptr) != CL_SUCCESS) {
-            continue;
-        }
-        platform_ = platform;
-        device_ = devices[0];
-        break;
+        if (device_) break;
     }
 
     if (!device_) {
         return false;
     }
+
+    // Record the device's REAL type (not which search pass found it —
+    // CL_DEVICE_TYPE_ALL is a bitmask matching everything, so it must not
+    // be mistaken for the device's actual type when reporting GPU vs
+    // CPU/accelerator to the user).
+    clGetDeviceInfo(device_, CL_DEVICE_TYPE, sizeof(device_type_), &device_type_, nullptr);
 
     context_ = clCreateContext(nullptr, 1, &device_, nullptr, nullptr, nullptr);
     if (!context_) {
