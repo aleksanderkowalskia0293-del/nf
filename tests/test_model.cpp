@@ -3,10 +3,14 @@
 // Tests shape correctness, KV-cache consistency, and generation loop.
 // =============================================================================
 #include "../../include/model/transformer.hpp"
+#include "../../include/model/tokenizer.hpp"
 #include <iostream>
 #include <cmath>
 #include <cassert>
 #include <numeric>
+#include <unordered_map>
+#include <set>
+#include <string>
 #ifdef _WIN32
 #  include <windows.h>
 #endif
@@ -191,6 +195,239 @@ void test_generate_eos_stops() {
     CHECK(result.tokens_generated <= gc.max_new_tokens);
 }
 
+// ---------------------------------------------------------------------------
+// Repetition penalty / stop sequences
+// ---------------------------------------------------------------------------
+
+void test_repetition_penalty_reduces_repeats() {
+    // Greedy decoding on random weights tends to loop on a small handful of
+    // tokens (or even a single token) once the KV cache settles into a
+    // stable pattern — a good stress case for repetition control. We can't
+    // assert exact token identities (random init), but we CAN assert that
+    // applying a strong repetition_penalty does not increase the maximum
+    // single-token repeat count relative to no penalty, and typically
+    // reduces it.
+    TransformerModel m = make_model();
+    m.rng.seed(42);
+
+    auto max_repeat = [](std::vector<int> const& ids) {
+        std::unordered_map<int,int> counts;
+        int best = 0;
+        for (int id : ids) best = std::max(best, ++counts[id]);
+        return best;
+    };
+
+    GenerationConfig gc_base;
+    gc_base.max_new_tokens = 40;
+    gc_base.do_sample = false; // greedy — maximizes chance of a visible loop
+    auto result_base = m.generate({1}, gc_base);
+
+    TransformerModel m2 = make_model();
+    m2.rng.seed(42);
+    GenerationConfig gc_pen = gc_base;
+    gc_pen.repetition_penalty = 1.3f;
+    auto result_pen = m2.generate({1}, gc_pen);
+
+    CHECK(result_base.tokens_generated > 0);
+    CHECK(result_pen.tokens_generated > 0);
+    int rep_base = max_repeat(result_base.token_ids);
+    int rep_pen  = max_repeat(result_pen.token_ids);
+    std::cout << "  max single-token repeat: no-penalty=" << rep_base
+               << " repetition_penalty=1.3=" << rep_pen << "\n";
+    CHECK(rep_pen <= rep_base);
+}
+
+void test_repetition_penalty_is_noop_at_default() {
+    // repetition_penalty=1.0, frequency=0, presence=0 must reproduce the
+    // exact same generation as before these fields existed — the fast-path
+    // early-return in apply_repetition_penalties() should make this a
+    // byte-for-byte no-op, not just "close".
+    TransformerModel m1 = make_model();
+    m1.rng.seed(7);
+    GenerationConfig gc;
+    gc.max_new_tokens = 20;
+    gc.do_sample = true;
+    gc.temperature = 0.8f;
+    auto r1 = m1.generate({1, 5}, gc);
+
+    TransformerModel m2 = make_model();
+    m2.rng.seed(7);
+    // Explicitly set defaults even though they already are the defaults,
+    // to document intent.
+    gc.repetition_penalty = 1.0f;
+    gc.frequency_penalty = 0.0f;
+    gc.presence_penalty = 0.0f;
+    auto r2 = m2.generate({1, 5}, gc);
+
+    CHECK(r1.token_ids == r2.token_ids);
+}
+
+void test_frequency_and_presence_penalty_change_output() {
+    // Sanity check that the additive penalties actually perturb logits
+    // (and therefore CAN change greedy output) rather than being dead code.
+    // We don't assert a specific direction of change — random weights make
+    // that unpredictable — just that SOME run with strong penalties diverges
+    // from the unpenalized run at least once across a batch of seeds, which
+    // would be extraordinarily unlikely if the penalties had no effect.
+    bool any_diff = false;
+    for (uint32_t seed = 0; seed < 8; ++seed) {
+        TransformerModel m1 = make_model();
+        m1.rng.seed(seed);
+        GenerationConfig gc;
+        gc.max_new_tokens = 30;
+        gc.do_sample = false;
+        auto r1 = m1.generate({1}, gc);
+
+        TransformerModel m2 = make_model();
+        m2.rng.seed(seed);
+        gc.frequency_penalty = 1.5f;
+        gc.presence_penalty = 1.5f;
+        auto r2 = m2.generate({1}, gc);
+
+        if (r1.token_ids != r2.token_ids) { any_diff = true; break; }
+    }
+    CHECK(any_diff);
+}
+
+void test_no_repeat_ngram_blocks_exact_loops() {
+    // With no_repeat_ngram_size=2, no bigram may repeat among generated
+    // tokens. Verify greedy decoding under this constraint never produces
+    // the same (token[i], token[i+1]) pair twice.
+    TransformerModel m = make_model();
+    m.rng.seed(3);
+    GenerationConfig gc;
+    gc.max_new_tokens = 40;
+    gc.do_sample = false;
+    gc.no_repeat_ngram_size = 2;
+    auto result = m.generate({1}, gc);
+
+    // token_ids includes the prompt; only check generated tokens (matching
+    // GenerationConfig's documented "generated tokens only" scope).
+    int prompt_len = 1;
+    std::vector<int> gen(result.token_ids.begin() + prompt_len, result.token_ids.end());
+    std::set<std::pair<int,int>> seen_bigrams;
+    bool any_repeat = false;
+    for (size_t i = 0; i + 1 < gen.size(); ++i) {
+        auto bg = std::make_pair(gen[i], gen[i+1]);
+        if (seen_bigrams.count(bg)) { any_repeat = true; break; }
+        seen_bigrams.insert(bg);
+    }
+    CHECK(!any_repeat);
+    CHECK(result.tokens_generated > 0);
+}
+
+void test_no_repeat_ngram_zero_is_noop() {
+    // no_repeat_ngram_size=0 (the default) must not alter greedy output at
+    // all relative to not having the field.
+    TransformerModel m1 = make_model();
+    m1.rng.seed(11);
+    GenerationConfig gc;
+    gc.max_new_tokens = 15;
+    gc.do_sample = false;
+    auto r1 = m1.generate({1}, gc);
+
+    TransformerModel m2 = make_model();
+    m2.rng.seed(11);
+    gc.no_repeat_ngram_size = 0;
+    auto r2 = m2.generate({1}, gc);
+
+    CHECK(r1.token_ids == r2.token_ids);
+}
+
+void test_stop_string_truncates_output() {
+    // Byte-level tokenizer: ids 4..259 map 1:1 to raw bytes (see
+    // init_byte_vocab()), so token id = 4 + (unsigned char). This lets us
+    // pick a stop string made of literal bytes and know exactly which
+    // token ids must appear for it to match, without needing BPE merges.
+    Tokenizer tok;
+    tok.init_byte_vocab();
+
+    // Build a tiny model whose vocab covers the byte tokenizer's range.
+    ModelConfig cfg = make_test_cfg();
+    cfg.vocab_size = tok.vocab_size();
+    TransformerModel m;
+    m.init(cfg);
+    m.wm = WeightMap::random_init(cfg);
+    m.bind_weights();
+    m.rng.seed(5);
+
+    // Run once with no stop condition to get a baseline of what greedy
+    // decoding naturally produces from this seed/model.
+    GenerationConfig gc_base;
+    gc_base.max_new_tokens = 30;
+    gc_base.do_sample = false;
+    auto baseline = m.generate({tok.bos_id}, gc_base, &tok);
+    CHECK(baseline.tokens_generated > 0);
+
+    if (baseline.text.size() < 2) {
+        // Degenerate baseline (e.g. immediate EOS) — nothing meaningful to
+        // test a stop string against for this seed; skip rather than fail.
+        std::cout << "  (baseline text too short to test stop-string truncation for this seed)\n";
+        return;
+    }
+
+    // Pick a stop string that's guaranteed to occur: the last 2 characters
+    // of the baseline's natural (unstopped) output.
+    std::string stop = baseline.text.substr(baseline.text.size() - 2);
+
+    TransformerModel m2;
+    m2.init(cfg);
+    m2.wm = WeightMap::random_init(cfg); // same fixed seed as m's random_init -> identical weights
+    m2.bind_weights();
+    m2.rng.seed(5);
+
+    GenerationConfig gc_stop;
+    gc_stop.max_new_tokens = 30;
+    gc_stop.do_sample = false;
+    gc_stop.stop_strings = {stop};
+    auto stopped = m2.generate({tok.bos_id}, gc_stop, &tok);
+
+    // The stopped run must not contain the stop string in its returned
+    // text (it should have been trimmed off).
+    CHECK(stopped.text.find(stop) == std::string::npos || stopped.text.empty());
+    // It must be a prefix-consistent truncation of the baseline: since both
+    // runs share the same seed/weights/greedy decoding up to the stop
+    // point, the stopped text must equal the baseline text up to where the
+    // stop string was trimmed.
+    CHECK(stopped.text.size() <= baseline.text.size());
+    CHECK(baseline.text.compare(0, stopped.text.size(), stopped.text) == 0);
+    // And it must have generated fewer or equal tokens than the unstopped run
+    CHECK(stopped.tokens_generated <= baseline.tokens_generated);
+}
+
+void test_stop_strings_empty_is_noop() {
+    // No stop_strings and no tokenizer must behave identically to before
+    // this feature existed.
+    TransformerModel m1 = make_model();
+    m1.rng.seed(9);
+    GenerationConfig gc;
+    gc.max_new_tokens = 15;
+    gc.do_sample = false;
+    auto r1 = m1.generate({1}, gc);
+
+    TransformerModel m2 = make_model();
+    m2.rng.seed(9);
+    gc.stop_strings = {}; // explicit empty, same as default
+    auto r2 = m2.generate({1}, gc);
+
+    CHECK(r1.token_ids == r2.token_ids);
+}
+
+void test_stop_strings_ignored_without_tokenizer() {
+    // stop_strings set but tok == nullptr must not crash and must not
+    // affect generation (there's no text to match against) — see
+    // GenerationConfig's field docs.
+    TransformerModel m = make_model();
+    m.rng.seed(13);
+    GenerationConfig gc;
+    gc.max_new_tokens = 15;
+    gc.do_sample = false;
+    gc.stop_strings = {"anything"};
+    auto result = m.generate({1}, gc, nullptr);
+    CHECK(result.tokens_generated > 0);
+    CHECK(result.text.empty()); // no tokenizer supplied -> no decoded text
+}
+
 void test_learned_pe_rejects_overflow() {
     auto cfg = make_test_cfg();
     cfg.pos_embedding = PosEmbedding::LEARNED;
@@ -337,6 +574,14 @@ int main() {
     test_kvcache_incremental_equals_full();
     test_generate_returns_tokens();
     test_generate_eos_stops();
+    test_repetition_penalty_reduces_repeats();
+    test_repetition_penalty_is_noop_at_default();
+    test_frequency_and_presence_penalty_change_output();
+    test_no_repeat_ngram_blocks_exact_loops();
+    test_no_repeat_ngram_zero_is_noop();
+    test_stop_string_truncates_output();
+    test_stop_strings_empty_is_noop();
+    test_stop_strings_ignored_without_tokenizer();
     test_learned_pe_rejects_overflow();
     test_reset_context();
     test_weights_save_load(get_tmp_dir());

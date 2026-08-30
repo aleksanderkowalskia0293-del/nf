@@ -64,7 +64,19 @@ typedef struct NfModelParams {
     int32_t max_new_tokens;
     int32_t use_sampling;    // 0 = greedy, 1 = sample
     int32_t kv_cache_dtype;  // NfKVCacheType: 0=F32, 1=F16, 2=Q8_0 (see below)
-    int32_t _reserved[15];
+    // ---- Repetition control (added — see GenerationConfig in
+    // generation_config.hpp for full semantics of each field) ----
+    // These occupy 4 of the previously-reserved slots below. Struct size
+    // and the layout of every field above is unchanged, so any existing
+    // caller that does `NfModelParams p{};` (zero-init) continues to work
+    // unmodified and gets these at their "off" defaults (0.0 / 0), and any
+    // caller that was previously writing zeros into _reserved is
+    // unaffected either way.
+    float   repetition_penalty;   // 1.0 = off (default). See ModelConfig.
+    float   frequency_penalty;    // 0.0 = off (default).
+    float   presence_penalty;     // 0.0 = off (default).
+    int32_t no_repeat_ngram_size; // 0 = off (default).
+    int32_t _reserved[11];
 } NfModelParams;
 
 // ---------------------------------------------------------------------------
@@ -117,6 +129,18 @@ NF_API NfStatus nf_save_weights(NfModel model,
 
 // Get a copy of the model's current params.
 NF_API NfStatus nf_get_params(NfModel model, NfModelParams* out_params);
+
+// Update generation/sampling settings on an already-loaded model:
+// temperature, top_p, top_k, max_new_tokens, use_sampling,
+// repetition_penalty, frequency_penalty, presence_penalty,
+// no_repeat_ngram_size. Deliberately narrower than a full "set params" —
+// architecture fields (vocab_size, d_model, n_heads, ...) and
+// kv_cache_dtype are IGNORED even if changed in *params, since altering
+// those after weights are loaded and bound would require re-initializing
+// the model's tensors and KV cache, not just flipping a config value. Use
+// nf_set_kv_cache_type() for that field instead. Safe to call at any time,
+// including mid-conversation (does not reset the KV cache).
+NF_API NfStatus nf_set_generation_params(NfModel model, NfModelParams const* params);
 
 // ---------------------------------------------------------------------------
 // Tokenizer API  (optional; only valid if tokenizer was loaded)
@@ -251,6 +275,19 @@ NF_API const char* nf_version(void);
 
 // Return model summary string (architecture, param count, etc.)
 NF_API const char* nf_model_summary(NfModel model);
+
+// Set stop sequences: generation halts as soon as decoded output ends with
+// any of these strings (the matched string is trimmed from the returned
+// text). Pass n_stops=0 (or stops=NULL) to clear. Copies the strings
+// internally, so the caller's buffers need not outlive this call. Requires
+// a tokenizer to have been loaded via nf_load_weights (stop strings need
+// decoded text to match against) — silently has no effect otherwise, same
+// as GenerationConfig::stop_strings without a tokenizer.
+// Persists across calls to nf_generate_text/nf_generate_ids until changed
+// or cleared; unaffected by nf_reset_context().
+NF_API NfStatus nf_set_stop_strings(NfModel            model,
+                                      const char* const* stops,
+                                      int32_t             n_stops);
 
 // Set RNG seed for sampling reproducibility.
 NF_API NfStatus nf_set_seed(NfModel model, uint32_t seed);

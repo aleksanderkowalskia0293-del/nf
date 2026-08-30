@@ -31,6 +31,11 @@ struct Args {
     unsigned int seed = 42;
     std::string backend = "auto";   // auto|cpu|opencl|sycl
     std::string kv_cache = "f32";   // f32|f16|q8_0 — see NfKVCacheType
+    float repeat_penalty = 1.0f;    // 1.0 = off. See GenerationConfig.
+    float freq_penalty = 0.0f;      // 0.0 = off.
+    float presence_penalty = 0.0f;  // 0.0 = off.
+    int no_repeat_ngram = 0;        // 0 = off.
+    std::vector<std::string> stop_strings; // repeatable --stop "..."
 };
 
 // Maps the --kv-cache string to an NfKVCacheType. Returns false (and prints
@@ -90,6 +95,11 @@ static Args parse_args(int argc, char** argv) {
         if (s == "--seed" && i + 1 < argc) a.seed = std::stoul(argv[++i]);
         if (s == "--backend" && i + 1 < argc) a.backend = argv[++i];
         if (s == "--kv-cache" && i + 1 < argc) a.kv_cache = argv[++i];
+        if (s == "--repeat-penalty" && i + 1 < argc) a.repeat_penalty = std::stof(argv[++i]);
+        if (s == "--freq-penalty" && i + 1 < argc) a.freq_penalty = std::stof(argv[++i]);
+        if (s == "--presence-penalty" && i + 1 < argc) a.presence_penalty = std::stof(argv[++i]);
+        if (s == "--no-repeat-ngram" && i + 1 < argc) a.no_repeat_ngram = std::stoi(argv[++i]);
+        if (s == "--stop" && i + 1 < argc) a.stop_strings.push_back(argv[++i]);
         if (s == "--greedy")               a.greedy = true;
     }
     return a;
@@ -105,6 +115,8 @@ static void print_usage() {
         "  run    --model <file.nfw> [--tok <file.nft>] --prompt \"...\"\n"
         "         [--tokens N] [--ctx N] [--temp F] [--seed N] [--greedy]\n"
         "         [--backend auto|cpu|opencl|sycl] [--kv-cache f32|f16|q8_0]\n"
+        "         [--repeat-penalty F] [--freq-penalty F] [--presence-penalty F]\n"
+        "         [--no-repeat-ngram N] [--stop \"...\"]  (--stop is repeatable)\n"
         "         Run inference on a prompt.\n\n"
         "  info   --model <file.nfw> [--backend auto|cpu|opencl|sycl] [--kv-cache f32|f16|q8_0]\n"
         "         Print model architecture summary.\n\n"
@@ -117,6 +129,18 @@ static void print_usage() {
         "  f16   half precision, ~2x smaller, effectively lossless\n"
         "  q8_0  8-bit + per-token scale, ~4x smaller, small quantization noise\n"
         "  Lower precision lets a longer --ctx fit in the same RAM budget.\n\n"
+        "Repetition control (no hard limits enforced — practical ranges):\n"
+        "  --repeat-penalty    1.0 = off (default). Useful range 1.0-1.5;\n"
+        "                      above ~2.0 tends to degrade coherence.\n"
+        "                      Negative values invert the effect (encourage\n"
+        "                      repeats instead of discouraging them) — avoid.\n"
+        "  --freq-penalty      0.0 = off (default). Useful range 0.0-2.0.\n"
+        "  --presence-penalty  0.0 = off (default). Useful range 0.0-2.0.\n"
+        "                      Both scale a raw logit subtraction, so very\n"
+        "                      large values (100+) can permanently exclude\n"
+        "                      a token; negative values invert the effect.\n"
+        "  --no-repeat-ngram   0 = off (default). Useful range 2-4. Values\n"
+        "                      <=1 are always a no-op (by design).\n\n"
         "Examples:\n"
         "  nf_cli run    --model small.nfw --prompt \"int main\" --tokens 64\n"
         "  nf_cli run    --model small.nfw --prompt \"int main\" --kv-cache q8_0 --ctx 8192\n"
@@ -187,10 +211,11 @@ static int cmd_run(Args const& a) {
         NfStatus ks = nf_set_kv_cache_type(h, kvt);
         if (ks != NF_OK) {
             std::cerr << "Warning: nf_set_kv_cache_type(\"" << a.kv_cache
-                      << "\") failed: " << nf_status_str(ks) << "\n";
-        } else {
+                << "\") failed: " << nf_status_str(ks) << "\n";
+        }
+        else {
             std::cout << "KV cache dtype   : " << a.kv_cache
-                      << "  (" << (nf_kv_cache_bytes(h) / 1024 / 1024) << " MB)\n";
+                << "  (" << (nf_kv_cache_bytes(h) / 1024 / 1024) << " MB)\n";
         }
     }
 
@@ -199,11 +224,52 @@ static int cmd_run(Args const& a) {
     std::cout << "Capabilities (GPU/CPU): " << nf_backend_capabilities() << "\n";
     nf_set_seed(h, a.seed);
 
+    // Apply repetition-control overrides. Only touches generation/sampling
+    // fields (see nf_set_generation_params doc) — start from whatever the
+    // model's config.json set as defaults, then layer the CLI's explicit
+    // choices on top so a config.json without these fields still works
+    // (they default to "off" — see NfModelParams/GenerationConfig).
+    {
+        NfModelParams p{};
+        nf_get_params(h, &p); // seed p with the model's current settings
+        p.repetition_penalty = a.repeat_penalty;
+        p.frequency_penalty = a.freq_penalty;
+        p.presence_penalty = a.presence_penalty;
+        p.no_repeat_ngram_size = a.no_repeat_ngram;
+        if (a.greedy) p.use_sampling = 0;
+        NfStatus gs = nf_set_generation_params(h, &p);
+        if (gs != NF_OK) {
+            std::cerr << "Warning: nf_set_generation_params failed: "
+                << nf_status_str(gs) << "\n";
+        }
+    }
+
+    if (!a.stop_strings.empty()) {
+        std::vector<const char*> stop_ptrs;
+        stop_ptrs.reserve(a.stop_strings.size());
+        for (auto const& s : a.stop_strings) stop_ptrs.push_back(s.c_str());
+        NfStatus ss = nf_set_stop_strings(h, stop_ptrs.data(), (int32_t)stop_ptrs.size());
+        if (ss != NF_OK) {
+            std::cerr << "Warning: nf_set_stop_strings failed: "
+                << nf_status_str(ss) << "\n";
+        }
+        else {
+            std::cout << "Stop strings     : " << a.stop_strings.size() << " configured\n";
+        }
+    }
+
     // ---- Generate ---------------------------------------------------------
     char out_buf[65536] = {};
     int max_tokens = a.max_tokens;
 
-    // Streaming callback
+    // Streaming callback: prints each token's text as it's generated. Note
+    // that with --stop configured, the matched stop string itself gets
+    // printed here in real time (tokens are streamed as they're sampled,
+    // before NanoForge knows a stop condition will be hit) — it's only
+    // trimmed from the RETURNED text (out_buf / stopped.text), which is
+    // what any programmatic caller actually receives. This is a real,
+    // unavoidable property of streaming: you can't un-print output that's
+    // already been flushed to the terminal or sent to a caller.
     auto cb = [](void* /*ud*/, int32_t /*id*/, const char* tok_str) -> int {
         if (tok_str && tok_str[0]) std::cout << tok_str << std::flush;
         return 1;
@@ -300,7 +366,8 @@ int main(int argc, char** argv) {
         if (a.command == "init") return cmd_init(a);
         if (a.command == "run")  return cmd_run(a);
         if (a.command == "info") return cmd_info(a);
-    } catch (std::exception const& e) {
+    }
+    catch (std::exception const& e) {
         std::cerr << "Error: " << e.what() << "\n";
         return 1;
     }

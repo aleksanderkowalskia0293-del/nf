@@ -29,6 +29,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace nf {
 
@@ -41,6 +42,79 @@ inline int argmax(Tensor const& logits) {
     float const* p = logits.data_ptr();
     int n = (int)logits.numel();
     return (int)(std::max_element(p, p + n) - p);
+}
+
+// Apply repetition/frequency/presence penalties to raw logits in-place,
+// based on token_counts (a histogram over GENERATED tokens only — see
+// GenerationConfig's field comments for why prompt tokens are excluded).
+// Order matches common inference-server convention: multiplicative
+// repetition_penalty first, then additive frequency/presence penalties.
+inline void apply_repetition_penalties(Tensor& logits,
+                                        std::vector<int> const& token_counts,
+                                        float repetition_penalty,
+                                        float frequency_penalty,
+                                        float presence_penalty)
+{
+    if (repetition_penalty == 1.0f && frequency_penalty == 0.0f && presence_penalty == 0.0f)
+        return; // fast path: no-op when all penalties are at their defaults
+
+    float* p = logits.data_ptr();
+    int n = (int)logits.numel();
+    int hist_n = (int)token_counts.size();
+    for (int id = 0; id < n && id < hist_n; ++id) {
+        int count = token_counts[id];
+        if (count <= 0) continue;
+
+        if (repetition_penalty != 1.0f) {
+            // CTRL-style: penalize positive logits by dividing, negative
+            // logits by multiplying, so the penalty always pushes the
+            // logit DOWN regardless of its sign.
+            p[id] = (p[id] > 0.f) ? (p[id] / repetition_penalty)
+                                   : (p[id] * repetition_penalty);
+        }
+        if (frequency_penalty != 0.0f) {
+            p[id] -= frequency_penalty * (float)count;
+        }
+        if (presence_penalty != 0.0f) {
+            p[id] -= presence_penalty;
+        }
+    }
+}
+
+// Blocks any token that would complete a repeat of an n-gram already seen
+// among `generated` (the tokens produced so far this generation, NOT
+// including the prompt). Zeroes out (-inf) the logit of every candidate
+// token that would recreate an n-gram whose first (n-1) tokens match the
+// most recent (n-1) generated tokens. No-op if n <= 0 or not enough tokens
+// have been generated yet to form a window.
+inline void block_repeated_ngrams(Tensor& logits,
+                                   std::vector<int> const& generated,
+                                   int n)
+{
+    if (n <= 1) return;
+    int gen_n = (int)generated.size();
+    if (gen_n < n - 1) return;
+
+    // The (n-1)-token suffix that would become the start of a new n-gram
+    // if we picked some next token.
+    std::vector<int> suffix(generated.end() - (n - 1), generated.end());
+
+    float* p = logits.data_ptr();
+    int vocab_n = (int)logits.numel();
+
+    // Scan every historical n-gram; if its first (n-1) tokens match
+    // `suffix`, its last token is now forbidden as the next pick.
+    for (int start = 0; start + n <= gen_n; ++start) {
+        bool match = true;
+        for (int k = 0; k < n - 1; ++k) {
+            if (generated[start + k] != suffix[k]) { match = false; break; }
+        }
+        if (!match) continue;
+        int forbidden = generated[start + n - 1];
+        if (forbidden >= 0 && forbidden < vocab_n) {
+            p[forbidden] = -std::numeric_limits<float>::infinity();
+        }
+    }
 }
 
 // Apply temperature, top-k, top-p filtering, then draw one sample.
@@ -292,6 +366,22 @@ public:
                        : prompt_ids.back();
         result.token_ids = prompt_ids;
 
+        // Histogram of GENERATED tokens only (excludes the prompt — see
+        // GenerationConfig's field comments for why), sized to vocab so the
+        // penalty loop can index it directly without a hash map.
+        std::vector<int> token_counts(cfg.vocab_size, 0);
+        std::vector<int> generated_ids; // generated-only, for n-gram blocking
+        generated_ids.reserve(gc.max_new_tokens);
+
+        // Tail of decoded text, used to check stop_strings without
+        // re-decoding the whole sequence every step. Only the longest
+        // stop string's length of history needs to be kept.
+        std::string decoded_tail;
+        size_t max_stop_len = 0;
+        for (auto const& s : gc.stop_strings) max_stop_len = std::max(max_stop_len, s.size());
+        bool hit_stop = false;
+        size_t stop_match_len = 0;
+
         // ---- Decode loop
         for (int step = 0; step < gc.max_new_tokens; ++step) {
             if (context_used() >= cfg.max_seq_len) break;
@@ -305,11 +395,20 @@ public:
             // Single-token forward; each layer is load→rebind→run→free inside
             Tensor logits = forward({last_token}, true);
 
+            sampler::apply_repetition_penalties(logits, token_counts,
+                                                 gc.repetition_penalty,
+                                                 gc.frequency_penalty,
+                                                 gc.presence_penalty);
+            sampler::block_repeated_ngrams(logits, generated_ids, gc.no_repeat_ngram_size);
+
             int next_id = gc.do_sample
                 ? sampler::sample(logits, gc.temperature, gc.top_p, gc.top_k, rng)
                 : sampler::argmax(logits);
 
             result.token_ids.push_back(next_id);
+            generated_ids.push_back(next_id);
+            if (next_id >= 0 && next_id < (int)token_counts.size())
+                token_counts[next_id]++;
             result.tokens_generated++;
             last_token = next_id;
 
@@ -320,9 +419,44 @@ public:
                 result.hit_eos = true;
                 break;
             }
+
+            // Stop-string check: decode just this token's text and append
+            // to a rolling tail, trimmed to the longest stop string's
+            // length so this stays O(1) per step instead of re-decoding
+            // the whole sequence. Requires a tokenizer; silently skipped
+            // (not an error) if tok == nullptr — see GenerationConfig.
+            if (tok && !gc.stop_strings.empty()) {
+                decoded_tail += tok->decode_token(next_id);
+                if (decoded_tail.size() > max_stop_len * 2 + 64) {
+                    // Keep the tail bounded; +64 slack avoids trimming
+                    // mid-match on multi-byte UTF-8 sequences.
+                    decoded_tail.erase(0, decoded_tail.size() - (max_stop_len * 2 + 64));
+                }
+                for (auto const& stop : gc.stop_strings) {
+                    if (stop.empty()) continue;
+                    auto pos = decoded_tail.rfind(stop);
+                    if (pos != std::string::npos && pos + stop.size() == decoded_tail.size()) {
+                        hit_stop = true;
+                        stop_match_len = stop.size();
+                        break;
+                    }
+                }
+                if (hit_stop) break;
+            }
         }
 
-        if (tok) result.text = tok->decode(result.token_ids);
+        if (tok) {
+            result.text = tok->decode(result.token_ids);
+            // Trim the matched stop string itself off the end of the
+            // decoded text so callers don't have to strip it themselves —
+            // it's an instruction to STOP, not content the caller asked
+            // for. Token ids are left as-is (the stop string may span a
+            // token boundary oddly and there's no clean way to "un-append"
+            // a partial token), only the text is trimmed.
+            if (hit_stop && result.text.size() >= stop_match_len) {
+                result.text.erase(result.text.size() - stop_match_len);
+            }
+        }
         return result;
     }
 

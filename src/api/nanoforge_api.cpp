@@ -80,6 +80,11 @@ struct NfModel_t {
     std::unique_ptr<nf::Tokenizer>        tokenizer;
     std::string                           summary_cache;
     std::mutex                            mtx;
+    // Set via nf_set_stop_strings(); consumed by nf_generate_text/_ids.
+    // Persists across generate calls until changed/cleared, matching the
+    // header doc — unaffected by nf_reset_context() since that only
+    // touches the KV cache, not generation config.
+    std::vector<std::string>              stop_strings;
 
     bool ready() const { return model != nullptr; }
 };
@@ -105,6 +110,10 @@ static NfModelParams config_to_params(nf::ModelConfig const& c) {
     p.max_new_tokens = c.max_new_tokens;
     p.use_sampling   = c.do_sample ? 1 : 0;
     p.kv_cache_dtype = c.kv_cache_dtype;
+    p.repetition_penalty   = c.repetition_penalty;
+    p.frequency_penalty    = c.frequency_penalty;
+    p.presence_penalty     = c.presence_penalty;
+    p.no_repeat_ngram_size = c.no_repeat_ngram_size;
     return p;
 }
 
@@ -126,6 +135,10 @@ static nf::ModelConfig params_to_config(NfModelParams const& p) {
     c.max_new_tokens = p.max_new_tokens;
     c.do_sample      = p.use_sampling != 0;
     c.kv_cache_dtype = p.kv_cache_dtype;
+    c.repetition_penalty   = p.repetition_penalty;
+    c.frequency_penalty    = p.frequency_penalty;
+    c.presence_penalty     = p.presence_penalty;
+    c.no_repeat_ngram_size = p.no_repeat_ngram_size;
     return c;
 }
 
@@ -242,6 +255,26 @@ NF_API NfStatus nf_get_params(NfModel h, NfModelParams* out) {
     return NF_OK;
 }
 
+NF_API NfStatus nf_set_generation_params(NfModel h, NfModelParams const* p) {
+    NF_GUARD(h); NF_GUARD(p); NF_READY(h);
+    NF_TRY
+        std::lock_guard<std::mutex> lk(h->mtx);
+        auto& c = h->model->cfg;
+        // Only touch generation/sampling fields — see header doc for why
+        // architecture and kv_cache_dtype are deliberately excluded here.
+        c.temperature            = p->temperature;
+        c.top_p                  = p->top_p;
+        c.top_k                  = p->top_k;
+        c.max_new_tokens         = p->max_new_tokens;
+        c.do_sample              = p->use_sampling != 0;
+        c.repetition_penalty     = p->repetition_penalty;
+        c.frequency_penalty      = p->frequency_penalty;
+        c.presence_penalty       = p->presence_penalty;
+        c.no_repeat_ngram_size   = p->no_repeat_ngram_size;
+        return NF_OK;
+    NF_CATCH
+}
+
 // Override the context window at runtime (must be called before first inference).
 // Useful when you know you only need a short context and want to save RAM.
 NF_API NfStatus nf_set_ctx(NfModel h, int32_t ctx_len) {
@@ -352,6 +385,11 @@ NF_API NfStatus nf_generate_text(NfModel         h,
         gc.top_p          = h->model->cfg.top_p;
         gc.top_k          = h->model->cfg.top_k;
         gc.do_sample      = h->model->cfg.do_sample;
+        gc.repetition_penalty   = h->model->cfg.repetition_penalty;
+        gc.frequency_penalty    = h->model->cfg.frequency_penalty;
+        gc.presence_penalty     = h->model->cfg.presence_penalty;
+        gc.no_repeat_ngram_size = h->model->cfg.no_repeat_ngram_size;
+        gc.stop_strings         = h->stop_strings;
 
         if (callback) {
             gc.on_token = [&](int token_id) -> bool {
@@ -397,6 +435,11 @@ NF_API NfStatus nf_generate_ids(NfModel         h,
         gc.top_p          = h->model->cfg.top_p;
         gc.top_k          = h->model->cfg.top_k;
         gc.do_sample      = h->model->cfg.do_sample;
+        gc.repetition_penalty   = h->model->cfg.repetition_penalty;
+        gc.frequency_penalty    = h->model->cfg.frequency_penalty;
+        gc.presence_penalty     = h->model->cfg.presence_penalty;
+        gc.no_repeat_ngram_size = h->model->cfg.no_repeat_ngram_size;
+        gc.stop_strings         = h->stop_strings;
 
         if (callback) {
             gc.on_token = [&](int id) -> bool {
@@ -509,6 +552,24 @@ NF_API NfStatus nf_set_seed(NfModel h, uint32_t seed) {
     return NF_OK;
 }
 
+NF_API NfStatus nf_set_stop_strings(NfModel            h,
+                                      const char* const* stops,
+                                      int32_t             n_stops)
+{
+    NF_GUARD(h); NF_READY(h);
+    NF_TRY
+        std::lock_guard<std::mutex> lk(h->mtx);
+        h->stop_strings.clear();
+        if (stops && n_stops > 0) {
+            h->stop_strings.reserve((size_t)n_stops);
+            for (int32_t i = 0; i < n_stops; ++i) {
+                if (stops[i]) h->stop_strings.emplace_back(stops[i]);
+            }
+        }
+        return NF_OK;
+    NF_CATCH
+}
+
 } // extern "C"
 
 // ---------------------------------------------------------------------------
@@ -581,6 +642,10 @@ static nf::ModelConfig load_config_json(std::string const& path,
     cfg.layer_norm_eps= get_float("layer_norm_eps", 1e-5f);
     cfg.temperature   = get_float("temperature", 0.8f);
     cfg.top_p         = get_float("top_p",       0.9f);
+    cfg.repetition_penalty   = get_float("repetition_penalty",   1.0f);
+    cfg.frequency_penalty    = get_float("frequency_penalty",    0.0f);
+    cfg.presence_penalty     = get_float("presence_penalty",     0.0f);
+    cfg.no_repeat_ngram_size = get_int("no_repeat_ngram_size",   0);
     cfg.pre_norm      = get_bool("pre_norm",     true);
     cfg.use_rms_norm  = get_bool("use_rms_norm", false);
     cfg.tie_embeddings= get_bool("tie_embeddings",true);

@@ -114,6 +114,16 @@ struct ModelConfig {
     float top_p              = 0.9f;
     int   top_k              = 50;
     bool  do_sample          = true;
+    // See GenerationConfig (generation_config.hpp) for full documentation
+    // of these — same semantics, just the persisted/default-config copies.
+    // Deliberately excludes stop_strings: a vector<string> doesn't fit this
+    // struct's role as a flat, .nfw/JSON-persistable set of numeric knobs;
+    // stop strings are set per-call via GenerationConfig or via
+    // nf_set_stop_strings() in the C API instead.
+    float repetition_penalty = 1.0f;
+    float frequency_penalty  = 0.0f;
+    float presence_penalty   = 0.0f;
+    int   no_repeat_ngram_size = 0;
 
     // ---- Metadata --------------------------------------------------------
     std::string model_name    = "nanoforge-base";
