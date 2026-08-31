@@ -13,6 +13,9 @@
 #include "kv_cache.hpp"
 #include <string>
 #include <vector>
+#include <cmath>
+#include <limits>
+#include <algorithm>
 
 namespace nf {
 
@@ -180,6 +183,129 @@ public:
         return out;
     }
 
+    // Flash-attention-style forward for a single head, single thread.
+    // Q: [T, d_h]  K,V: [ctx_len, d_h]  ->  O: [T, d_h]
+    //
+    // Tiles queries into blocks of kBr rows and keys/values into blocks of
+    // kBc rows. For each query block, walks key blocks left-to-right
+    // maintaining, per query row:
+    //   m   = running max of raw (scaled) scores seen so far
+    //   l   = running sum of exp(score - m)          (softmax denominator)
+    //   acc = running sum of softmax_weight * V       (unnormalized output)
+    // Standard "online softmax" rescaling (Milakov & Gimelshein / FlashAttention):
+    // when a new block raises the running max from m to m_new, the old
+    // l and acc are rescaled by exp(m - m_new) before adding the new
+    // block's contribution, so the result is mathematically identical to
+    // computing full softmax over all of [0, ctx_len) at once — just
+    // without ever holding all of it in memory simultaneously.
+    //
+    // Peak extra memory per call: kBr*kBc (score tile) + kBr*d_h (accum) +
+    // 2*kBr (m, l) floats — independent of T and ctx_len. Compare to the
+    // old per_head path's T*ctx_len score buffer.
+    static void flash_attn_head(float const* Q, float const* K, float const* V,
+                                 float* O, int T, int ctx_len, int d_h,
+                                 float scale, bool causal) {
+        constexpr int kBr = 64;   // query rows per tile
+        constexpr int kBc = 64;   // key/value rows per tile
+
+        std::vector<float> m(kBr), l(kBr);
+        std::vector<float> acc((size_t)kBr * d_h);
+        std::vector<float> s_tile((size_t)kBr * kBc);
+
+        for (int q0 = 0; q0 < T; q0 += kBr) {
+            int br = std::min(kBr, T - q0);
+
+            std::fill(m.begin(), m.begin() + br, -std::numeric_limits<float>::infinity());
+            std::fill(l.begin(), l.begin() + br, 0.f);
+            std::fill(acc.begin(), acc.begin() + (size_t)br * d_h, 0.f);
+
+            // With a causal mask, query row q0+qi can only see keys up to
+            // (ctx_len - T) + q0 + qi (the "past" offset accounts for
+            // queries being the tail end of a longer KV-cache context).
+            // No key block beyond that index needs to be visited at all
+            // for this query tile, which additionally skips work that the
+            // old dense implementation always computed (score + mask to
+            // -1e30 + exp(-1e30)=0) — this is a real compute saving on
+            // top of the memory saving.
+            int past = ctx_len - T;
+            int k_limit = causal ? std::min(ctx_len, q0 + br + past) : ctx_len;
+
+            for (int k0 = 0; k0 < k_limit; k0 += kBc) {
+                int bc = std::min(kBc, k_limit - k0);
+
+                // s_tile[qi][kj] = scale * dot(Q[q0+qi], K[k0+kj])
+                for (int qi = 0; qi < br; ++qi) {
+                    float const* qrow = Q + (size_t)(q0 + qi) * d_h;
+                    for (int kj = 0; kj < bc; ++kj) {
+                        float const* krow = K + (size_t)(k0 + kj) * d_h;
+                        float dot = 0.f;
+                        for (int d = 0; d < d_h; ++d) dot += qrow[d] * krow[d];
+                        s_tile[(size_t)qi * kBc + kj] = dot * scale;
+                    }
+                }
+
+                // Causal masking within this tile (only the boundary block
+                // needs it — blocks fully inside the causal window need no
+                // per-element check, but we keep it simple and correct
+                // rather than special-casing the boundary block).
+                if (causal) {
+                    for (int qi = 0; qi < br; ++qi) {
+                        int qpos = q0 + qi + past;
+                        for (int kj = 0; kj < bc; ++kj) {
+                            int kpos = k0 + kj;
+                            if (kpos > qpos) s_tile[(size_t)qi * kBc + kj] = -std::numeric_limits<float>::infinity();
+                        }
+                    }
+                }
+
+                // Online softmax update, block-local max/sum then merge
+                // with the running (m, l, acc) — this is the core FA trick.
+                for (int qi = 0; qi < br; ++qi) {
+                    float* srow = &s_tile[(size_t)qi * kBc];
+
+                    float blk_max = -std::numeric_limits<float>::infinity();
+                    for (int kj = 0; kj < bc; ++kj) blk_max = std::max(blk_max, srow[kj]);
+                    if (blk_max == -std::numeric_limits<float>::infinity()) continue; // fully masked block
+
+                    float m_prev = m[qi];
+                    float m_new  = std::max(m_prev, blk_max);
+
+                    float blk_sum = 0.f;
+                    for (int kj = 0; kj < bc; ++kj) {
+                        float p = std::exp(srow[kj] - m_new);
+                        srow[kj] = p;               // reuse s_tile as the exp'd weights
+                        blk_sum += p;
+                    }
+
+                    // Rescale previous accumulators to the new max.
+                    float correction = (m_prev == -std::numeric_limits<float>::infinity())
+                                        ? 0.f : std::exp(m_prev - m_new);
+                    l[qi] = l[qi] * correction + blk_sum;
+
+                    float* arow = &acc[(size_t)qi * d_h];
+                    if (correction != 1.f)
+                        for (int d = 0; d < d_h; ++d) arow[d] *= correction;
+
+                    for (int kj = 0; kj < bc; ++kj) {
+                        float w = srow[kj];
+                        float const* vrow = V + (size_t)(k0 + kj) * d_h;
+                        for (int d = 0; d < d_h; ++d) arow[d] += w * vrow[d];
+                    }
+
+                    m[qi] = m_new;
+                }
+            }
+
+            // Normalize and write out this query tile.
+            for (int qi = 0; qi < br; ++qi) {
+                float inv_l = (l[qi] > 0.f) ? (1.f / l[qi]) : 0.f;
+                float const* arow = &acc[(size_t)qi * d_h];
+                float* orow = O + (size_t)(q0 + qi) * d_h;
+                for (int d = 0; d < d_h; ++d) orow[d] = arow[d] * inv_l;
+            }
+        }
+    }
+
 private:
     // Reshape [T, n_h * d_h] -> [n_h, T, d_h]  (new allocation)
     static Tensor reshape_heads(Tensor const& x, int T, int n_h, int d_h) {
@@ -215,6 +341,18 @@ private:
 
     // Scaled dot-product attention across heads
     // Q:  [n_h, T, d_h]   K,V: [n_h, ctx, d_h]  -> [n_h, T, d_h]
+    //
+    // GPU path (unchanged): materializes [T, ctx_len] scores via
+    // compute::gemm/softmax_inplace, since the GEMMs already live on the
+    // GPU and a tiled kernel there is a separate backend-level project
+    // (see FLASH_ATTENTION notes below sdp_heads).
+    //
+    // CPU path: flash-attention style tiling (flash_attn_head below).
+    // Never materializes the full [T, ctx_len] score matrix — bounds
+    // extra memory to O(kBr * kBc) per thread regardless of context
+    // length, which matters once ctx_len gets into the thousands during
+    // prefill (a naive [T,ctx_len] f32 buffer at T=ctx_len=8192 is 256MB,
+    // per head, per layer, times however many heads run concurrently).
     Tensor sdp_heads(Tensor const& Q, Tensor const& K, Tensor const& V,
                      int T, int ctx_len, bool causal) const {
         int n_h = n_heads, d_h = d_head;
@@ -228,33 +366,6 @@ private:
                      : 1.f / std::sqrt((float)d_h);
         Tensor out({n_h, T, d_h});
 
-        auto per_head = [&](int64_t h) {
-            Tensor Qh = Tensor::from_ptr(
-                const_cast<float*>(Q.data_ptr()) + h * T * d_h, {T, d_h});
-            Tensor Kh = Tensor::from_ptr(
-                const_cast<float*>(K.data_ptr()) + h * ctx_len * d_h, {ctx_len, d_h});
-            Tensor Vh = Tensor::from_ptr(
-                const_cast<float*>(V.data_ptr()) + h * ctx_len * d_h, {ctx_len, d_h});
-
-            Tensor Kht = ops::transpose_last2(Kh);     // [d_h, ctx_len] — CPU (no IBackend transpose)
-            Tensor scores({T, ctx_len});
-            compute::gemm(Qh, Kht, scores, scale, 0.f, false, false);
-
-            if (causal) {
-                // Causal mask: query at pos p can only attend to k <= p
-                // With KV cache, past_offset shifts things
-                float* ps = scores.data_ptr();
-                int past = ctx_len - T;
-                for (int qi = 0; qi < T; ++qi)
-                    for (int ki = qi + past + 1; ki < ctx_len; ++ki)
-                        ps[qi * ctx_len + ki] = -1e30f;
-            }
-
-            compute::softmax_inplace(scores);
-            Tensor outh = Tensor::from_ptr(out.data_ptr() + h * T * d_h, {T, d_h});
-            compute::gemm(scores, Vh, outh, 1.f, 0.f, false, false);
-        };
-
         if (compute::gpu_active()) {
             // GPU backends (sycl_backend.hpp / OpenCLBackend's dispatch_*)
             // use a single command queue / SYCL queue with no internal
@@ -265,14 +376,47 @@ private:
             // sequentially on the calling thread is the correct tradeoff —
             // losing CPU-side head parallelism is expected once the GEMMs
             // themselves are no longer running on CPU.
-            for (int64_t h = 0; h < n_h; ++h) per_head(h);
-        } else {
-            ops::parallel_for(n_h, [&](int64_t h0, int64_t h1) {
-                for (int64_t h = h0; h < h1; ++h) per_head(h);
-            });
+            auto per_head_gpu = [&](int64_t h) {
+                Tensor Qh = Tensor::from_ptr(
+                    const_cast<float*>(Q.data_ptr()) + h * T * d_h, {T, d_h});
+                Tensor Kh = Tensor::from_ptr(
+                    const_cast<float*>(K.data_ptr()) + h * ctx_len * d_h, {ctx_len, d_h});
+                Tensor Vh = Tensor::from_ptr(
+                    const_cast<float*>(V.data_ptr()) + h * ctx_len * d_h, {ctx_len, d_h});
+
+                Tensor Kht = ops::transpose_last2(Kh);     // [d_h, ctx_len] — CPU (no IBackend transpose)
+                Tensor scores({T, ctx_len});
+                compute::gemm(Qh, Kht, scores, scale, 0.f, false, false);
+
+                if (causal) {
+                    float* ps = scores.data_ptr();
+                    int past = ctx_len - T;
+                    for (int qi = 0; qi < T; ++qi)
+                        for (int ki = qi + past + 1; ki < ctx_len; ++ki)
+                            ps[qi * ctx_len + ki] = -1e30f;
+                }
+
+                compute::softmax_inplace(scores);
+                Tensor outh = Tensor::from_ptr(out.data_ptr() + h * T * d_h, {T, d_h});
+                compute::gemm(scores, Vh, outh, 1.f, 0.f, false, false);
+            };
+            for (int64_t h = 0; h < n_h; ++h) per_head_gpu(h);
+            return out;
         }
+
+        // --- CPU: tiled / online-softmax attention, per head, in parallel ---
+        ops::parallel_for(n_h, [&](int64_t h0, int64_t h1) {
+            for (int64_t h = h0; h < h1; ++h) {
+                float const* Qh = Q.data_ptr() + h * T * d_h;
+                float const* Kh = K.data_ptr() + h * ctx_len * d_h;
+                float const* Vh = V.data_ptr() + h * ctx_len * d_h;
+                float*       Oh = out.data_ptr() + h * T * d_h;
+                flash_attn_head(Qh, Kh, Vh, Oh, T, ctx_len, d_h, scale, causal);
+            }
+        });
         return out;
     }
+
 
     // Merge [n_h, T, d_h] -> [T, n_h * d_h]
     static void merge_heads(Tensor const& x, Tensor& dst, int T, int n_h, int d_h) {
