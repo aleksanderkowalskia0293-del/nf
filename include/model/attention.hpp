@@ -342,10 +342,17 @@ private:
     // Scaled dot-product attention across heads
     // Q:  [n_h, T, d_h]   K,V: [n_h, ctx, d_h]  -> [n_h, T, d_h]
     //
-    // GPU path (unchanged): materializes [T, ctx_len] scores via
-    // compute::gemm/softmax_inplace, since the GEMMs already live on the
-    // GPU and a tiled kernel there is a separate backend-level project
-    // (see FLASH_ATTENTION notes below sdp_heads).
+    // GPU path: dispatches through the backend's fused flash-attention
+    // kernel (active_backend().sdp_attention() — SYCLBackend::dispatch_attention
+    // / OpenCLBackend::dispatch_attention), which fuses QK^T + online softmax
+    // + weighted-V into a single kernel launch and never materializes the
+    // full [T, ctx_len] score matrix, mirroring the CPU tiling below. Falls
+    // back to the non-fused gemm/mask/softmax/gemm sequence (still GPU-
+    // routed via compute::) when the fused kernel can't handle this call —
+    // either because the shape falls outside what dispatch_attention
+    // supports (see its own guards) or because attention_multiplier (MuP)
+    // is set: the fused kernels hardcode the standard 1/sqrt(d_head) scale
+    // and have no parameter for a caller-supplied override.
     //
     // CPU path: flash-attention style tiling (flash_attn_head below).
     // Never materializes the full [T, ctx_len] score matrix — bounds
@@ -361,12 +368,26 @@ private:
         // modeling_granitemoehybrid.py: "self.scaling = config.attention_multiplier
         // # Only diff with llama". The two are never combined.
         // Sentinel 0.0f means "not set by config" -> fall back to standard scaling.
-        float scale = (attention_multiplier != 0.0f)
-                     ? attention_multiplier
-                     : 1.f / std::sqrt((float)d_h);
-        Tensor out({n_h, T, d_h});
+        bool has_custom_scale = (attention_multiplier != 0.0f);
+        float scale = has_custom_scale ? attention_multiplier : 1.f / std::sqrt((float)d_h);
 
         if (compute::gpu_active()) {
+            // The fused kernel's contract (see SYCLBackend/OpenCLBackend
+            // dispatch_attention) is the standard 1/sqrt(d_head) scale only,
+            // so a custom attention_multiplier must skip it entirely and use
+            // the gemm-based path below instead.
+            if (!has_custom_scale) {
+                Tensor out = nf::backend::active_backend().sdp_attention(Q, K, V, causal);
+                // active_backend().sdp_attention() itself falls back to
+                // ops::sdp_attention (CPU) on any dispatch failure, so `out`
+                // is always valid here — no separate failure path to handle.
+                if (out.shape == Shape({n_h, T, d_h})) return out;
+                // Defensive: an unexpected shape (e.g. a future backend
+                // returning something other than [n_h,T,d_h]) falls through
+                // to the explicit gemm-based path rather than propagating a
+                // shape mismatch to the caller.
+            }
+
             // GPU backends (sycl_backend.hpp / OpenCLBackend's dispatch_*)
             // use a single command queue / SYCL queue with no internal
             // locking. Calling compute::gemm/softmax_inplace concurrently
@@ -376,6 +397,7 @@ private:
             // sequentially on the calling thread is the correct tradeoff —
             // losing CPU-side head parallelism is expected once the GEMMs
             // themselves are no longer running on CPU.
+            Tensor out({n_h, T, d_h});
             auto per_head_gpu = [&](int64_t h) {
                 Tensor Qh = Tensor::from_ptr(
                     const_cast<float*>(Q.data_ptr()) + h * T * d_h, {T, d_h});
@@ -404,6 +426,7 @@ private:
             return out;
         }
 
+        Tensor out({n_h, T, d_h});
         // --- CPU: tiled / online-softmax attention, per head, in parallel ---
         ops::parallel_for(n_h, [&](int64_t h0, int64_t h1) {
             for (int64_t h = h0; h < h1; ++h) {

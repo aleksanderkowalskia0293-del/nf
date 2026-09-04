@@ -200,6 +200,61 @@ public:
     WeightMap    wm;
     std::mt19937 rng{42};
 
+    TransformerModel() = default;
+
+    // TransformerModel is move-only (WeightMap itself is move-only — see
+    // weights.hpp), but move can't just be the implicit member-wise
+    // default here. bind_weights() hands out raw pointers that are
+    // self-referential in two distinct ways:
+    //   - embed_w/ln_final_w/.../layers[l].ln1_w etc. point AT elements of
+    //     this->wm.tensors (an unordered_map) — these stay valid across a
+    //     move because the map's own move steals its node/bucket storage
+    //     rather than relocating individual elements.
+    //   - layers[l].wm_ptr/cfg_ptr point AT this->wm / this->cfg
+    //     THEMSELVES (the WeightMap/ModelConfig objects, not their
+    //     contents) — these do NOT survive a move: after `other` is
+    //     moved-from, its wm/cfg member addresses are gone, but wm_ptr/
+    //     cfg_ptr inside the (also moved) `layers` still hold those old
+    //     addresses. Left unfixed, the very first rebind() call after the
+    //     move (or any streaming forward pass) dereferences a pointer into
+    //     a destroyed object — undefined behaviour that shows up as heap
+    //     corruption / a crash inside unordered_map's internals, often far
+    //     from this constructor and easy to misdiagnose as an STL bug.
+    // The fix: move the plain data members, then re-run
+    // bind_weight_pointers() so every raw pointer (both kinds above) is
+    // re-derived fresh against *this rather than trusting stale addresses
+    // to still be correct. Deliberately NOT bind_weights(): that also
+    // calls reset_kv_cache(), which would silently wipe the kv_caches we
+    // just moved in (e.g. discarding an in-progress generation's context
+    // if the owning TransformerModel gets relocated mid-use). Cheap:
+    // bind_weight_pointers() only does map lookups + pointer arithmetic,
+    // no tensor data is copied or reallocated.
+    TransformerModel(TransformerModel&& o) noexcept
+        : cfg(std::move(o.cfg))
+        , kv_caches(std::move(o.kv_caches))
+        , wm(std::move(o.wm))
+        , rng(o.rng)
+    {
+        layers.resize(cfg.n_layers);
+        if (!wm.tensors.empty()) bind_weight_pointers();
+    }
+
+    TransformerModel& operator=(TransformerModel&& o) noexcept {
+        if (this == &o) return *this;
+        cfg       = std::move(o.cfg);
+        kv_caches = std::move(o.kv_caches);
+        wm        = std::move(o.wm);
+        rng       = o.rng;
+        layers.clear();
+        layers.resize(cfg.n_layers);
+        embed_w = pos_embed_w = ln_final_w = ln_final_b = lm_head_w = nullptr;
+        if (!wm.tensors.empty()) bind_weight_pointers();
+        return *this;
+    }
+
+    TransformerModel(TransformerModel const&)            = delete;
+    TransformerModel& operator=(TransformerModel const&) = delete;
+
     // -----------------------------------------------------------------------
     // init() — set config, size layer array. Does NOT allocate weights.
     // Follow with:  wm = WeightMap::random_init(cfg)  OR  wm.load(path)
@@ -216,6 +271,19 @@ public:
     // bind_weights() — hook weight pointers after wm is populated
     // -----------------------------------------------------------------------
     void bind_weights() {
+        bind_weight_pointers();
+        reset_kv_cache();
+    }
+
+    // Re-derives every raw pointer this object hands out (embed_w, ln_*_w,
+    // lm_head_w, and each layer's own bound pointers, including
+    // TransformerBlock::wm_ptr/cfg_ptr) against *this's own wm/cfg, without
+    // touching kv_caches. Split out from bind_weights() so the move
+    // constructor/assignment can re-point everything after relocating wm
+    // and cfg without discarding kv_caches (which it moves in directly,
+    // preserving any tokens already generated) the way calling the
+    // KV-cache-resetting bind_weights() would.
+    void bind_weight_pointers() {
         embed_w    = &wm.get("embed.weight");
         ln_final_w = &wm.get("ln_final.weight");
 
@@ -233,8 +301,6 @@ public:
             std::string prefix = "layers." + std::to_string(l);
             layers[l].bind(wm, prefix, cfg);
         }
-
-        reset_kv_cache();
     }
 
     // -----------------------------------------------------------------------
@@ -301,7 +367,25 @@ public:
         // In mmap/full mode these are all no-ops.
         for (int l = 0; l < cfg.n_layers; ++l) {
             wm.load_layer(l);           // no-op unless streaming
-            layers[l].rebind();         // refresh ptrs after load (streaming only)
+            // rebind() re-derives layers[l]'s raw Tensor* pointers from
+            // wm_ptr (the WeightMap this layer was originally bound
+            // against). Only meaningful in streaming mode, where
+            // load_layer() just replaced those tensors' backing storage —
+            // in mmap/full mode the tensors bound at bind_weights() time
+            // never move, so this is not just unnecessary but actively
+            // unsafe to call unconditionally: wm_ptr was captured as
+            // &(this->wm) at bind_weights() time, and if this
+            // TransformerModel was itself relocated since then (e.g.
+            // returned by value from a factory function without NRVO —
+            // legal and NOT guaranteed to be elided for a named local,
+            // unlike a function's own prvalue return), wm_ptr is left
+            // pointing at the address of the pre-move object's `wm`
+            // member, not this one. Dereferencing it then reads freed
+            // memory. Guarding on is_streaming() (the only mode that
+            // actually needs rebind()) avoids that dereference entirely
+            // in the common (non-streaming) case.
+            if (wm.is_streaming())
+                layers[l].rebind();     // refresh ptrs after load (streaming only)
             KVCache* cache = use_cache ? &kv_caches[l] : nullptr;
             x = layers[l].forward_v2(x, cache);
             if (wm.is_streaming() && !use_cache)

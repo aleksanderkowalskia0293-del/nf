@@ -9,6 +9,7 @@
 // =============================================================================
 
 #include "../model/tensor.hpp"
+#include "../model/ops.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -161,8 +162,7 @@ public:
             << "\n  softmax_inplace : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
             << "\n  gelu_inplace    : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
             << "\n  add_inplace     : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
-            << "\n  attention (fused): CPU (no fused SYCL attention kernel exists — "
-               "the softmax-attention core is built from the ops above, called once per head)";
+            << "\n  attention (fused): " << (queue_ ? (dev_upper + " (fused flash_attention kernel: QK^T + online softmax + weighted-V in one launch)") : "CPU (fallback — no active queue)");
         return oss.str();
     }
 
@@ -474,6 +474,32 @@ public:
         copy_to_host(dst, d_alloc);
     }
 
+    // Fused scaled-dot-product attention. Not part of IBackend (like
+    // OpenCLBackend::sdp_attention, ops.hpp's sdp_attention is a free
+    // function, not a virtual method), but exposed here so callers that
+    // already hold a SYCLBackend can opt into the fused GPU path directly;
+    // falls back to ops::sdp_attention on CPU / on any dispatch failure.
+    // Q, K, V: [n_h, T_or_ctx_len, d_h] batched (3D) layout — matches the
+    // per-head view layout ops::sdp_attention's batched path builds via
+    // Tensor::from_ptr, and matches what AttentionBlock::sdp_heads passes
+    // to OpenCLBackend's equivalent method.
+    Tensor sdp_attention(Tensor const& Q, Tensor const& K, Tensor const& V, bool causal) const override {
+        if (queue_ && available_) {
+            try {
+                Tensor out;
+                if (dispatch_attention(Q, K, V, causal, out)) return out;
+            } catch (std::exception const&) {
+                // Fall through to CPU. A dispatch-time exception (e.g. the
+                // SYCL runtime rejecting the launch on this particular
+                // device) must not propagate out of an op entry point that
+                // every caller assumes is noexcept-equivalent -- same
+                // contract as gemm/layer_norm/etc above.
+            } catch (...) {
+            }
+        }
+        return ops::sdp_attention(Q, K, V, causal);
+    }
+
 private:
     mutable std::optional<sycl::queue> queue_;
     mutable std::vector<sycl::event> pending_events_;
@@ -481,6 +507,173 @@ private:
     bool available_{false};
     std::string info_{"SYCL: not initialised"};
     mutable CpuBackend fallback_;
+
+    // Real dispatch through a fused SYCL flash-attention kernel. Returns
+    // false (falls back to CPU via the public sdp_attention() wrapper) on
+    // any shape the kernel doesn't support, matching the pattern used by
+    // gemm/layer_norm/softmax_inplace/gelu_inplace/add_inplace above and by
+    // OpenCLBackend::dispatch_attention.
+    //
+    // Algorithm mirrors OpenCLBackend::dispatch_attention's flash_attention
+    // OpenCL kernel exactly (same scale, same causal-mask condition
+    // `ki > qi + ctx_len - T`, same online-softmax rescaling), so results
+    // agree with both ops::sdp_attention and AttentionBlock::flash_attn_head
+    // up to float rounding. One work-group of kKvTile work-items per (head,
+    // query-row); the group cooperatively streams over K/V in kKvTile-row
+    // tiles, keeping only a running (max, sum, d_h-wide accumulator) in
+    // SYCL local memory — the full [T, ctx_len] score matrix is never
+    // materialized. d_h must fit in local memory (kMaxDh); larger head
+    // dims fall back to CPU.
+    bool dispatch_attention(Tensor const& Q, Tensor const& K, Tensor const& V,
+                             bool causal, Tensor& out) const {
+        if (Q.ndim() != 3 || K.ndim() != 3 || V.ndim() != 3) return false;
+        int n_h = Q.dim(0);
+        int T = Q.dim(1);
+        int d_h = Q.dim(2);
+        int ctx_len = K.dim(1);
+        if (K.dim(0) != n_h || V.dim(0) != n_h) return false;
+        if (K.dim(2) != d_h || V.dim(2) != d_h || V.dim(1) != ctx_len) return false;
+        constexpr int kMaxDh = 256;
+        if (d_h <= 0 || d_h > kMaxDh) return false;
+        if (n_h <= 0 || T <= 0 || ctx_len <= 0) return false;
+
+        out = Tensor({n_h, T, d_h});
+
+        auto* q_alloc = ensure_allocation_for(Q);
+        auto* k_alloc = ensure_allocation_for(K);
+        auto* v_alloc = ensure_allocation_for(V);
+        auto* o_alloc = ensure_output_allocation(out);
+        if (!q_alloc || !k_alloc || !v_alloc || !o_alloc ||
+            !q_alloc->ptr || !k_alloc->ptr || !v_alloc->ptr || !o_alloc->ptr) {
+            return false;
+        }
+        copy_to_device(Q, q_alloc);
+        copy_to_device(K, k_alloc);
+        copy_to_device(V, v_alloc);
+
+        auto* pQ = static_cast<float const*>(q_alloc->ptr);
+        auto* pK = static_cast<float const*>(k_alloc->ptr);
+        auto* pV = static_cast<float const*>(v_alloc->ptr);
+        auto* pO = static_cast<float*>(o_alloc->ptr);
+
+        constexpr int kKvTile = 64;
+        float scale = 1.0f / std::sqrt(static_cast<float>(d_h));
+        int causal_i = causal ? 1 : 0;
+
+        try {
+            auto e = queue_->submit([&](sycl::handler& h) {
+                // Local (work-group-shared) scratch: kKvTile-wide score/
+                // reduction buffers, plus a d_h-wide running output
+                // accumulator — same roles as the OpenCL kernel's
+                // __local scores_tile/red_buf/acc_out.
+                sycl::local_accessor<float, 1> scores_tile(sycl::range<1>(kKvTile), h);
+                sycl::local_accessor<float, 1> red_buf(sycl::range<1>(kKvTile), h);
+                sycl::local_accessor<float, 1> acc_out(sycl::range<1>(kMaxDh), h);
+                sycl::local_accessor<float, 1> run_max(sycl::range<1>(1), h);
+                sycl::local_accessor<float, 1> run_sum(sycl::range<1>(1), h);
+
+                sycl::range<2> local{static_cast<std::size_t>(kKvTile), 1};
+                sycl::range<2> global{static_cast<std::size_t>(n_h) * kKvTile,
+                                       static_cast<std::size_t>(T)};
+
+                h.parallel_for(sycl::nd_range<2>(global, local), [=](sycl::nd_item<2> it) {
+                    int hgroup = static_cast<int>(it.get_group(0));
+                    int qi     = static_cast<int>(it.get_group(1));
+                    int lid    = static_cast<int>(it.get_local_id(0));
+                    if (hgroup >= n_h || qi >= T) return;
+
+                    int qbase  = hgroup * T * d_h + qi * d_h;
+                    int kvbase = hgroup * ctx_len * d_h;
+
+                    for (int d = lid; d < d_h; d += kKvTile) acc_out[d] = 0.0f;
+                    if (lid == 0) { run_max[0] = -std::numeric_limits<float>::infinity(); run_sum[0] = 0.0f; }
+                    it.barrier(sycl::access::fence_space::local_space);
+
+                    int n_tiles = (ctx_len + kKvTile - 1) / kKvTile;
+                    for (int t = 0; t < n_tiles; ++t) {
+                        int kv_off = t * kKvTile;
+                        int ki = kv_off + lid;
+
+                        float score = -std::numeric_limits<float>::infinity();
+                        if (ki < ctx_len) {
+                            bool masked = causal_i && (ki > qi + ctx_len - T);
+                            if (!masked) {
+                                float acc = 0.0f;
+                                int kval = kvbase + ki * d_h;
+                                for (int d = 0; d < d_h; ++d) acc += pQ[qbase + d] * pK[kval + d];
+                                score = acc * scale;
+                            }
+                        }
+                        scores_tile[lid] = score;
+                        it.barrier(sycl::access::fence_space::local_space);
+
+                        // Block-max reduction across the tile.
+                        red_buf[lid] = score;
+                        it.barrier(sycl::access::fence_space::local_space);
+                        for (int stride = kKvTile / 2; stride > 0; stride >>= 1) {
+                            if (lid < stride) {
+                                float other = red_buf[lid + stride];
+                                if (other > red_buf[lid]) red_buf[lid] = other;
+                            }
+                            it.barrier(sycl::access::fence_space::local_space);
+                        }
+                        float tile_max = red_buf[0];
+                        it.barrier(sycl::access::fence_space::local_space);
+
+                        float new_max = sycl::max(run_max[0], tile_max);
+                        float correction = (run_max[0] == -std::numeric_limits<float>::infinity())
+                                            ? 0.0f : sycl::exp(run_max[0] - new_max);
+                        float p = (scores_tile[lid] == -std::numeric_limits<float>::infinity())
+                                  ? 0.0f : sycl::exp(scores_tile[lid] - new_max);
+
+                        // Block-sum reduction of the exp'd scores (softmax
+                        // denominator contribution from this tile).
+                        red_buf[lid] = p;
+                        it.barrier(sycl::access::fence_space::local_space);
+                        for (int stride = kKvTile / 2; stride > 0; stride >>= 1) {
+                            if (lid < stride) red_buf[lid] += red_buf[lid + stride];
+                            it.barrier(sycl::access::fence_space::local_space);
+                        }
+                        float tile_sum = red_buf[0];
+                        it.barrier(sycl::access::fence_space::local_space);
+
+                        // Rescale the running output accumulator and add
+                        // this tile's weighted-V contribution.
+                        for (int d = lid; d < d_h; d += kKvTile) {
+                            float pv = 0.0f;
+                            for (int j = 0; j < kKvTile; ++j) {
+                                int kj = kv_off + j;
+                                if (kj >= ctx_len) break;
+                                float pj = (scores_tile[j] == -std::numeric_limits<float>::infinity())
+                                           ? 0.0f : sycl::exp(scores_tile[j] - new_max);
+                                pv += pj * pV[kvbase + kj * d_h + d];
+                            }
+                            acc_out[d] = acc_out[d] * correction + pv;
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+
+                        if (lid == 0) {
+                            run_sum[0] = run_sum[0] * correction + tile_sum;
+                            run_max[0] = new_max;
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+                    }
+
+                    float inv_sum = 1.0f / (run_sum[0] + 1e-9f);
+                    for (int d = lid; d < d_h; d += kKvTile) {
+                        pO[qbase + d] = acc_out[d] * inv_sum;
+                    }
+                });
+            });
+            pending_events_.push_back(e);
+            synchronize();
+        } catch (std::exception const&) {
+            return false;
+        }
+
+        copy_to_host(out, o_alloc);
+        return true;
+    }
 
     static sycl::device select_preferred_device(std::vector<sycl::device> const& devices) {
         if (devices.empty()) throw std::runtime_error("no SYCL devices");
@@ -628,6 +821,11 @@ public:
     void softmax_inplace(Tensor& t) const override { fallback_.softmax_inplace(t); }
     void gelu_inplace(Tensor& t) const override { fallback_.gelu_inplace(t); }
     void add_inplace(Tensor& dst, Tensor const& src) const override { fallback_.add_inplace(dst, src); }
+
+    // No SYCL toolchain compiled in — always the CPU flash-attention path.
+    Tensor sdp_attention(Tensor const& Q, Tensor const& K, Tensor const& V, bool causal) const override {
+        return ops::sdp_attention(Q, K, V, causal);
+    }
 
 private:
     mutable CpuBackend fallback_;

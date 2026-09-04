@@ -66,6 +66,18 @@ struct IBackend {
     virtual void softmax_inplace(Tensor& t) const = 0;
     virtual void gelu_inplace(Tensor& t)   const = 0;
     virtual void add_inplace(Tensor& dst, Tensor const& src) const = 0;
+
+    // Fused scaled-dot-product (flash) attention. Q, K, V: [n_h, T_or_ctx_len,
+    // d_h] batched (3D) layout — see AttentionBlock::sdp_heads. Default
+    // implementation just calls the CPU flash-attention path in ops.hpp, so
+    // backends that don't have a fused kernel (or fail to dispatch one) need
+    // not override this at all. GPU backends override it to attempt a real
+    // on-device fused kernel first, falling back to this same CPU path on
+    // any unsupported shape or dispatch failure.
+    virtual Tensor sdp_attention(Tensor const& Q, Tensor const& K, Tensor const& V,
+                                  bool causal) const {
+        return ops::sdp_attention(Q, K, V, causal);
+    }
 };
 
 // ---------------------------------------------------------------------------

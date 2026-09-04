@@ -562,36 +562,53 @@ void test_gpu_routing_falls_back_on_cpu_backend() {
 #endif // NF_USE_SYCL || NF_USE_OPENCL
 
 // ---------------------------------------------------------------------------
-int main() {
-    std::cout << "=== NanoForge Model Tests ===\n";
+// RUN() prints the test name before AND after it runs, flushing both times.
+// stdout is fully buffered (not line-buffered) when a test binary's output
+// is captured through a pipe rather than a real console -- exactly what
+// ctest does. Without an explicit flush, a crash anywhere in the test list
+// can discard the ENTIRE buffered log, making every crash look like it
+// happened before main()'s first line even ran. Flushing after each test
+// means a crash now leaves a log that ends at "  START <name>" with no
+// matching "  ok <name>", identifying the culprit directly instead of
+// requiring a debugger session to find it.
+#define RUN(fn) do { \
+    std::cout << "  START " #fn "\n" << std::flush; \
+    fn(); \
+    std::cout << "  ok    " #fn "\n" << std::flush; \
+} while (0)
 
-    test_config_check();
-    test_param_count();
-    test_weight_map_keys();
-    test_weight_shapes();
-    test_forward_output_shape();
-    test_forward_single_token();
-    test_kvcache_incremental_equals_full();
-    test_generate_returns_tokens();
-    test_generate_eos_stops();
-    test_repetition_penalty_reduces_repeats();
-    test_repetition_penalty_is_noop_at_default();
-    test_frequency_and_presence_penalty_change_output();
-    test_no_repeat_ngram_blocks_exact_loops();
-    test_no_repeat_ngram_zero_is_noop();
-    test_stop_string_truncates_output();
-    test_stop_strings_empty_is_noop();
-    test_stop_strings_ignored_without_tokenizer();
-    test_learned_pe_rejects_overflow();
-    test_reset_context();
-    test_weights_save_load(get_tmp_dir());
-    test_model_presets();
+int main() {
+    std::cout << "=== NanoForge Model Tests ===\n" << std::flush;
+
+    RUN(test_config_check);
+    RUN(test_param_count);
+    RUN(test_weight_map_keys);
+    RUN(test_weight_shapes);
+    RUN(test_forward_output_shape);
+    RUN(test_forward_single_token);
+    RUN(test_kvcache_incremental_equals_full);
+    RUN(test_generate_returns_tokens);
+    RUN(test_generate_eos_stops);
+    RUN(test_repetition_penalty_reduces_repeats);
+    RUN(test_repetition_penalty_is_noop_at_default);
+    RUN(test_frequency_and_presence_penalty_change_output);
+    RUN(test_no_repeat_ngram_blocks_exact_loops);
+    RUN(test_no_repeat_ngram_zero_is_noop);
+    RUN(test_stop_string_truncates_output);
+    RUN(test_stop_strings_empty_is_noop);
+    RUN(test_stop_strings_ignored_without_tokenizer);
+    RUN(test_learned_pe_rejects_overflow);
+    RUN(test_reset_context);
+    { auto tmp = get_tmp_dir(); std::cout << "  START test_weights_save_load\n" << std::flush;
+      test_weights_save_load(tmp);
+      std::cout << "  ok    test_weights_save_load\n" << std::flush; }
+    RUN(test_model_presets);
 
 #if defined(NF_USE_SYCL) || defined(NF_USE_OPENCL)
-    test_gpu_routing_falls_back_on_cpu_backend();
-    test_gpu_routing_matches_cpu();
+    RUN(test_gpu_routing_falls_back_on_cpu_backend);
+    RUN(test_gpu_routing_matches_cpu);
 #endif
 
-    std::cout << "Results: " << g_pass << " passed, " << g_fail << " failed\n";
+    std::cout << "Results: " << g_pass << " passed, " << g_fail << " failed\n" << std::flush;
     return g_fail > 0 ? 1 : 0;
 }

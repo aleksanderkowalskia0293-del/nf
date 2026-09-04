@@ -163,7 +163,7 @@ public:
     // Q, K, V: [n_h, T_or_ctx_len, d_h] batched (3D) layout — matches the
     // per-head view layout ops::sdp_attention's batched path builds via
     // Tensor::from_ptr.
-    Tensor sdp_attention(Tensor const& Q, Tensor const& K, Tensor const& V, bool causal) const {
+    Tensor sdp_attention(Tensor const& Q, Tensor const& K, Tensor const& V, bool causal) const override {
 #if defined(NF_USE_OPENCL)
         if (available_) {
             Tensor out;
@@ -522,6 +522,11 @@ public:
     void softmax_inplace(Tensor& t) const override { fallback_.softmax_inplace(t); }
     void gelu_inplace(Tensor& t)    const override { fallback_.gelu_inplace(t); }
     void add_inplace(Tensor& dst, Tensor const& src) const override { fallback_.add_inplace(dst, src); }
+
+    // No SYCL toolchain compiled in — always the CPU flash-attention path.
+    Tensor sdp_attention(Tensor const& Q, Tensor const& K, Tensor const& V, bool causal) const override {
+        return ops::sdp_attention(Q, K, V, causal);
+    }
 
     // Optional capabilities
     std::vector<std::string> available_devices() const override { return {}; }
