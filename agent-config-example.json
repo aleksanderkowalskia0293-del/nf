@@ -1,0 +1,22 @@
+{
+  "sandbox_backend": "auto",
+
+  "workspace_dir": "./nf_agent_workspace",
+  "max_agent_turns": 25,
+  "max_tool_output_bytes": 8192,
+
+  "podman_binary_path": "podman",
+  "podman_image": "docker.io/library/alpine:3.20",
+
+  "hyperv_base_vhd": "C:\\nanoforge\\build_test\\base.vhdx",
+  "hyperv_vm_memory_mb": 2048,
+  "hyperv_vm_cpu_count": 2,
+
+  "limits": {
+    "cpu_count": 2,
+    "memory_mb": 2048,
+    "timeout_sec": 60,
+    "disk_quota_mb": 4096,
+    "network_enabled": false
+  }
+}
