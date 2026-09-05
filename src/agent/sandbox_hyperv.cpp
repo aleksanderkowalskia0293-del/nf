@@ -50,6 +50,64 @@ std::string json_escape(std::string const& s) {
     return out;
 }
 
+#ifdef _WIN32
+// Every HCS entry point takes PCWSTR (UTF-16), while the rest of this
+// codebase — and NanoForge generally — works in UTF-8 std::string. These
+// two helpers are the single conversion point so call sites just pass
+// std::string and get a std::wstring back (or vice versa), rather than
+// hand-rolling MultiByteToWideChar/WideCharToMultiByte at every call.
+std::wstring utf8_to_wide(std::string const& s) {
+    if (s.empty()) return std::wstring();
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), len);
+    return w;
+}
+
+std::string wide_to_utf8(PCWSTR w) {
+    if (!w || !*w) return std::string();
+    int len = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return std::string();
+    std::string s(static_cast<size_t>(len - 1), '\0'); // len includes the null terminator
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), len, nullptr, nullptr);
+    return s;
+}
+
+// HcsGetProcessProperties/HcsTerminateProcess (like every other real HCS
+// call) are async: you fire the call with an operation handle, then wait
+// for it with HcsWaitForOperationResult, which optionally hands back a
+// JSON result string the caller must free with LocalFree. This wraps
+// that wait+optional-result-capture pattern once instead of repeating it
+// at every call site.
+HRESULT wait_operation(HCS_OPERATION op, DWORD timeout_ms, std::string* out_result_json) {
+    PWSTR result_wstr = nullptr;
+    HRESULT hr = HcsWaitForOperationResult(op, timeout_ms, &result_wstr);
+    if (result_wstr) {
+        if (out_result_json) *out_result_json = wide_to_utf8(result_wstr);
+        LocalFree(result_wstr);
+    }
+    return hr;
+}
+
+// The operation started by HcsCreateProcess specifically must be waited
+// on with HcsWaitForOperationResultAndProcessInfo (not the plain
+// HcsWaitForOperationResult above) to get back the HCS_PROCESS_INFORMATION
+// block containing the guest process id and stdio pipe HANDLEs — the
+// plain variant only returns the JSON result document, silently dropping
+// those handles.
+HRESULT wait_process_creation(HCS_OPERATION op, DWORD timeout_ms,
+                               HCS_PROCESS_INFORMATION* out_process_info,
+                               std::string* out_result_json) {
+    PWSTR result_wstr = nullptr;
+    HRESULT hr = HcsWaitForOperationResultAndProcessInfo(op, timeout_ms, out_process_info, &result_wstr);
+    if (result_wstr) {
+        if (out_result_json) *out_result_json = wide_to_utf8(result_wstr);
+        LocalFree(result_wstr);
+    }
+    return hr;
+}
+#endif
+
 } // namespace
 
 HyperVSandbox::HyperVSandbox(std::string base_vhd_path)
@@ -198,10 +256,12 @@ bool HyperVSandbox::create(std::string const& workspace_host_dir, SandboxLimits 
     if (!create_differencing_disk()) return false;
 
     std::string doc = build_compute_system_document(differencing_vhd_path_, workspace_host_dir_, limits_);
+    std::wstring id_w = utf8_to_wide(compute_system_id_);
+    std::wstring doc_w = utf8_to_wide(doc);
 
     HCS_SYSTEM system_handle = nullptr;
     HCS_OPERATION op = HcsCreateOperation(nullptr, nullptr);
-    HRESULT hr = HcsCreateComputeSystem(compute_system_id_.c_str(), doc.c_str(),
+    HRESULT hr = HcsCreateComputeSystem(id_w.c_str(), doc_w.c_str(),
                                          op, nullptr, &system_handle);
     if (FAILED(hr)) {
         std::ostringstream oss;
@@ -211,13 +271,31 @@ bool HyperVSandbox::create(std::string const& workspace_host_dir, SandboxLimits 
         delete_differencing_disk();
         return false;
     }
-
-    hr = HcsStartComputeSystem(system_handle, op, nullptr);
-    HcsWaitForOperationResult(op, INFINITE, nullptr);
+    // HcsCreateComputeSystem returning S_OK only means the create
+    // *operation started*; the actual outcome (including any schema
+    // validation errors) comes back through HcsWaitForOperationResult.
+    std::string create_result_json;
+    hr = wait_operation(op, INFINITE, &create_result_json);
     HcsCloseOperation(op);
     if (FAILED(hr)) {
         std::ostringstream oss;
-        oss << "HcsStartComputeSystem failed, hr=0x" << std::hex << hr;
+        oss << "HcsCreateComputeSystem operation failed, hr=0x" << std::hex << hr;
+        if (!create_result_json.empty()) oss << ", result: " << create_result_json;
+        last_error_ = oss.str();
+        HcsCloseComputeSystem(system_handle);
+        delete_differencing_disk();
+        return false;
+    }
+
+    op = HcsCreateOperation(nullptr, nullptr);
+    hr = HcsStartComputeSystem(system_handle, op, nullptr);
+    std::string start_result_json;
+    HRESULT wait_hr = wait_operation(op, INFINITE, &start_result_json);
+    HcsCloseOperation(op);
+    if (FAILED(hr) || FAILED(wait_hr)) {
+        std::ostringstream oss;
+        oss << "HcsStartComputeSystem failed, hr=0x" << std::hex << (FAILED(hr) ? hr : wait_hr);
+        if (!start_result_json.empty()) oss << ", result: " << start_result_json;
         last_error_ = oss.str();
         HcsCloseComputeSystem(system_handle);
         delete_differencing_disk();
@@ -250,8 +328,9 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
         return result;
     }
 
+    std::wstring id_w = utf8_to_wide(compute_system_id_);
     HCS_SYSTEM system_handle = nullptr;
-    HRESULT hr = HcsOpenComputeSystem(compute_system_id_.c_str(), &system_handle);
+    HRESULT hr = HcsOpenComputeSystem(id_w.c_str(), GENERIC_ALL, &system_handle);
     if (FAILED(hr)) {
         std::ostringstream oss;
         oss << "HcsOpenComputeSystem failed, hr=0x" << std::hex << hr;
@@ -282,10 +361,11 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
            << "\"WorkingDirectory\":\"/workspace\","
            << "\"CreateStdInPipe\":true,\"CreateStdOutPipe\":true,\"CreateStdErrPipe\":true"
            << "}";
+    std::wstring params_w = utf8_to_wide(params.str());
 
     HCS_PROCESS process_handle = nullptr;
     HCS_OPERATION op = HcsCreateOperation(nullptr, nullptr);
-    hr = HcsCreateProcess(system_handle, params.str().c_str(), op, nullptr, &process_handle);
+    hr = HcsCreateProcess(system_handle, params_w.c_str(), op, nullptr, &process_handle);
     if (FAILED(hr)) {
         std::ostringstream oss;
         oss << "HcsCreateProcess failed, hr=0x" << std::hex << hr;
@@ -294,35 +374,71 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
         HcsCloseComputeSystem(system_handle);
         return result;
     }
+
+    // HcsCreateProcess's own out-param only gives the process handle; the
+    // process-info block (stdio pipe HANDLEs, guest PID) comes back via
+    // HcsWaitForOperationResultAndProcessInfo on this same operation once
+    // it completes — hence capturing both here rather than treating S_OK
+    // from HcsCreateProcess itself as "the process is running".
+    HCS_PROCESS_INFORMATION process_info{};
+    std::string create_result_json;
+    HRESULT create_wait_hr = wait_process_creation(op, INFINITE, &process_info, &create_result_json);
+    HcsCloseOperation(op);
+    if (FAILED(create_wait_hr)) {
+        std::ostringstream oss;
+        oss << "HcsCreateProcess operation failed, hr=0x" << std::hex << create_wait_hr;
+        if (!create_result_json.empty()) oss << ", result: " << create_result_json;
+        last_error_ = oss.str();
+        HcsCloseProcess(process_handle);
+        HcsCloseComputeSystem(system_handle);
+        return result;
+    }
     result.launched = true;
+    // NOTE: process_info.StdOutput / process_info.StdError are real
+    // HANDLEs to the guest process's stdio pipes at this point. Draining
+    // them (ReadFile in a loop until EOF or the timeout below, mirroring
+    // PodmanSandbox::run_host_process's drain loop) into result.stdout_text
+    // / result.stderr_text is left as a documented gap: HCS_PROCESS_INFORMATION's
+    // exact field layout should be confirmed against the target SDK version
+    // (computedefs.h) before wiring up the read loop, rather than guessed at.
 
     // Host-side deadline is the primary timeout enforcement for this
     // backend (see header note): HCS has no built-in equivalent to
     // coreutils `timeout` wrapping the guest process, so we wait with an
-    // explicit millisecond bound and terminate the process on expiry.
+    // explicit millisecond bound on a *second* operation (process exit
+    // is itself tracked via its own operation, separate from the create
+    // operation above) and terminate the process on expiry.
+    HCS_OPERATION wait_op = HcsCreateOperation(nullptr, nullptr);
     DWORD wait_ms = static_cast<DWORD>(limits_.timeout_sec) * 1000;
-    HRESULT wait_hr = HcsWaitForOperationResult(op, wait_ms, nullptr);
+    std::string wait_result_json;
+    HRESULT wait_hr = wait_operation(wait_op, wait_ms, &wait_result_json);
+    HcsCloseOperation(wait_op);
     if (wait_hr == HCS_E_OPERATION_TIMEOUT || wait_hr == static_cast<HRESULT>(WAIT_TIMEOUT)) {
         result.timed_out = true;
-        HcsTerminateProcess(process_handle, nullptr);
+        HCS_OPERATION term_op = HcsCreateOperation(nullptr, nullptr);
+        HcsTerminateProcess(process_handle, term_op, nullptr);
+        wait_operation(term_op, 5000, nullptr);
+        HcsCloseOperation(term_op);
     }
-    HcsCloseOperation(op);
 
-    // Pull exit code + stdio via HcsGetProcessProperties (ExitCode) and
-    // the stdio pipe handles returned in HcsCreateProcess's process
-    // information out-param (elided here — the real implementation reads
-    // process_info.StdOutput/StdError HANDLEs with ReadFile in a loop,
-    // exactly mirroring the drain loop in PodmanSandbox::run_host_process,
-    // until EOF or the same wait_ms deadline).
+    // Pull exit code via HcsGetProcessProperties: fire the query as its
+    // own operation, then read {"ExitCode": N} out of the JSON result
+    // handed back by HcsWaitForOperationResult (NOT an out-param on
+    // HcsGetProcessProperties itself — see the real signature, which
+    // only takes a process handle, an operation handle, and an optional
+    // property-query JSON string).
     if (!result.timed_out) {
-        PWSTR props_json = nullptr;
-        if (SUCCEEDED(HcsGetProcessProperties(process_handle, nullptr, &props_json)) && props_json) {
-            // Real implementation parses {"ExitCode": N} out of props_json
-            // via tiny_json (after converting from wide to UTF-8); left
-            // as a documented gap rather than guessed at, since the exact
-            // property bag shape should be confirmed against a live HCS
-            // instance before trusting it.
-            LocalFree(props_json);
+        HCS_OPERATION props_op = HcsCreateOperation(nullptr, nullptr);
+        HRESULT props_hr = HcsGetProcessProperties(process_handle, props_op, nullptr);
+        std::string props_json;
+        HRESULT props_wait_hr = wait_operation(props_op, 10000, &props_json);
+        HcsCloseOperation(props_op);
+        if (SUCCEEDED(props_hr) && SUCCEEDED(props_wait_hr) && !props_json.empty()) {
+            // Real implementation parses ExitCode out of props_json via
+            // tiny_json; left as a documented gap rather than guessed
+            // at, since the exact property-bag shape (e.g. whether it's
+            // top-level "ExitCode" or nested under "ProcessStatus")
+            // should be confirmed against a live HCS instance first.
         }
     }
 
@@ -379,11 +495,12 @@ bool HyperVSandbox::read_file(std::string const& relative_path, std::string& out
 void HyperVSandbox::destroy() {
 #ifdef _WIN32
     if (created_) {
+        std::wstring id_w = utf8_to_wide(compute_system_id_);
         HCS_SYSTEM system_handle = nullptr;
-        if (SUCCEEDED(HcsOpenComputeSystem(compute_system_id_.c_str(), &system_handle))) {
+        if (SUCCEEDED(HcsOpenComputeSystem(id_w.c_str(), GENERIC_ALL, &system_handle))) {
             HCS_OPERATION op = HcsCreateOperation(nullptr, nullptr);
             HcsTerminateComputeSystem(system_handle, op, nullptr);
-            HcsWaitForOperationResult(op, 30000, nullptr);
+            wait_operation(op, 30000, nullptr);
             HcsCloseOperation(op);
             HcsCloseComputeSystem(system_handle);
         }
