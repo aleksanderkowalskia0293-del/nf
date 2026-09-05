@@ -123,8 +123,18 @@ std::string HyperVSandbox::build_compute_system_document(std::string const& diff
     // HCS v2 schema. Field names follow the documented
     // "Compute System Document" schema (HCS_SYSTEM_TYPE virtual machine
     // variant): SchemaVersion, VirtualMachine.Chipset, .ComputeTopology,
-    // .Devices.Scsi (boot disk), .Devices.Plan9 (workspace share),
+    // .Devices.Scsi (boot disk), .Devices.VirtualSmb (workspace share),
     // .Devices.NetworkAdapters (only when network_enabled).
+    //
+    // VirtualSmb (not Plan9) is used here because the guest is Windows:
+    // Plan9/9p is the share transport WSL2 uses for its Linux guest, but
+    // a Windows guest speaks SMB natively. VirtualSmb.Shares[] is the
+    // same mechanism Windows Containers use to mount a host directory
+    // into a utility VM (confirmed against the hcsshim schema2 Go
+    // package and Check Point's HCS research write-up, which shows this
+    // exact "VirtualSmb":{"Shares":[{"Name":...,"Path":...}]} shape used
+    // by a real Windows Sandbox compute-system document) — if a
+    // different guest OS is substituted later, switch back to Plan9.
     //
     // NOTE: schema field names/casing have shifted across Windows Server
     // 2019/2022/2025 HCS versions; this targets the 2.1/2.2 schema
@@ -146,15 +156,18 @@ std::string HyperVSandbox::build_compute_system_document(std::string const& diff
                     << "\"Type\":\"VirtualDisk\","
                     << "\"Path\":\"" << json_escape(differencing_vhd_path) << "\""
                 << "}}}},"
-                // Plan9 share exposes the host workspace directory into
+                // VirtualSmb exposes the host workspace directory into
                 // the guest read/write, mirroring the Podman backend's
-                // bind mount. The in-guest agent init (see
-                // tools/hyperv_image/) mounts this at /workspace.
-                << "\"Plan9\":{\"Shares\":[{"
+                // bind mount. Inside the guest this share is reachable
+                // at \\<share-name>\ once the guest's SMB client mounts
+                // it (typically automatic for a Hyper-V-integrated
+                // Windows guest; confirm with `net use` or `Get-SmbMapping`
+                // in the guest if /workspace-equivalent access doesn't
+                // show up immediately after boot).
+                << "\"VirtualSmb\":{\"Shares\":[{"
                     << "\"Name\":\"workspace\","
                     << "\"Path\":\"" << json_escape(workspace_host_dir) << "\","
-                    << "\"Port\":9999,"
-                    << "\"ReadOnly\":false"
+                    << "\"Options\":{\"ReadOnly\":false}"
                 << "}]}"
                 << (limits.network_enabled
                     ? std::string(",\"NetworkAdapters\":[{\"EndpointId\":\"") +
@@ -356,9 +369,17 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
     }
 
     std::ostringstream params;
+    // WorkingDirectory: a VSMB share named "workspace" is reachable
+    // inside a Windows guest as \\workspace\ (a UNC path via the guest's
+    // SMB client), not a POSIX-style mount point — that's the Plan9/
+    // Linux-guest convention this used before switching to VSMB. Confirm
+    // the exact reachable path in your guest (`net use` / `Get-SmbMapping`)
+    // once the VM is running; some guest configurations instead auto-map
+    // it to a drive letter, in which case this should be e.g. "Z:\\"
+    // rather than the UNC form.
     params << "{"
            << "\"CommandLine\":\"" << json_escape(cmdline.str()) << "\","
-           << "\"WorkingDirectory\":\"/workspace\","
+           << "\"WorkingDirectory\":\"\\\\\\\\workspace\\\\\","
            << "\"CreateStdInPipe\":true,\"CreateStdOutPipe\":true,\"CreateStdErrPipe\":true"
            << "}";
     std::wstring params_w = utf8_to_wide(params.str());

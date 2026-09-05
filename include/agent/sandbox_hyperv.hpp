@@ -20,7 +20,7 @@
 //   create()  -> HcsCreateComputeSystem() with a JSON document describing
 //                a VM: base VHDX (copy-on-write differencing disk per
 //                session so the base image is never mutated), memory/CPU
-//                limits, a Plan9/VSMB share mapping workspace_host_dir
+//                limits, a VSMB share mapping workspace_host_dir
 //                into the guest, and NIC settings (omitted entirely when
 //                network_enabled=false, matching Podman's --network none).
 //                HcsStartComputeSystem() then boots it.
@@ -32,7 +32,7 @@
 //                host-side deadline here is the *primary* enforcement,
 //                not a secondary net as in the Podman backend).
 //   write/read_file() -> host filesystem I/O against workspace_host_dir,
-//                the same directory that's VSMB/Plan9-shared into the
+//                the same directory that's VSMB-shared into the
 //                guest, exactly mirroring the Podman backend's approach
 //                of using the bind mount rather than a guest-side copy
 //                command — same path-confinement logic is reused.
