@@ -63,8 +63,35 @@ typedef struct NfModelParams {
     int32_t top_k;
     int32_t max_new_tokens;
     int32_t use_sampling;    // 0 = greedy, 1 = sample
-    int32_t _reserved[16];
+    int32_t kv_cache_dtype;  // NfKVCacheType: 0=F32, 1=F16, 2=Q8_0 (see below)
+    // ---- Repetition control (added — see GenerationConfig in
+    // generation_config.hpp for full semantics of each field) ----
+    // These occupy 4 of the previously-reserved slots below. Struct size
+    // and the layout of every field above is unchanged, so any existing
+    // caller that does `NfModelParams p{};` (zero-init) continues to work
+    // unmodified and gets these at their "off" defaults (0.0 / 0), and any
+    // caller that was previously writing zeros into _reserved is
+    // unaffected either way.
+    float   repetition_penalty;   // 1.0 = off (default). See ModelConfig.
+    float   frequency_penalty;    // 0.0 = off (default).
+    float   presence_penalty;     // 0.0 = off (default).
+    int32_t no_repeat_ngram_size; // 0 = off (default).
+    int32_t _reserved[11];
 } NfModelParams;
+
+// ---------------------------------------------------------------------------
+// KV cache storage type
+// Lower precision shrinks the KV cache's resident memory footprint
+// (F16 = 2x smaller, Q8_0 = 4x smaller than F32), letting a longer context
+// window fit in the same RAM budget. Trades a small amount of numerical
+// precision in attention for that memory headroom. Set via
+// NfModelParams::kv_cache_dtype or nf_set_kv_cache_type().
+// ---------------------------------------------------------------------------
+typedef enum NfKVCacheType {
+    NF_KV_F32  = 0,   // full precision, baseline
+    NF_KV_F16  = 1,   // half float, ~2x smaller, effectively lossless in practice
+    NF_KV_Q8_0 = 2,   // int8 + per-token scale, ~4x smaller, small quantization noise
+} NfKVCacheType;
 
 // ---------------------------------------------------------------------------
 // Token streaming callback
@@ -102,6 +129,18 @@ NF_API NfStatus nf_save_weights(NfModel model,
 
 // Get a copy of the model's current params.
 NF_API NfStatus nf_get_params(NfModel model, NfModelParams* out_params);
+
+// Update generation/sampling settings on an already-loaded model:
+// temperature, top_p, top_k, max_new_tokens, use_sampling,
+// repetition_penalty, frequency_penalty, presence_penalty,
+// no_repeat_ngram_size. Deliberately narrower than a full "set params" —
+// architecture fields (vocab_size, d_model, n_heads, ...) and
+// kv_cache_dtype are IGNORED even if changed in *params, since altering
+// those after weights are loaded and bound would require re-initializing
+// the model's tensors and KV cache, not just flipping a config value. Use
+// nf_set_kv_cache_type() for that field instead. Safe to call at any time,
+// including mid-conversation (does not reset the KV cache).
+NF_API NfStatus nf_set_generation_params(NfModel model, NfModelParams const* params);
 
 // ---------------------------------------------------------------------------
 // Tokenizer API  (optional; only valid if tokenizer was loaded)
@@ -184,6 +223,16 @@ typedef enum NfBackend {
 NF_API NfStatus nf_set_backend(NfBackend backend);
 NF_API const char* nf_backend_info(void);
 
+// Returns a per-op breakdown of what actually runs on the active backend's
+// device vs. falling back to CPU — e.g. for OpenCL, gemm/softmax may run on
+// GPU while layer_norm/gelu still run on CPU (no kernel implemented yet for
+// those). This is a multi-line string; each line after the first describes
+// one op. For the CPU backend this just reports the active SIMD GEMM
+// kernel (same info as nf_simd_kernel_info(), included here for symmetry
+// with the GPU backends). Complements nf_backend_info(), which only
+// reports the device name/init status, not per-op dispatch.
+NF_API const char* nf_backend_capabilities(void);
+
 // Returns which SIMD GEMM kernel is active for matrix multiplication:
 // e.g. "AVX2+FMA (hand-written 8-wide micro-kernel)",
 //      "AVX1 (hand-written 8-wide micro-kernel, no FMA — e.g. Ivy Bridge/Sandy Bridge)",
@@ -203,6 +252,18 @@ NF_API const char* nf_simd_kernel_info(void);
 // Cannot increase beyond the value set at load time.
 NF_API NfStatus nf_set_ctx(NfModel model, int32_t ctx_len);
 
+// Set the KV cache storage dtype and reallocate the cache accordingly.
+// Call before generation starts (or after nf_reset_context — this call
+// itself resets the cache, discarding any in-progress conversation).
+// Lowering precision (F16/Q8_0) shrinks resident memory, which — combined
+// with nf_set_ctx — lets a longer context fit in a fixed RAM budget than
+// F32 would allow. See NfKVCacheType above for the tradeoffs.
+NF_API NfStatus nf_set_kv_cache_type(NfModel model, NfKVCacheType dtype);
+
+// Return the KV cache's current total resident bytes across all layers
+// (reflects whatever dtype/ctx length is currently configured).
+NF_API int64_t  nf_kv_cache_bytes(NfModel model);
+
 // Free all model resources.
 NF_API void     nf_free_model(NfModel model);
 
@@ -214,6 +275,19 @@ NF_API const char* nf_version(void);
 
 // Return model summary string (architecture, param count, etc.)
 NF_API const char* nf_model_summary(NfModel model);
+
+// Set stop sequences: generation halts as soon as decoded output ends with
+// any of these strings (the matched string is trimmed from the returned
+// text). Pass n_stops=0 (or stops=NULL) to clear. Copies the strings
+// internally, so the caller's buffers need not outlive this call. Requires
+// a tokenizer to have been loaded via nf_load_weights (stop strings need
+// decoded text to match against) — silently has no effect otherwise, same
+// as GenerationConfig::stop_strings without a tokenizer.
+// Persists across calls to nf_generate_text/nf_generate_ids until changed
+// or cleared; unaffected by nf_reset_context().
+NF_API NfStatus nf_set_stop_strings(NfModel            model,
+                                      const char* const* stops,
+                                      int32_t             n_stops);
 
 // Set RNG seed for sampling reproducibility.
 NF_API NfStatus nf_set_seed(NfModel model, uint32_t seed);

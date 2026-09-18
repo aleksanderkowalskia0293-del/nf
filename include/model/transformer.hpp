@@ -18,6 +18,7 @@
 #include "weights.hpp"
 #include "tensor.hpp"
 #include "ops.hpp"
+#include "compute.hpp"
 #include "attention.hpp"
 #include "feedforward.hpp"
 #include "transformer_block.hpp"
@@ -28,6 +29,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace nf {
 
@@ -40,6 +42,79 @@ inline int argmax(Tensor const& logits) {
     float const* p = logits.data_ptr();
     int n = (int)logits.numel();
     return (int)(std::max_element(p, p + n) - p);
+}
+
+// Apply repetition/frequency/presence penalties to raw logits in-place,
+// based on token_counts (a histogram over GENERATED tokens only — see
+// GenerationConfig's field comments for why prompt tokens are excluded).
+// Order matches common inference-server convention: multiplicative
+// repetition_penalty first, then additive frequency/presence penalties.
+inline void apply_repetition_penalties(Tensor& logits,
+                                        std::vector<int> const& token_counts,
+                                        float repetition_penalty,
+                                        float frequency_penalty,
+                                        float presence_penalty)
+{
+    if (repetition_penalty == 1.0f && frequency_penalty == 0.0f && presence_penalty == 0.0f)
+        return; // fast path: no-op when all penalties are at their defaults
+
+    float* p = logits.data_ptr();
+    int n = (int)logits.numel();
+    int hist_n = (int)token_counts.size();
+    for (int id = 0; id < n && id < hist_n; ++id) {
+        int count = token_counts[id];
+        if (count <= 0) continue;
+
+        if (repetition_penalty != 1.0f) {
+            // CTRL-style: penalize positive logits by dividing, negative
+            // logits by multiplying, so the penalty always pushes the
+            // logit DOWN regardless of its sign.
+            p[id] = (p[id] > 0.f) ? (p[id] / repetition_penalty)
+                                   : (p[id] * repetition_penalty);
+        }
+        if (frequency_penalty != 0.0f) {
+            p[id] -= frequency_penalty * (float)count;
+        }
+        if (presence_penalty != 0.0f) {
+            p[id] -= presence_penalty;
+        }
+    }
+}
+
+// Blocks any token that would complete a repeat of an n-gram already seen
+// among `generated` (the tokens produced so far this generation, NOT
+// including the prompt). Zeroes out (-inf) the logit of every candidate
+// token that would recreate an n-gram whose first (n-1) tokens match the
+// most recent (n-1) generated tokens. No-op if n <= 0 or not enough tokens
+// have been generated yet to form a window.
+inline void block_repeated_ngrams(Tensor& logits,
+                                   std::vector<int> const& generated,
+                                   int n)
+{
+    if (n <= 1) return;
+    int gen_n = (int)generated.size();
+    if (gen_n < n - 1) return;
+
+    // The (n-1)-token suffix that would become the start of a new n-gram
+    // if we picked some next token.
+    std::vector<int> suffix(generated.end() - (n - 1), generated.end());
+
+    float* p = logits.data_ptr();
+    int vocab_n = (int)logits.numel();
+
+    // Scan every historical n-gram; if its first (n-1) tokens match
+    // `suffix`, its last token is now forbidden as the next pick.
+    for (int start = 0; start + n <= gen_n; ++start) {
+        bool match = true;
+        for (int k = 0; k < n - 1; ++k) {
+            if (generated[start + k] != suffix[k]) { match = false; break; }
+        }
+        if (!match) continue;
+        int forbidden = generated[start + n - 1];
+        if (forbidden >= 0 && forbidden < vocab_n) {
+            p[forbidden] = -std::numeric_limits<float>::infinity();
+        }
+    }
 }
 
 // Apply temperature, top-k, top-p filtering, then draw one sample.
@@ -55,7 +130,11 @@ inline int sample(Tensor& logits, float temperature, float top_p, int top_k,
     // Temperature scaling
     for (int i = 0; i < n; ++i) p[i] /= temperature;
 
-    // Softmax into probability space
+    // Softmax into probability space. Deliberately CPU (ops::, not
+    // compute::) even when a GPU backend is active: this is a single
+    // [vocab_size] vector, run once per generated token, already back on
+    // host after the LM-head matmul above — round-tripping it to device and
+    // back would add transfer overhead with no parallelism win at this size.
     ops::softmax_inplace(logits);
 
     // Top-k: zero out everything outside the k highest-probability tokens
@@ -121,6 +200,61 @@ public:
     WeightMap    wm;
     std::mt19937 rng{42};
 
+    TransformerModel() = default;
+
+    // TransformerModel is move-only (WeightMap itself is move-only — see
+    // weights.hpp), but move can't just be the implicit member-wise
+    // default here. bind_weights() hands out raw pointers that are
+    // self-referential in two distinct ways:
+    //   - embed_w/ln_final_w/.../layers[l].ln1_w etc. point AT elements of
+    //     this->wm.tensors (an unordered_map) — these stay valid across a
+    //     move because the map's own move steals its node/bucket storage
+    //     rather than relocating individual elements.
+    //   - layers[l].wm_ptr/cfg_ptr point AT this->wm / this->cfg
+    //     THEMSELVES (the WeightMap/ModelConfig objects, not their
+    //     contents) — these do NOT survive a move: after `other` is
+    //     moved-from, its wm/cfg member addresses are gone, but wm_ptr/
+    //     cfg_ptr inside the (also moved) `layers` still hold those old
+    //     addresses. Left unfixed, the very first rebind() call after the
+    //     move (or any streaming forward pass) dereferences a pointer into
+    //     a destroyed object — undefined behaviour that shows up as heap
+    //     corruption / a crash inside unordered_map's internals, often far
+    //     from this constructor and easy to misdiagnose as an STL bug.
+    // The fix: move the plain data members, then re-run
+    // bind_weight_pointers() so every raw pointer (both kinds above) is
+    // re-derived fresh against *this rather than trusting stale addresses
+    // to still be correct. Deliberately NOT bind_weights(): that also
+    // calls reset_kv_cache(), which would silently wipe the kv_caches we
+    // just moved in (e.g. discarding an in-progress generation's context
+    // if the owning TransformerModel gets relocated mid-use). Cheap:
+    // bind_weight_pointers() only does map lookups + pointer arithmetic,
+    // no tensor data is copied or reallocated.
+    TransformerModel(TransformerModel&& o) noexcept
+        : cfg(std::move(o.cfg))
+        , kv_caches(std::move(o.kv_caches))
+        , wm(std::move(o.wm))
+        , rng(o.rng)
+    {
+        layers.resize(cfg.n_layers);
+        if (!wm.tensors.empty()) bind_weight_pointers();
+    }
+
+    TransformerModel& operator=(TransformerModel&& o) noexcept {
+        if (this == &o) return *this;
+        cfg       = std::move(o.cfg);
+        kv_caches = std::move(o.kv_caches);
+        wm        = std::move(o.wm);
+        rng       = o.rng;
+        layers.clear();
+        layers.resize(cfg.n_layers);
+        embed_w = pos_embed_w = ln_final_w = ln_final_b = lm_head_w = nullptr;
+        if (!wm.tensors.empty()) bind_weight_pointers();
+        return *this;
+    }
+
+    TransformerModel(TransformerModel const&)            = delete;
+    TransformerModel& operator=(TransformerModel const&) = delete;
+
     // -----------------------------------------------------------------------
     // init() — set config, size layer array. Does NOT allocate weights.
     // Follow with:  wm = WeightMap::random_init(cfg)  OR  wm.load(path)
@@ -137,6 +271,19 @@ public:
     // bind_weights() — hook weight pointers after wm is populated
     // -----------------------------------------------------------------------
     void bind_weights() {
+        bind_weight_pointers();
+        reset_kv_cache();
+    }
+
+    // Re-derives every raw pointer this object hands out (embed_w, ln_*_w,
+    // lm_head_w, and each layer's own bound pointers, including
+    // TransformerBlock::wm_ptr/cfg_ptr) against *this's own wm/cfg, without
+    // touching kv_caches. Split out from bind_weights() so the move
+    // constructor/assignment can re-point everything after relocating wm
+    // and cfg without discarding kv_caches (which it moves in directly,
+    // preserving any tokens already generated) the way calling the
+    // KV-cache-resetting bind_weights() would.
+    void bind_weight_pointers() {
         embed_w    = &wm.get("embed.weight");
         ln_final_w = &wm.get("ln_final.weight");
 
@@ -154,16 +301,22 @@ public:
             std::string prefix = "layers." + std::to_string(l);
             layers[l].bind(wm, prefix, cfg);
         }
-
-        reset_kv_cache();
     }
 
     // -----------------------------------------------------------------------
     // KV-cache helpers
     // -----------------------------------------------------------------------
     void reset_kv_cache() {
+        auto dtype = static_cast<KVCacheDType>(cfg.kv_cache_dtype);
         for (int l = 0; l < cfg.n_layers; ++l)
-            kv_caches[l] = KVCache(cfg.max_seq_len, cfg.n_kv_heads, cfg.d_head());
+            kv_caches[l] = KVCache(cfg.max_seq_len, cfg.n_kv_heads, cfg.d_head(), dtype);
+    }
+
+    // Total resident bytes across all layers' KV caches at the current dtype.
+    int64_t kv_cache_bytes() const {
+        int64_t total = 0;
+        for (auto const& c : kv_caches) total += c.bytes();
+        return total;
     }
 
     int context_used() const {
@@ -197,10 +350,12 @@ public:
         if (cfg.pos_embedding == PosEmbedding::SINUSOIDAL) {
             ops::add_sinusoidal_pe(x, pos_offset);
         } else if (cfg.pos_embedding == PosEmbedding::LEARNED && pos_embed_w) {
-            int safe_pos = std::min(pos_offset, cfg.max_seq_len - T);
-            if (safe_pos < 0) safe_pos = 0;
+            if (pos_offset + T > cfg.max_seq_len) {
+                throw std::runtime_error("TransformerModel::forward: learned positional embeddings exceed max_seq_len");
+            }
+            int safe_pos = (pos_offset < 0) ? 0 : pos_offset;
             Tensor pe = pos_embed_w->row_slice(safe_pos, T);
-            ops::add_inplace(x, pe);
+            compute::add_inplace(x, pe);
         }
         // PosEmbedding::ROTARY: nothing to add here; RoPE runs in AttentionBlock
 
@@ -212,7 +367,25 @@ public:
         // In mmap/full mode these are all no-ops.
         for (int l = 0; l < cfg.n_layers; ++l) {
             wm.load_layer(l);           // no-op unless streaming
-            layers[l].rebind();         // refresh ptrs after load (streaming only)
+            // rebind() re-derives layers[l]'s raw Tensor* pointers from
+            // wm_ptr (the WeightMap this layer was originally bound
+            // against). Only meaningful in streaming mode, where
+            // load_layer() just replaced those tensors' backing storage —
+            // in mmap/full mode the tensors bound at bind_weights() time
+            // never move, so this is not just unnecessary but actively
+            // unsafe to call unconditionally: wm_ptr was captured as
+            // &(this->wm) at bind_weights() time, and if this
+            // TransformerModel was itself relocated since then (e.g.
+            // returned by value from a factory function without NRVO —
+            // legal and NOT guaranteed to be elided for a named local,
+            // unlike a function's own prvalue return), wm_ptr is left
+            // pointing at the address of the pre-move object's `wm`
+            // member, not this one. Dereferencing it then reads freed
+            // memory. Guarding on is_streaming() (the only mode that
+            // actually needs rebind()) avoids that dereference entirely
+            // in the common (non-streaming) case.
+            if (wm.is_streaming())
+                layers[l].rebind();     // refresh ptrs after load (streaming only)
             KVCache* cache = use_cache ? &kv_caches[l] : nullptr;
             x = layers[l].forward_v2(x, cache);
             if (wm.is_streaming() && !use_cache)
@@ -222,13 +395,21 @@ public:
         // 4. Final layer normalisation
         Tensor normed = like(x);
         if (cfg.use_rms_norm)
-            ops::rms_norm(x, *ln_final_w, normed, cfg.layer_norm_eps);
+            ops::rms_norm(x, *ln_final_w, normed, cfg.layer_norm_eps);  // no IBackend equivalent
         else
-            ops::layer_norm(x, *ln_final_w, *ln_final_b, normed, cfg.layer_norm_eps);
+            compute::layer_norm(x, *ln_final_w, *ln_final_b, normed, cfg.layer_norm_eps);
 
         // 5. LM head: last token row  [1, d_model] × W^T → [1, vocab_size]
+        // Single-row matmul run once per generated token — small enough that
+        // the host<->device transfer cost of routing it to GPU (each
+        // compute:: call does its own independent transfer; see
+        // sycl_backend.hpp's per-op residency limitation) may outweigh the
+        // benefit versus just running it on CPU. Routed anyway for
+        // consistency now that a GPU backend, once selected, drives the
+        // whole forward pass; revisit if profiling shows this specific call
+        // is a bottleneck.
         Tensor last   = normed.row_slice(T - 1, 1);
-        Tensor logits = ops::matmul(last, ops::transpose_last2(*lm_head_w));
+        Tensor logits = compute::matmul(last, ops::transpose_last2(*lm_head_w));
 
         // MuP logits scaling (IBM Granite 4.0+): divide AFTER the LM head
         // matmul, matching modeling_granitemoehybrid.py's
@@ -269,6 +450,22 @@ public:
                        : prompt_ids.back();
         result.token_ids = prompt_ids;
 
+        // Histogram of GENERATED tokens only (excludes the prompt — see
+        // GenerationConfig's field comments for why), sized to vocab so the
+        // penalty loop can index it directly without a hash map.
+        std::vector<int> token_counts(cfg.vocab_size, 0);
+        std::vector<int> generated_ids; // generated-only, for n-gram blocking
+        generated_ids.reserve(gc.max_new_tokens);
+
+        // Tail of decoded text, used to check stop_strings without
+        // re-decoding the whole sequence every step. Only the longest
+        // stop string's length of history needs to be kept.
+        std::string decoded_tail;
+        size_t max_stop_len = 0;
+        for (auto const& s : gc.stop_strings) max_stop_len = std::max(max_stop_len, s.size());
+        bool hit_stop = false;
+        size_t stop_match_len = 0;
+
         // ---- Decode loop
         for (int step = 0; step < gc.max_new_tokens; ++step) {
             if (context_used() >= cfg.max_seq_len) break;
@@ -282,11 +479,20 @@ public:
             // Single-token forward; each layer is load→rebind→run→free inside
             Tensor logits = forward({last_token}, true);
 
+            sampler::apply_repetition_penalties(logits, token_counts,
+                                                 gc.repetition_penalty,
+                                                 gc.frequency_penalty,
+                                                 gc.presence_penalty);
+            sampler::block_repeated_ngrams(logits, generated_ids, gc.no_repeat_ngram_size);
+
             int next_id = gc.do_sample
                 ? sampler::sample(logits, gc.temperature, gc.top_p, gc.top_k, rng)
                 : sampler::argmax(logits);
 
             result.token_ids.push_back(next_id);
+            generated_ids.push_back(next_id);
+            if (next_id >= 0 && next_id < (int)token_counts.size())
+                token_counts[next_id]++;
             result.tokens_generated++;
             last_token = next_id;
 
@@ -297,9 +503,44 @@ public:
                 result.hit_eos = true;
                 break;
             }
+
+            // Stop-string check: decode just this token's text and append
+            // to a rolling tail, trimmed to the longest stop string's
+            // length so this stays O(1) per step instead of re-decoding
+            // the whole sequence. Requires a tokenizer; silently skipped
+            // (not an error) if tok == nullptr — see GenerationConfig.
+            if (tok && !gc.stop_strings.empty()) {
+                decoded_tail += tok->decode_token(next_id);
+                if (decoded_tail.size() > max_stop_len * 2 + 64) {
+                    // Keep the tail bounded; +64 slack avoids trimming
+                    // mid-match on multi-byte UTF-8 sequences.
+                    decoded_tail.erase(0, decoded_tail.size() - (max_stop_len * 2 + 64));
+                }
+                for (auto const& stop : gc.stop_strings) {
+                    if (stop.empty()) continue;
+                    auto pos = decoded_tail.rfind(stop);
+                    if (pos != std::string::npos && pos + stop.size() == decoded_tail.size()) {
+                        hit_stop = true;
+                        stop_match_len = stop.size();
+                        break;
+                    }
+                }
+                if (hit_stop) break;
+            }
         }
 
-        if (tok) result.text = tok->decode(result.token_ids);
+        if (tok) {
+            result.text = tok->decode(result.token_ids);
+            // Trim the matched stop string itself off the end of the
+            // decoded text so callers don't have to strip it themselves —
+            // it's an instruction to STOP, not content the caller asked
+            // for. Token ids are left as-is (the stop string may span a
+            // token boundary oddly and there's no clean way to "un-append"
+            // a partial token), only the text is trimmed.
+            if (hit_stop && result.text.size() >= stop_match_len) {
+                result.text.erase(result.text.size() - stop_match_len);
+            }
+        }
         return result;
     }
 

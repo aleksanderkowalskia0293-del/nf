@@ -14,6 +14,7 @@
 // =============================================================================
 #include "tensor.hpp"
 #include "ops.hpp"
+#include "compute.hpp"
 #include "config.hpp"
 #include "weights.hpp"
 #include "attention.hpp"
@@ -84,39 +85,37 @@ public:
 
         if (pre_norm) {
             // Pre-LN: norm → attn → residual → norm → ffn → residual
-            Tensor h1 = normalise(x);
+            Tensor h1 = normalise1(x);
             Tensor a  = attn.forward(h1, kv_cache);
-            ops::add_inplace(a, x);              // residual
+            compute::add_inplace(a, x);              // residual
 
-            Tensor h2 = normalise(a);
+            Tensor h2 = normalise2(a);
             Tensor f  = ffn.forward(h2);
-            ops::add_inplace(f, a);              // residual
+            compute::add_inplace(f, a);              // residual
             return f;
         } else {
             // Post-LN: attn → residual → norm → ffn → residual → norm
             Tensor a = attn.forward(x, kv_cache);
-            ops::add_inplace(a, x);              // residual
-            Tensor h1 = normalise(a);
+            compute::add_inplace(a, x);              // residual
+            Tensor h1 = normalise1(a);
 
             Tensor f = ffn.forward(h1);
-            ops::add_inplace(f, h1);             // residual
-            return normalise(f);
+            compute::add_inplace(f, h1);             // residual
+            return normalise2(f);
         }
     }
 
 private:
+    // Unused by forward()/forward_v2() directly (they call normalise1/2
+    // instead) — kept for any external caller expecting a single-norm
+    // entry point. Defaults to the ln1 weights.
     Tensor normalise(Tensor const& x) const {
         Tensor out = like(x);
         if (use_rms) {
-            // RMSNorm: uses ln1_w / ln2_w only (no bias)
-            // determine which norm we're in by context — we use ln1 by default here
-            // the caller chains: first call → ln1, second → ln2
-            // This is handled by the pre_norm logic above calling normalise twice
-            // We use ln1_w for the first call and ln2_w for the second.
-            // Since we don't have call ordering, we expose two separate methods:
+            // RMSNorm has no IBackend equivalent — always CPU.
             ops::rms_norm(x, *ln1_w, out, norm_eps);
         } else {
-            ops::layer_norm(x, *ln1_w, *ln1_b, out, norm_eps);
+            compute::layer_norm(x, *ln1_w, *ln1_b, out, norm_eps);
         }
         return out;
     }
@@ -125,13 +124,13 @@ private:
     Tensor normalise1(Tensor const& x) const {
         Tensor out = like(x);
         if (use_rms)  ops::rms_norm(x, *ln1_w, out, norm_eps);
-        else          ops::layer_norm(x, *ln1_w, *ln1_b, out, norm_eps);
+        else          compute::layer_norm(x, *ln1_w, *ln1_b, out, norm_eps);
         return out;
     }
     Tensor normalise2(Tensor const& x) const {
         Tensor out = like(x);
         if (use_rms)  ops::rms_norm(x, *ln2_w, out, norm_eps);
-        else          ops::layer_norm(x, *ln2_w, *ln2_b, out, norm_eps);
+        else          compute::layer_norm(x, *ln2_w, *ln2_b, out, norm_eps);
         return out;
     }
 
@@ -149,22 +148,22 @@ public:
             Tensor h1 = normalise1(x);
             Tensor a  = attn.forward(h1, kv_cache);
             if (residual_multiplier != 1.0f) ops::scale_inplace(a, residual_multiplier);
-            ops::add_inplace(a, x);
+            compute::add_inplace(a, x);
 
             Tensor h2 = normalise2(a);
             Tensor f  = ffn.forward(h2);
             if (residual_multiplier != 1.0f) ops::scale_inplace(f, residual_multiplier);
-            ops::add_inplace(f, a);
+            compute::add_inplace(f, a);
             return f;
         } else {
             Tensor a = attn.forward(x, kv_cache);
             if (residual_multiplier != 1.0f) ops::scale_inplace(a, residual_multiplier);
-            ops::add_inplace(a, x);
+            compute::add_inplace(a, x);
             Tensor h1 = normalise1(a);
 
             Tensor f  = ffn.forward(h1);
             if (residual_multiplier != 1.0f) ops::scale_inplace(f, residual_multiplier);
-            ops::add_inplace(f, h1);
+            compute::add_inplace(f, h1);
             return normalise2(f);
         }
     }

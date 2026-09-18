@@ -51,6 +51,15 @@ struct ModelConfig {
     int n_layers     = 6;      // transformer blocks
     int max_seq_len  = 2048;   // maximum context window
 
+    // ---- KV cache storage --------------------------------------------------
+    // Dtype used to store the K/V cache during generation. Lower precision
+    // shrinks resident memory (F16 = 2x smaller, Q8_0 = 4x smaller than F32)
+    // at the cost of a small per-forward dequantize step and a little
+    // numerical noise in attention scores — see include/model/kv_cache.hpp.
+    // Values match nf::KVCacheDType (kept as int here to avoid a circular
+    // include between config.hpp and kv_cache.hpp): 0=F32, 1=F16, 2=Q8_0.
+    int kv_cache_dtype = 0;
+
     // ---- Head size (derived, validated in check())
     int d_head() const { return d_model / n_heads; }
 
@@ -105,6 +114,16 @@ struct ModelConfig {
     float top_p              = 0.9f;
     int   top_k              = 50;
     bool  do_sample          = true;
+    // See GenerationConfig (generation_config.hpp) for full documentation
+    // of these — same semantics, just the persisted/default-config copies.
+    // Deliberately excludes stop_strings: a vector<string> doesn't fit this
+    // struct's role as a flat, .nfw/JSON-persistable set of numeric knobs;
+    // stop strings are set per-call via GenerationConfig or via
+    // nf_set_stop_strings() in the C API instead.
+    float repetition_penalty = 1.0f;
+    float frequency_penalty  = 0.0f;
+    float presence_penalty   = 0.0f;
+    int   no_repeat_ngram_size = 0;
 
     // ---- Metadata --------------------------------------------------------
     std::string model_name    = "nanoforge-base";

@@ -5,7 +5,7 @@ if(MSVC)
     string(REPLACE "/Ob2" "/Ob3" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
 endif()
 
-project(NanoForge VERSION 1.0.0 LANGUAGES CXX)
+project(NanoForge VERSION 1.1.0 LANGUAGES CXX)
 
 # =============================================================================
 # C++ standard
@@ -67,7 +67,7 @@ if(MSVC)
     # AVX2 support (anything older than ~2013 Intel Haswell / AMD Excavator).
     # If you need to support pre-AVX2 CPUs, build a second binary with
     # /arch:AVX (or no /arch flag) and ship both, selecting at install time.
-    add_compile_options(/W3 /openmp) #  /fp:fast
+    add_compile_options(/W3 /openmp) # /fp:fast
     add_compile_definitions(_USE_MATH_DEFINES)
     if(NOT NF_USE_ONEMKL)
         if(NF_TARGET_ARCH STREQUAL "AVX2")
@@ -101,7 +101,6 @@ else()
     # GCC/Clang
     add_compile_options(
         -Wall -Wextra -O3
-        -ffast-math
         -funroll-loops
         -ffunction-sections
         -fdata-sections
@@ -160,13 +159,86 @@ if(NF_USE_OPENCL)
 endif()
 
 if(NF_USE_SYCL)
-    find_package(IntelSYCL REQUIRED)
-    add_compile_definitions(NF_USE_SYCL)
+    if(CMAKE_CXX_COMPILER MATCHES "(icx|icpx|icx-cl|dpcpp)(\\.exe)?$" OR
+       CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM|Intel")
+        add_compile_options(-fsycl)
+        add_link_options(-fsycl)
+        add_compile_definitions(_HAS_CXX23=0)
+        set(_sycl_available ON)
+    endif()
+
+    if(NOT _sycl_available)
+        message(WARNING "NF_USE_SYCL=ON but no usable Intel SYCL toolchain was detected...")
+        set(NF_USE_SYCL OFF)
+    else()
+        add_compile_definitions(NF_USE_SYCL)
+        message(STATUS "  SYCL toolchain  : enabled (manual flags, bypassing IntelSYCLConfig)")
+    endif()
 endif()
 
 if(NF_USE_ONEMKL)
     find_package(MKL REQUIRED)
     add_compile_definitions(NF_USE_ONEMKL)
+endif()
+
+# =============================================================================
+# SYCL runtime DLLs (Windows) — auto-copy next to build output
+# =============================================================================
+# icx-cl/icx/dpcpp don't statically link the SYCL runtime; targets built with
+# -fsycl need sycl*.dll (+ svml_dispmd.dll, libmmd.dll, and a few others) to
+# be discoverable at process launch. On a machine with a full oneAPI command
+# prompt / PATH setup this is already handled, but a plain `Run` from
+# Visual Studio / VS Code, or double-clicking the exe in Explorer, won't have
+# that PATH — hence "builds fine, DLL not found at launch".
+#
+# NF_SYCL_RUNTIME_DIR is derived from CMAKE_CXX_COMPILER's own location
+# (<oneAPI compiler root>\bin, sibling of icx-cl.exe/icx.exe) rather than a
+# hardcoded version path, so this keeps working across oneAPI versions and
+# different install locations.
+if(WIN32 AND NF_USE_SYCL AND _sycl_available)
+    get_filename_component(NF_SYCL_RUNTIME_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+
+    # Every SYCL runtime DLL nanoforge has been observed to need at launch.
+    # If a future oneAPI/driver update reports a different missing DLL,
+    # add its name here — this list is not derived from anything
+    # machine-readable, since oneAPI doesn't expose one.
+    set(NF_SYCL_RUNTIME_DLLS
+        sycl9.dll        sycl9d.dll        # SYCL runtime (release/debug)
+        sycl8.dll         sycl8d.dll        # older oneAPI versions ship these instead
+        sycl7.dll         sycl7d.dll        # ...and older still
+        svml_dispmd.dll                     # Intel Short Vector Math Library
+        libmmd.dll        libmmdd.dll       # Intel math/CRT support (release/debug)
+        libiomp5md.dll                      # Intel OpenMP runtime (used alongside /openmp)
+        pi_win_proxy_loader.dll             # SYCL plugin-interface proxy loader
+        pi_level_zero.dll                   # Level Zero backend plugin
+        pi_opencl.dll                       # OpenCL backend plugin
+        ur_loader.dll                       # Unified Runtime loader (newer oneAPI)
+        ur_adapter_level_zero.dll
+        ur_adapter_opencl.dll
+        ur_win_proxy_loader.dll
+    )
+
+    function(nf_copy_sycl_runtime_dlls target)
+        foreach(dll_name IN LISTS NF_SYCL_RUNTIME_DLLS)
+            set(dll_src "${NF_SYCL_RUNTIME_DIR}/${dll_name}")
+            # Not every name in the list exists in every oneAPI version —
+            # only queue a copy for the ones actually present, so the build
+            # doesn't fail trying to copy a nonexistent file.
+            if(EXISTS "${dll_src}")
+                add_custom_command(TARGET ${target} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        "${dll_src}"
+                        "$<TARGET_FILE_DIR:${target}>"
+                    COMMENT "Copying ${dll_name} next to ${target}"
+                    VERBATIM
+                )
+            endif()
+        endforeach()
+    endfunction()
+else()
+    function(nf_copy_sycl_runtime_dlls target)
+        # No-op when SYCL isn't enabled — keeps call sites below unconditional.
+    endfunction()
 endif()
 
 # =============================================================================
@@ -193,7 +265,11 @@ if(NF_USE_OPENCL)
     target_link_libraries(nanoforge PRIVATE OpenCL::OpenCL)
 endif()
 if(NF_USE_SYCL)
-    target_link_libraries(nanoforge PRIVATE IntelSYCL::SYCL)
+    if(TARGET SYCL::SYCL)
+        target_link_libraries(nanoforge PRIVATE SYCL::SYCL)
+    elseif(TARGET IntelSYCL::SYCL)
+        target_link_libraries(nanoforge PRIVATE IntelSYCL::SYCL)
+    endif()
 endif()
 if(NF_USE_ONEMKL)
     target_link_libraries(nanoforge PRIVATE MKL::MKL)
@@ -212,6 +288,8 @@ if(WIN32)
     )
 endif()
 
+nf_copy_sycl_runtime_dlls(nanoforge)
+
 # =============================================================================
 # NanoForge static library (for linking into tools / tests without DLL)
 # =============================================================================
@@ -220,6 +298,26 @@ add_library(nanoforge_static STATIC
 )
 target_include_directories(nanoforge_static PRIVATE ${NF_INCLUDE_DIRS})
 target_compile_definitions(nanoforge_static PRIVATE NF_BUILD_DLL)
+
+if(NF_USE_OPENCL)
+    target_compile_definitions(nanoforge_static PRIVATE NF_USE_OPENCL)
+    target_link_libraries(nanoforge_static PUBLIC OpenCL::OpenCL)
+endif()
+
+if(NF_USE_SYCL)
+    target_compile_definitions(nanoforge_static PRIVATE NF_USE_SYCL)
+    if(TARGET SYCL::SYCL)
+        target_link_libraries(nanoforge_static PUBLIC SYCL::SYCL)
+    elseif(TARGET IntelSYCL::SYCL)
+        target_link_libraries(nanoforge_static PUBLIC IntelSYCL::SYCL)
+    endif()
+endif()
+
+if(NF_USE_ONEMKL)
+    target_compile_definitions(nanoforge_static PRIVATE NF_USE_ONEMKL)
+    target_link_libraries(nanoforge_static PUBLIC MKL::MKL)
+endif()
+
 target_link_libraries(nanoforge_static PRIVATE Threads::Threads)
 
 # =============================================================================
@@ -229,10 +327,17 @@ if(NF_BUILD_TOOLS)
     add_executable(nf_cli tools/nf_cli.cpp)
     target_include_directories(nf_cli PRIVATE ${NF_INCLUDE_DIRS})
     target_compile_definitions(nf_cli PRIVATE NF_BUILD_DLL)
+    if(NF_USE_OPENCL)
+        target_compile_definitions(nf_cli PRIVATE NF_USE_OPENCL)
+    endif()
+    if(NF_USE_SYCL)
+        target_compile_definitions(nf_cli PRIVATE NF_USE_SYCL)
+    endif()
     target_link_libraries(nf_cli PRIVATE nanoforge_static Threads::Threads)
     if(WIN32)
         target_compile_definitions(nf_cli PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     endif()
+    nf_copy_sycl_runtime_dlls(nf_cli)
 endif()
 
 # =============================================================================
@@ -246,13 +351,22 @@ if(NF_BUILD_TESTS)
     add_executable(test_model    tests/test_model.cpp)
     add_executable(test_api      tests/test_api.cpp)
     add_executable(test_tokenizer tests/test_tokenizer.cpp)
-    add_executable(test_tokenizer_fixes tests/test_tokenizer_fixes.cpp)
+    add_executable(test_gpt2_pretokenizer tests/test_gpt2_pretokenizer.cpp)
+    add_executable(test_kv_cache_quant tests/test_kv_cache_quant.cpp)
+    add_executable(test_flash_attention tests/test_flash_attention.cpp)
 
     foreach(tgt
-        test_tensor test_ops test_model test_api test_tokenizer test_tokenizer_fixes)
+        test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer test_kv_cache_quant test_flash_attention)
         target_include_directories(${tgt} PRIVATE ${NF_INCLUDE_DIRS})
+        if(NF_USE_OPENCL)
+            target_compile_definitions(${tgt} PRIVATE NF_USE_OPENCL)
+        endif()
+        if(NF_USE_SYCL)
+            target_compile_definitions(${tgt} PRIVATE NF_USE_SYCL)
+        endif()
         target_link_libraries(${tgt} PRIVATE nanoforge_static Threads::Threads)
         add_test(NAME ${tgt} COMMAND ${tgt})
+        nf_copy_sycl_runtime_dlls(${tgt})
     endforeach()
 endif()
 
