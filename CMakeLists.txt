@@ -420,6 +420,9 @@ if(NF_BUILD_TESTS)
     add_executable(test_gpt2_pretokenizer tests/test_gpt2_pretokenizer.cpp)
     add_executable(test_kv_cache_quant tests/test_kv_cache_quant.cpp)
     add_executable(test_flash_attention tests/test_flash_attention.cpp)
+    if(NF_AGENT_USE_HYPERV)
+        add_executable(hcs_probe tests/hcs_probe.cpp)
+    endif()
 
     foreach(tgt
         test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer test_kv_cache_quant test_flash_attention)
