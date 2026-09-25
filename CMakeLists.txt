@@ -33,8 +33,8 @@ option(NF_USE_AVX2       "Enable hand-written AVX2/FMA GEMM kernels (ignored if 
 # matching option here was ON at configure time — resolve_backend()
 # throws a clear error rather than silently falling back if the request
 # doesn't match what this build was compiled with.
-option(NF_AGENT_USE_PODMAN "Enable the Podman sandbox backend for the coding agent (Linux/macOS)" ${UNIX})
-option(NF_AGENT_USE_HYPERV "Enable the Hyper-V sandbox backend for the coding agent (Windows only, requires Windows SDK's computecore.h)" ${WIN32})
+option(NF_AGENT_USE_PODMAN "Enable the Podman sandbox backend for the coding agent (Linux/macOS)" OFF)
+option(NF_AGENT_USE_HYPERV "Enable the Hyper-V sandbox backend for the coding agent (Windows only, requires Windows SDK's computecore.h)" OFF)
 
 # Explicit SIMD target — overrides NF_USE_AVX2 when set to AVX1.
 # Use AVX1 for laptops/older machines: 3rd-gen Intel Core (Ivy Bridge, 2012)

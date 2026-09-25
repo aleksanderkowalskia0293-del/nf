@@ -10,6 +10,7 @@
 //
 // Build (from a VS Developer Command Prompt or via cl.exe directly):
 //   cl /std:c++17 /EHsc hcs_probe.cpp computecore.lib shlwapi.lib
+// Or via CMake — see CMakeLists.txt in this directory.
 //
 // Usage:
 //   hcs_probe.exe <path-to-base-vhdx> <path-to-host-workspace-dir>
@@ -24,13 +25,12 @@
 #pragma comment(lib, "computecore.lib")
 #include <shlwapi.h>
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "user32.lib")
 
 #include <string>
 #include <sstream>
 #include <iostream>
 #include <random>
-
-#pragma comment(lib, "user32.lib")
 
 std::wstring utf8_to_wide(std::string const& s) {
     if (s.empty()) return std::wstring();
@@ -49,6 +49,27 @@ std::string wide_to_utf8(PCWSTR w) {
     return s;
 }
 
+// JSON string escaping — this was MISSING in the first version of this
+// probe, which is exactly what broke it: raw Windows paths like
+// "C:\ProgramData\..." contain backslash sequences (\P, \M, \W, ...)
+// that are not valid JSON escapes, so HCS's own JSON parser rejected the
+// document outright with 0x8007000D ("invalid JSON document") before
+// ever getting to schema validation. sandbox_hyperv.cpp in the real
+// NanoForge tree already had this via json_escape() — this probe was
+// wrongly simplified to skip it. Every path embedded in the document
+// below now goes through this first.
+std::string json_escape(std::string const& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else out += c;
+    }
+    return out;
+}
+
 HRESULT wait_op(HCS_OPERATION op, DWORD timeout_ms, std::string* out) {
     PWSTR r = nullptr;
     HRESULT hr = HcsWaitForOperationResult(op, timeout_ms, &r);
@@ -58,7 +79,7 @@ HRESULT wait_op(HCS_OPERATION op, DWORD timeout_ms, std::string* out) {
 
 void print_hr(char const* label, HRESULT hr, std::string const& result_json) {
     std::cout << label << ": hr=0x" << std::hex << hr << std::dec
-              << (SUCCEEDED(hr) ? " (OK)" : " (FAILED)") << "\n";
+        << (SUCCEEDED(hr) ? " (OK)" : " (FAILED)") << "\n";
     if (!result_json.empty()) std::cout << "  result: " << result_json << "\n";
 }
 
@@ -80,7 +101,7 @@ int main(int argc, char** argv) {
     }
 
     // 1) Create a differencing disk so we never touch the base image.
-    std::mt19937_64 rng{std::random_device{}()};
+    std::mt19937_64 rng{ std::random_device{}() };
     std::ostringstream idoss;
     idoss << "hcs-probe-" << std::hex << rng();
     std::string session_id = idoss.str();
@@ -99,28 +120,27 @@ int main(int argc, char** argv) {
 
     // 2) Build the compute system document: boot disk + VirtualSmb share,
     // nothing else (no network, minimal memory/cpu — this is just a
-    // reachability probe, not a real workload).
+    // reachability probe, not a real workload). Every path is run
+    // through json_escape() — this is the fix for the 0x8007000D
+    // "invalid JSON document" failure from the first version.
     std::ostringstream doc;
     doc << "{"
         << "\"Owner\":\"hcs-probe\","
         << "\"SchemaVersion\":{\"Major\":2,\"Minor\":2},"
         << "\"VirtualMachine\":{"
-            << "\"Chipset\":{\"Uefi\":{\"BootThis\":{\"DeviceType\":\"ScsiDrive\",\"DiskNumber\":0}}},"
-            << "\"ComputeTopology\":{"
-                << "\"Memory\":{\"SizeInMB\":2048,\"AllowOvercommit\":false},"
-                << "\"Processor\":{\"Count\":2}"
-            << "},"
-            << "\"Devices\":{"
-                << "\"Scsi\":{\"boot\":{\"Attachments\":{\"0\":{\"Type\":\"VirtualDisk\",\"Path\":\""
-                    << diff_vhd << "\"}}}},"
-                << "\"VirtualSmb\":{\"Shares\":[{\"Name\":\"workspace\",\"Path\":\""
-                    << workspace << "\",\"Options\":{\"ReadOnly\":false}}]}"
-            << "}"
+        << "\"Chipset\":{\"Uefi\":{\"BootThis\":{\"DeviceType\":\"ScsiDrive\",\"DiskNumber\":0}}},"
+        << "\"ComputeTopology\":{"
+        << "\"Memory\":{\"SizeInMB\":2048,\"AllowOvercommit\":false},"
+        << "\"Processor\":{\"Count\":2}"
+        << "},"
+        << "\"Devices\":{"
+        << "\"Scsi\":{\"boot\":{\"Attachments\":{\"0\":{\"Type\":\"VirtualDisk\",\"Path\":\""
+        << json_escape(diff_vhd) << "\"}}}},"
+        << "\"VirtualSmb\":{\"Shares\":[{\"Name\":\"workspace\",\"Path\":\""
+        << json_escape(workspace) << "\",\"Options\":{\"ReadOnly\":false}}]}"
         << "}"
-    << "}";
-    // Note: this probe does not JSON-escape backslashes in base_vhd/workspace
-    // for brevity -- if your paths contain characters JSON needs escaped,
-    // do it manually or run from a path without them for this quick test.
+        << "}"
+        << "}";
 
     std::wstring id_w = utf8_to_wide(session_id);
     std::wstring doc_w = utf8_to_wide(doc.str());
@@ -135,9 +155,12 @@ int main(int argc, char** argv) {
     HcsCloseOperation(op);
     print_hr("HcsCreateComputeSystem", FAILED(hr) ? hr : wait_hr, result_json);
     if (FAILED(hr) || FAILED(wait_hr)) {
-        std::cerr << "\nSTOP HERE: the compute system document was rejected. This means\n"
-                     "the schema itself needs adjusting (field names/casing for your\n"
-                     "exact Windows Server 2022 build) before anything else can be tested.\n";
+        std::cerr << "\nSTOP HERE: the compute system document was rejected. If the error\n"
+            "mentions 'invalid JSON document', check for an unescaped backslash\n"
+            "or quote in one of the paths printed above. Otherwise this means the\n"
+            "schema needs adjusting (field names/casing) for your exact Windows\n"
+            "Server 2022 build.\n";
+        DeleteFileA(diff_vhd.c_str());
         return 1;
     }
 
@@ -149,8 +172,8 @@ int main(int argc, char** argv) {
     print_hr("HcsStartComputeSystem", FAILED(hr) ? hr : wait_hr, result_json);
     if (FAILED(hr) || FAILED(wait_hr)) {
         std::cerr << "\nSTOP HERE: the VM was created but wouldn't start. Check\n"
-                     "Event Viewer -> Applications and Services Logs -> Microsoft ->\n"
-                     "Windows -> Hyper-V-Compute for the real underlying reason.\n";
+            "Event Viewer -> Applications and Services Logs -> Microsoft ->\n"
+            "Windows -> Hyper-V-Compute for the real underlying reason.\n";
         HcsCloseComputeSystem(system_handle);
         return 1;
     }
@@ -165,39 +188,35 @@ int main(int argc, char** argv) {
         "cmd.exe /c \"echo ---NET USE---&& net use "
         "&& echo ---DIR UNC---&& dir \\\\workspace\\ "
         "&& echo ---DIR END---\"";
-    std::wstring probe_cmdline_w = utf8_to_wide(probe_cmdline);
 
     std::ostringstream params;
-    params << "{\"CommandLine\":\"" << wide_to_utf8(probe_cmdline_w.c_str()) << "\","
-           << "\"CreateStdOutPipe\":true,\"CreateStdErrPipe\":true}";
-    // (Rebuilding params from the already-decoded UTF-8 is fine here since
-    // probe_cmdline has no characters JSON needs escaping beyond quotes,
-    // which are already backslash-escaped above.)
+    params << "{\"CommandLine\":\"" << json_escape(probe_cmdline) << "\","
+        << "\"CreateStdOutPipe\":true,\"CreateStdErrPipe\":true}";
     std::wstring params_w = utf8_to_wide(params.str());
 
     HCS_PROCESS process_handle = nullptr;
     op = HcsCreateOperation(nullptr, nullptr);
     hr = HcsCreateProcess(system_handle, params_w.c_str(), op, nullptr, &process_handle);
     HCS_PROCESS_INFORMATION proc_info{};
-    result_json.clear();
-    wait_hr = HcsWaitForOperationResultAndProcessInfo(op, 30000, &proc_info, nullptr) ;
+    wait_hr = HcsWaitForOperationResultAndProcessInfo(op, 30000, &proc_info, nullptr);
     HcsCloseOperation(op);
-    print_hr("HcsCreateProcess", FAILED(hr) ? hr : wait_hr, result_json);
+    print_hr("HcsCreateProcess", FAILED(hr) ? hr : wait_hr, std::string());
 
     if (SUCCEEDED(hr) && SUCCEEDED(wait_hr)) {
         std::cout << "\nProcess launched inside the guest. Its stdout/stderr are on\n"
-                     "proc_info.StdOutput/StdError HANDLEs -- reading them needs a\n"
-                     "ReadFile loop this quick probe doesn't implement. Instead,\n"
-                     "open a console to the VM (Hyper-V Manager -> Connect) and run\n"
-                     "manually:\n\n"
-                     "    net use\n"
-                     "    dir \\\\workspace\\\n\n"
-                     "to see the same thing interactively -- that's really what this\n"
-                     "probe exists to make you go check by hand.\n";
-    } else {
+            "proc_info.StdOutput/StdError HANDLEs -- reading them needs a\n"
+            "ReadFile loop this quick probe doesn't implement. Instead,\n"
+            "open a console to the VM (Hyper-V Manager -> Connect) and run\n"
+            "manually:\n\n"
+            "    net use\n"
+            "    dir \\\\workspace\\\n\n"
+            "to see the same thing interactively -- that's really what this\n"
+            "probe exists to make you go check by hand.\n";
+    }
+    else {
         std::cerr << "\nHcsCreateProcess failed -- this likely means the Guest Service\n"
-                     "Interface integration component isn't responding. Re-check\n"
-                     "Get-VMIntegrationService from the host.\n";
+            "Interface integration component isn't responding. Re-check\n"
+            "Get-VMIntegrationService from the host.\n";
     }
 
     std::cout << "\nPress Enter to tear down the compute system...\n";
