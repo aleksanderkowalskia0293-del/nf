@@ -84,12 +84,19 @@ void print_hr(char const* label, HRESULT hr, std::string const& result_json) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::cerr << "usage: hcs_probe.exe <base.vhdx> <host-workspace-dir>\n";
+    if (argc != 3 && argc != 5) {
+        std::cerr << "usage: hcs_probe.exe <base.vhdx> <host-workspace-dir> [guest-username guest-password]\n"
+            "  Without a username/password, HcsCreateProcess will very likely\n"
+            "  fail against a full Windows VM guest: process creation needs an\n"
+            "  authenticated guest logon, exactly like PowerShell Direct does.\n"
+            "  A guest account with a BLANK password will not work either --\n"
+            "  set one first with `net user <name> *` inside the guest.\n";
         return 1;
     }
     std::string base_vhd = argv[1];
     std::string workspace = argv[2];
+    std::string guest_user = argc == 5 ? argv[3] : std::string();
+    std::string guest_pass = argc == 5 ? argv[4] : std::string();
 
     if (!PathFileExistsA(base_vhd.c_str())) {
         std::cerr << "base VHDX not found: " << base_vhd << "\n";
@@ -178,8 +185,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "\nVM started. Waiting 15s for guest OS + integration services to come up...\n";
-    Sleep(15000);
+    std::cout << "\nVM started. Waiting 45s for guest OS + integration services to come up...\n"
+        "(this is a flat wait, not a poll -- bump it higher if your guest\n"
+        "boots slower than that, especially under host memory pressure)\n";
+    Sleep(45000);
 
     // 3) Run a command inside the guest to see what it finds at the share.
     // `net use` shows any auto-mapped drive letters; `dir \\workspace\`
@@ -190,8 +199,18 @@ int main(int argc, char** argv) {
         "&& echo ---DIR END---\"";
 
     std::ostringstream params;
-    params << "{\"CommandLine\":\"" << json_escape(probe_cmdline) << "\","
-        << "\"CreateStdOutPipe\":true,\"CreateStdErrPipe\":true}";
+    params << "{\"CommandLine\":\"" << json_escape(probe_cmdline) << "\",";
+    if (!guest_user.empty()) {
+        // HCS_PROCESS_PARAMETERS supports User/Password for a full VM guest
+        // logon -- this was previously missing entirely, which is almost
+        // certainly why HcsCreateProcess failed even after the VM was fully
+        // booted and the Guest Service Interface was running: a blank- or
+        // absent-credential guest logon is rejected the same way PowerShell
+        // Direct rejects a blank-password account.
+        params << "\"User\":\"" << json_escape(guest_user) << "\","
+            << "\"Password\":\"" << json_escape(guest_pass) << "\",";
+    }
+    params << "\"CreateStdOutPipe\":true,\"CreateStdErrPipe\":true}";
     std::wstring params_w = utf8_to_wide(params.str());
 
     HCS_PROCESS process_handle = nullptr;
