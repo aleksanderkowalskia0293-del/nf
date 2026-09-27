@@ -41,25 +41,36 @@
 //                container/minimal-utility-VM guests with a purpose-built
 //                init process listening for HCS exec requests, which a
 //                normal Windows install doesn't have.
-//   write/read_file() -> Copy-VMFile (guest<->host file copy over
-//                PowerShell Direct's channel), NOT a VSMB share. VSMB
-//                shares are an HCS-compute-system-document concept with
-//                no equivalent in the New-VM/VMMS model used here; Copy-VMFile
-//                is the standard, supported mechanism for host<->guest
-//                file transfer against a normal registered VM and needs
-//                no guest-side share-mount setup at all.
+//   write/read_file() -> write_file() uses Copy-VMFile -FileSource Host
+//                (guest<->host file copy over PowerShell Direct's
+//                channel) -- but Copy-VMFile has NO -VMId parameter
+//                (confirmed by hand: only -VMName), so compute_system_id_
+//                is used there instead of runtime_vm_guid_. read_file()
+//                CANNOT use Copy-VMFile at all: confirmed by hand that
+//                -FileSource Guest is not a valid value on this Hyper-V
+//                version (only "Host" is accepted), meaning Copy-VMFile
+//                here is Host->Guest only. read_file() instead reads the
+//                guest file's bytes via Invoke-Command (base64-encoded
+//                with the guest's own [Convert]::ToBase64String, decoded
+//                host-side), reusing the same PowerShell Direct channel
+//                exec() already has working. VSMB shares (the original
+//                HCS-based approach) are not used at all -- they're an
+//                HCS-compute-system-document concept with no equivalent
+//                in the New-VM/VMMS model used here.
 //   destroy() -> Stop-VM -TurnOff, Remove-VM, then delete the
 //                differencing disk.
 //
-// IMPORTANT — untested on real hardware end-to-end: individual pieces of
-// this (New-VHD -Differencing, Start-VM against a real guest, PowerShell
-// Direct against a real guest) were each confirmed working by hand during
-// development, but the full create()->exec()->write_file()->destroy()
-// sequence as wired up in this file has not yet been run start-to-finish.
-// In particular Copy-VMFile has NOT been tried by hand at all (unlike
-// the pieces above) -- validate it against a real guest (e.g. via the
-// updated hcs_probe.cpp / a small standalone test) before trusting
-// write_file()/read_file() in production.
+// IMPORTANT — confirmed working end-to-end via a standalone probe
+// (tests/newvm_probe.cpp), with one real limitation found and fixed:
+// New-VHD -Differencing, New-VM/Start-VM, PowerShell Direct readiness
+// polling, exec() via Invoke-Command, and write_file() via Copy-VMFile
+// all passed by hand. Copy-VMFile's -FileSource Guest direction does
+// NOT exist on the tested Hyper-V version (only "Host" is a valid
+// value), so read_file() uses a different mechanism entirely (base64
+// over Invoke-Command) rather than Copy-VMFile -- see read_file()'s own
+// comment. If retargeting to a different Hyper-V version, rerun
+// newvm_probe.exe there before assuming Copy-VMFile's Guest direction is
+// still unavailable; it may differ by version.
 // =============================================================================
 #include "../../include/agent/sandbox.hpp"
 #include <string>

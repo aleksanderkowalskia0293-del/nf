@@ -46,6 +46,8 @@
 // Each step prints PASS/FAIL plus the raw JSON/output so a failure is
 // diagnosable without re-running under a debugger.
 // =============================================================================
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <shlwapi.h>
 #pragma comment(lib, "shlwapi.lib")
@@ -150,6 +152,37 @@ bool extract_json_bool_field(std::string const& json, std::string const& key, bo
     if (json.compare(pos, 4, "true") == 0) return true;
     if (json.compare(pos, 5, "false") == 0) return false;
     return fallback;
+}
+
+// Plain base64 decode (not the UTF-16LE-specific encoding above) --
+// matches sandbox_hyperv.cpp's base64_decode(), needed here too since
+// this probe's step 6 was rewritten to use the same base64-over-
+// Invoke-Command approach after confirming Copy-VMFile has no
+// guest-to-host direction on this Hyper-V version.
+std::string base64_decode(std::string const& in) {
+    auto decode_char = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    std::string out;
+    out.reserve(in.size() / 4 * 3 + 3);
+    int val = 0, bits = -8;
+    for (char c : in) {
+        if (c == '=' || c == '\r' || c == '\n' || c == ' ') continue;
+        int d = decode_char(c);
+        if (d < 0) continue;
+        val = (val << 6) + d;
+        bits += 6;
+        if (bits >= 0) {
+            out += static_cast<char>((val >> bits) & 0xFF);
+            bits -= 8;
+        }
+    }
+    return out;
 }
 
 // Runs `script` as a pwsh.exe -EncodedCommand host-side subprocess,
@@ -359,7 +392,9 @@ int main(int argc, char** argv) {
         std::ostringstream script;
         script << "$ErrorActionPreference='Stop';"
                << "try {"
-               << "  Copy-VMFile -VMId " << ps_quote(vm_guid)
+               // Copy-VMFile has NO -VMId parameter (confirmed by hand
+               // in the first run of this probe) -- use -VMName instead.
+               << "  Copy-VMFile -VMName " << ps_quote(vm_name)
                << " -SourcePath " << ps_quote(local_marker_path)
                << " -DestinationPath " << ps_quote(guest_dest)
                << " -FileSource Host -CreateFullPath -Force;"
@@ -380,49 +415,43 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- Step 6: read_file()-equivalent: Copy-VMFile Guest -> Host -----
+    // ---- Step 6: read_file()-equivalent: base64-over-Invoke-Command ----
     if (guest_ready) {
-        print_step("6. read_file()-equivalent: Copy-VMFile Guest -> Host");
+        print_step("6. read_file()-equivalent: base64-encoded read via Invoke-Command "
+                   "(Copy-VMFile -FileSource Guest confirmed unavailable on this Hyper-V version)");
         std::string guest_src = kGuestWorkspaceDir + "\\marker.txt";
-        std::string readback_path = workspace;
-        if (!readback_path.empty() && readback_path.back() != '\\' && readback_path.back() != '/')
-            readback_path += '\\';
-        readback_path += "newvm_probe_readback.txt";
-        DeleteFileA(readback_path.c_str());
 
         std::ostringstream script;
         script << "$ErrorActionPreference='Stop';"
+               << "$sec = ConvertTo-SecureString " << ps_quote(guest_pass) << " -AsPlainText -Force;"
+               << "$cred = New-Object System.Management.Automation.PSCredential("
+               << ps_quote(guest_user) << ", $sec);"
                << "try {"
-               << "  Copy-VMFile -VMId " << ps_quote(vm_guid)
-               << " -SourcePath " << ps_quote(guest_src)
-               << " -DestinationPath " << ps_quote(readback_path)
-               << " -FileSource Guest -CreateFullPath -Force;"
-               << "  [PSCustomObject]@{ ok=$true; error=$null } | ConvertTo-Json -Compress"
+               << "  $r = Invoke-Command -VMId " << ps_quote(vm_guid)
+               << " -Credential $cred -ScriptBlock {"
+               << "    param($p);"
+               << "    $bytes = [System.IO.File]::ReadAllBytes($p);"
+               << "    [Convert]::ToBase64String($bytes)"
+               << "  } -ArgumentList " << ps_quote(guest_src) << " -ErrorAction Stop;"
+               << "  [PSCustomObject]@{ ok=$true; data_b64=$r; error=$null } | ConvertTo-Json -Compress"
                << "} catch {"
-               << "  [PSCustomObject]@{ ok=$false; error=$_.Exception.Message } | ConvertTo-Json -Compress"
+               << "  [PSCustomObject]@{ ok=$false; data_b64=$null; error=$_.Exception.Message } | ConvertTo-Json -Compress"
                << "}";
         std::cout << "script: " << script.str() << "\n";
         std::string out;
         run_pwsh_capture(script.str(), 30000, out);
         bool ok = extract_json_bool_field(out, "ok", false);
         if (ok) {
-            std::ifstream f(readback_path, std::ios::binary);
-            std::ostringstream content;
-            content << f.rdbuf();
-            bool content_matches = (content.str() == marker_content);
+            std::string data_b64 = extract_json_string_field(out, "data_b64");
+            std::string decoded = base64_decode(data_b64);
+            bool content_matches = (decoded == marker_content);
             print_result(content_matches,
-                         content_matches ? "content matches: \"" + content.str() + "\""
-                                          : "content MISMATCH, got: \"" + content.str() + "\"");
+                         content_matches ? "content matches: \"" + decoded + "\""
+                                          : "content MISMATCH, got: \"" + decoded + "\"");
             if (!content_matches) any_failed = true;
         } else {
             print_result(false, out);
             any_failed = true;
-            std::cerr << "  NOTE: Copy-VMFile Guest->Host failing (this direction was flagged\n"
-                "  as the most likely to need a fallback -- some Hyper-V versions'\n"
-                "  Copy-VMFile only support Host->Guest). If step 5 passed but this\n"
-                "  fails, read_file() in sandbox_hyperv.cpp needs the base64-over-exec()\n"
-                "  fallback described in that file's header comment; write_file() can\n"
-                "  stay as-is.\n";
         }
     }
 

@@ -128,6 +128,39 @@ std::string base64_encode_utf16le(std::wstring const& w) {
     return out;
 }
 
+// Decodes a standard base64 string (as produced by PowerShell's own
+// [Convert]::ToBase64String, which read_file() uses to get raw file
+// bytes out of the guest over the same JSON-over-PowerShell-Direct
+// channel exec() uses) back to raw bytes. This is plain base64, NOT the
+// UTF-16LE-specific encoding base64_encode_utf16le above produces --
+// different purpose, different input shape, so a separate function
+// rather than trying to generalize one into the other.
+std::string base64_decode(std::string const& in) {
+    auto decode_char = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1; // '=' padding or invalid -- both handled by caller skipping
+    };
+    std::string out;
+    out.reserve(in.size() / 4 * 3 + 3);
+    int val = 0, bits = -8;
+    for (char c : in) {
+        if (c == '=' || c == '\r' || c == '\n' || c == ' ') continue;
+        int d = decode_char(c);
+        if (d < 0) continue; // skip anything unexpected rather than throwing
+        val = (val << 6) + d;
+        bits += 6;
+        if (bits >= 0) {
+            out += static_cast<char>((val >> bits) & 0xFF);
+            bits -= 8;
+        }
+    }
+    return out;
+}
+
 // Runs `script` as a pwsh.exe -EncodedCommand host-side subprocess,
 // capturing its combined stdout+stderr into out_captured and enforcing
 // timeout_ms by killing the process on expiry. Returns false only for a
@@ -707,7 +740,11 @@ bool HyperVSandbox::write_file(std::string const& relative_path, std::string con
     std::ostringstream script;
     script << "$ErrorActionPreference='Stop';"
            << "try {"
-           << "  Copy-VMFile -VMId " << ps_quote(runtime_vm_guid_)
+           // Copy-VMFile has NO -VMId parameter (confirmed by hand:
+           // "Cannot find a parameter matching parameter name 'VMId'"),
+           // unlike Invoke-Command which supports both -VMId and
+           // -VMName. Use -VMName (compute_system_id_) here instead.
+           << "  Copy-VMFile -VMName " << ps_quote(compute_system_id_)
            << " -SourcePath " << ps_quote(temp_host_path)
            << " -DestinationPath " << ps_quote(guest_dest)
            << " -FileSource Host -CreateFullPath -Force;"
@@ -760,65 +797,55 @@ bool HyperVSandbox::read_file(std::string const& relative_path, std::string& out
     for (auto& c : guest_rel) if (c == '/') c = '\\';
     std::string guest_src = std::string(kGuestWorkspaceDir) + "\\" + guest_rel;
 
-    // Copy-VMFile's -FileSource Guest direction copies FROM the guest TO
-    // a host destination path, which -- unlike write_file()'s Host->Guest
-    // direction -- is the one this codebase has NOT tried by hand at all
-    // (see header comment's "untested end-to-end" caveat). If this
-    // fails, check first whether -FileSource Guest is even supported by
-    // the Copy-VMFile version on the target host: some older Hyper-V
-    // versions' Copy-VMFile only supports Host->Guest, not the reverse,
-    // in which case guest-to-host retrieval would need a different
-    // mechanism entirely (e.g. base64-encoding the file's bytes inside
-    // an exec() call and decoding host-side, reusing the JSON-over-
-    // PowerShell-Direct channel exec() already has working).
-    std::string temp_host_path = workspace_host_dir_;
-    if (!temp_host_path.empty() && temp_host_path.back() != '\\' && temp_host_path.back() != '/') {
-        temp_host_path += '\\';
-    }
-    temp_host_path += "._nf_read_staging.tmp";
-    DeleteFileA(temp_host_path.c_str()); // clear any stale leftover before Copy-VMFile writes here
-
+    // Copy-VMFile has NO guest-to-host direction on this Hyper-V version
+    // at all -- confirmed by hand: "-FileSource Guest" is rejected
+    // outright ("Cannot bind parameter 'FileSource'... valid values:
+    // Host"), meaning Copy-VMFile here only supports Host->Guest, which
+    // is exactly the gap flagged as a risk in this file's header
+    // comment. Retrieval instead reuses the same JSON-over-PowerShell-
+    // Direct channel exec() already has working: Invoke-Command reads
+    // the guest file's bytes, base64-encodes them with PowerShell's own
+    // [Convert]::ToBase64String, and this side decodes them back with
+    // base64_decode() above. Text-safe JSON transport (base64 has no
+    // characters ConvertTo-Json needs to escape) means this works for
+    // arbitrary binary content too, not just text files.
     std::ostringstream script;
     script << "$ErrorActionPreference='Stop';"
+           << "$sec = ConvertTo-SecureString " << ps_quote(guest_password_) << " -AsPlainText -Force;"
+           << "$cred = New-Object System.Management.Automation.PSCredential("
+           << ps_quote(guest_username_) << ", $sec);"
            << "try {"
-           << "  Copy-VMFile -VMId " << ps_quote(runtime_vm_guid_)
-           << " -SourcePath " << ps_quote(guest_src)
-           << " -DestinationPath " << ps_quote(temp_host_path)
-           << " -FileSource Guest -CreateFullPath -Force;"
-           << "  [PSCustomObject]@{ ok=$true; error=$null } | ConvertTo-Json -Compress"
+           << "  $r = Invoke-Command -VMId " << ps_quote(runtime_vm_guid_)
+           << " -Credential $cred -ScriptBlock {"
+           << "    param($p);"
+           << "    $bytes = [System.IO.File]::ReadAllBytes($p);"
+           << "    [Convert]::ToBase64String($bytes)"
+           << "  } -ArgumentList " << ps_quote(guest_src) << " -ErrorAction Stop;"
+           << "  [PSCustomObject]@{ ok=$true; data_b64=$r; error=$null } | ConvertTo-Json -Compress"
            << "} catch {"
-           << "  [PSCustomObject]@{ ok=$false; error=$_.Exception.Message } | ConvertTo-Json -Compress"
+           << "  [PSCustomObject]@{ ok=$false; data_b64=$null; error=$_.Exception.Message } | ConvertTo-Json -Compress"
            << "}";
 
     std::string captured;
     if (!run_pwsh_capture(script.str(), 30000, captured)) {
-        last_error_ = "read_file(): failed to launch pwsh.exe driver for Copy-VMFile";
+        last_error_ = "read_file(): failed to launch pwsh.exe driver for Invoke-Command";
         return false;
     }
     try {
         json::Value parsed = json::find_and_parse_first_object(captured);
         bool ok = parsed.get("ok").as_bool();
         if (!ok) {
-            last_error_ = "read_file(): Copy-VMFile failed: " + parsed.get("error").as_string();
+            last_error_ = "read_file(): could not read file from guest: " + parsed.get("error").as_string();
             return false;
         }
+        std::string data_b64 = parsed.get("data_b64").as_string();
+        out_content = base64_decode(data_b64);
+        return true;
     } catch (std::exception const& e) {
-        last_error_ = std::string("read_file(): could not parse Copy-VMFile driver output: ") +
+        last_error_ = std::string("read_file(): could not parse Invoke-Command driver output: ") +
                       e.what() + "; raw output: " + captured;
         return false;
     }
-
-    std::ifstream f(temp_host_path, std::ios::binary);
-    if (!f) {
-        last_error_ = "read_file(): Copy-VMFile reported success but staging file is missing: " +
-                      temp_host_path;
-        return false;
-    }
-    std::ostringstream oss;
-    oss << f.rdbuf();
-    out_content = oss.str();
-    DeleteFileA(temp_host_path.c_str());
-    return true;
 #endif
 }
 
