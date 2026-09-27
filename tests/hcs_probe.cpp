@@ -211,8 +211,26 @@ int main(int argc, char** argv) {
     std::string session_id = idoss.str();
     std::string diff_vhd = base_vhd.substr(0, base_vhd.find_last_of("\\/") + 1) + session_id + ".vhdx";
 
+    // Uses pwsh.exe (PowerShell 7+), not powershell.exe (Windows
+    // PowerShell 5.1) -- confirmed by hand that powershell.exe's own
+    // built-in Microsoft.PowerShell.Security module failed to autoload
+    // on the test machine this was debugged against (ConvertTo-SecureString
+    // errored with "the module could not be loaded"), while pwsh.exe
+    // worked fine. See the matching comment in sandbox_hyperv.cpp's
+    // create() for more detail.
+    //
+    // Note: New-VHD and Invoke-Command -VMId both come from the Hyper-V
+    // module, which historically shipped only for Windows PowerShell
+    // 5.1. pwsh 7 generally loads WinPS-only modules fine through its
+    // built-in compatibility layer (implicit remoting into a hidden
+    // Windows PowerShell process), and this worked in testing here, but
+    // if New-VHD below fails with a module-not-found-style error rather
+    // than the ConvertTo-SecureString error this fix targets, that's the
+    // compat layer, not the credential-cmdlet problem -- a different fix
+    // (e.g. explicitly `Import-Module Hyper-V -UseWindowsPowerShell`)
+    // would be needed.
     std::ostringstream cmd;
-    cmd << "powershell.exe -NoProfile -NonInteractive -Command "
+    cmd << "pwsh.exe -NoProfile -NonInteractive -Command "
         << "\"New-VHD -Differencing -Path '" << diff_vhd << "' -ParentPath '" << base_vhd << "'\"";
     std::cout << "Creating differencing disk...\n";
     int rc = std::system(cmd.str().c_str());
@@ -360,7 +378,7 @@ int main(int argc, char** argv) {
 
         std::wstring script_w = utf8_to_wide(driver.str());
         std::string encoded = base64_encode_utf16le(script_w);
-        std::string cmdline_str = "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded;
+        std::string cmdline_str = "pwsh.exe -NoProfile -NonInteractive -EncodedCommand " + encoded;
 
         std::cout << "(this runs as a HOST-side powershell.exe subprocess, driving the\n"
             "guest via PowerShell Direct -- not another HCS call. If this hangs,\n"

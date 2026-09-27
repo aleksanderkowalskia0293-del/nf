@@ -293,8 +293,19 @@ bool HyperVSandbox::create_differencing_disk() {
     // surface this file depends on smaller; PowerShell's Hyper-V module
     // is present on any host with Hyper-V enabled, which is already a
     // precondition for this backend.
+    //
+    // Uses pwsh.exe (PowerShell 7+), not powershell.exe (Windows
+    // PowerShell 5.1). Confirmed by hand: on the machine this was tested
+    // against, powershell.exe's own built-in Microsoft.PowerShell.Security
+    // module failed to autoload (ConvertTo-SecureString errored with
+    // "the module could not be loaded"), while pwsh.exe's copy of the
+    // same module worked fine. This machine had pwsh 7 installed and in
+    // regular use; if pwsh.exe isn't guaranteed present in your
+    // deployment target, either bundle/require it or first diagnose why
+    // powershell.exe's module store is broken there instead of switching
+    // binaries.
     std::ostringstream cmd;
-    cmd << "powershell.exe -NoProfile -NonInteractive -Command "
+    cmd << "pwsh.exe -NoProfile -NonInteractive -Command "
         << "\"New-VHD -Differencing -Path '" << differencing_vhd_path_
         << "' -ParentPath '" << base_vhd_path_ << "'\"";
     int rc = std::system(cmd.str().c_str());
@@ -586,7 +597,7 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
     }
     SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
 
-    STARTUPINFOA si{};
+    STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = stdout_write;
@@ -612,7 +623,7 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
     // base64 blob with no shell-metacharacter surface at all.
     std::wstring script_w = utf8_to_wide(driver_script);
     std::string encoded = base64_encode_utf16le(script_w);
-    std::string cmdline_str = "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded;
+    std::string cmdline_str = "pwsh.exe -NoProfile -NonInteractive -EncodedCommand " + encoded;
     std::wstring cmdline_w = utf8_to_wide(cmdline_str);
     std::vector<wchar_t> cmdline_buf(cmdline_w.begin(), cmdline_w.end());
     cmdline_buf.push_back(L'\0');
