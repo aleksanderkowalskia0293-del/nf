@@ -2,9 +2,10 @@
 // NanoForge — Hyper-V Sandbox implementation  (sandbox_hyperv.cpp)
 // Windows-only (compiled when NF_AGENT_USE_HYPERV is defined).
 //
-// See sandbox_hyperv.hpp for the "untested on real hardware" caveat —
-// this compiles against the documented HCS v2 API but has not been
-// exercised against a live Hyper-V host in this development environment.
+// See sandbox_hyperv.hpp for the full lifecycle description and the
+// "untested end-to-end" caveat (individual pieces confirmed working by
+// hand; the full sequence wired up here has not been run start-to-finish
+// yet, and Copy-VMFile specifically has not been tried by hand at all).
 // =============================================================================
 #include "../../include/agent/sandbox_hyperv.hpp"
 #include "../../include/agent/tiny_json.hpp"
@@ -18,9 +19,6 @@
 #  define WIN32_LEAN_AND_MEAN
 #  define NOMINMAX
 #  include <windows.h>
-#  include <computecore.h>   // HcsCreateComputeSystem, HcsStartComputeSystem, ...
-#  include <computedefs.h>
-#  pragma comment(lib, "computecore.lib")
 #  include <shlwapi.h>
 #  pragma comment(lib, "shlwapi.lib")
 #endif
@@ -37,27 +35,26 @@ std::string make_session_id() {
     return oss.str();
 }
 
-// JSON string escaping scoped to what compute-system paths/names need
-// (backslashes from Windows paths, quotes). Not a general JSON writer —
-// mirrors the "small and fixed schema" philosophy of tiny_json.hpp.
-std::string json_escape(std::string const& s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (char c : s) {
-        if (c == '\\') out += "\\\\";
-        else if (c == '"') out += "\\\"";
-        else if (c == '\n') out += "\\n";
-        else out += c;
-    }
-    return out;
-}
+// Fixed guest-side workspace directory that write_file()/read_file()
+// copy into/out of via Copy-VMFile, and that exec() sets as its working
+// directory. Unlike the old VSMB-share approach (which mapped
+// workspace_host_dir_ directly into the guest at \\workspace\),
+// Copy-VMFile always targets an explicit guest-side path rather than
+// exposing a live host directory, so a fixed, dedicated path inside the
+// guest is used instead of trying to mirror workspace_host_dir_'s name/
+// structure. Chosen to be unlikely to collide with anything already on
+// a stock Windows guest image.
+constexpr char kGuestWorkspaceDir[] = "C:\\nf_workspace";
 
 #ifdef _WIN32
-// Every HCS entry point takes PCWSTR (UTF-16), while the rest of this
-// codebase — and NanoForge generally — works in UTF-8 std::string. These
-// two helpers are the single conversion point so call sites just pass
-// std::string and get a std::wstring back (or vice versa), rather than
-// hand-rolling MultiByteToWideChar/WideCharToMultiByte at every call.
+// utf8_to_wide is needed for building the UTF-16LE payload
+// base64_encode_utf16le encodes for powershell.exe -EncodedCommand (see
+// that function's own comment for why -EncodedCommand + UTF-16LE
+// specifically). wide_to_utf8 is unused after removing the HCS calls
+// that used to need it, but is left in as a general-purpose pair with
+// utf8_to_wide in case future changes to this file need it back rather
+// than re-deriving MultiByteToWideChar/WideCharToMultiByte boilerplate
+// again.
 std::wstring utf8_to_wide(std::string const& s) {
     if (s.empty()) return std::wstring();
     int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -75,53 +72,10 @@ std::string wide_to_utf8(PCWSTR w) {
     return s;
 }
 
-// HcsGetProcessProperties/HcsTerminateProcess (like every other real HCS
-// call) are async: you fire the call with an operation handle, then wait
-// for it with HcsWaitForOperationResult, which optionally hands back a
-// JSON result string the caller must free with LocalFree. This wraps
-// that wait+optional-result-capture pattern once instead of repeating it
-// at every call site.
-HRESULT wait_operation(HCS_OPERATION op, DWORD timeout_ms, std::string* out_result_json) {
-    PWSTR result_wstr = nullptr;
-    HRESULT hr = HcsWaitForOperationResult(op, timeout_ms, &result_wstr);
-    if (result_wstr) {
-        if (out_result_json) *out_result_json = wide_to_utf8(result_wstr);
-        LocalFree(result_wstr);
-    }
-    return hr;
-}
-
-// The operation started by HcsCreateProcess specifically must be waited
-// on with HcsWaitForOperationResultAndProcessInfo (not the plain
-// HcsWaitForOperationResult above) to get back the HCS_PROCESS_INFORMATION
-// block containing the guest process id and stdio pipe HANDLEs — the
-// plain variant only returns the JSON result document, silently dropping
-// those handles.
-HRESULT wait_process_creation(HCS_OPERATION op, DWORD timeout_ms,
-                               HCS_PROCESS_INFORMATION* out_process_info,
-                               std::string* out_result_json) {
-    PWSTR result_wstr = nullptr;
-    HRESULT hr = HcsWaitForOperationResultAndProcessInfo(op, timeout_ms, out_process_info, &result_wstr);
-    if (result_wstr) {
-        if (out_result_json) *out_result_json = wide_to_utf8(result_wstr);
-        LocalFree(result_wstr);
-    }
-    return hr;
-}
-
-// NOTE: the HcsWaitForOperationResultAndProcessInfo wrapper that used to
-// live here (wait_process_creation) was removed along with the
-// HcsCreateProcess-based exec() implementation it supported -- see
-// exec()'s comment for why (ERROR_NOT_SUPPORTED against a full Windows
-// VM guest, confirmed by hand). create()/destroy() still use plain
-// wait_operation() above for HcsCreateComputeSystem/HcsStartComputeSystem/
-// HcsGetComputeSystemProperties, which are unaffected by that issue.
+// Quotes a UTF-8 string as a PowerShell single-quoted string literal
 // ('...'), the only quoting style with no backtick/escape-character
 // ambiguity in PowerShell -- the sole special case inside a single-
 // quoted literal is a literal single quote, escaped by doubling it.
-// This is deliberately NOT the same escaping as json_escape() above:
-// this produces a *PowerShell* literal (embedded in the driver script
-// exec() builds), not a JSON string value.
 std::string ps_quote(std::string const& s) {
     std::string out = "'";
     for (char c : s) {
@@ -173,6 +127,98 @@ std::string base64_encode_utf16le(std::wstring const& w) {
     }
     return out;
 }
+
+// Runs `script` as a pwsh.exe -EncodedCommand host-side subprocess,
+// capturing its combined stdout+stderr into out_captured and enforcing
+// timeout_ms by killing the process on expiry. Returns false only for a
+// launch-level failure (CreatePipe/CreateProcessW itself failing) or a
+// timeout; a script that runs to completion but reports its own failure
+// (e.g. our scripts' `{ok:false, error:"..."}` JSON convention) still
+// returns true here, since from this function's point of view the
+// subprocess executed and produced output -- the caller is responsible
+// for inspecting that output's content for a logical failure.
+//
+// Factored out of what was originally duplicated inline in exec()'s
+// first version, once create() needed the exact same
+// launch+capture+timeout pattern for its own New-VM driver script.
+bool run_pwsh_capture(std::string const& script, DWORD timeout_ms,
+                       std::string& out_captured, bool* out_timed_out = nullptr) {
+    if (out_timed_out) *out_timed_out = false;
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE stdout_read = nullptr, stdout_write = nullptr;
+    if (!CreatePipe(&stdout_read, &stdout_write, &sa, 0)) {
+        return false;
+    }
+    SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = stdout_write;
+    si.hStdError = stdout_write; // merged; simpler than a second pipe
+                                  // for a value this codebase doesn't
+                                  // otherwise need split.
+    si.hStdInput = nullptr;
+    PROCESS_INFORMATION pi{};
+
+    // -EncodedCommand (base64 UTF-16LE), not -Command "..." -- callers'
+    // scripts embed PowerShell single-quoted literals (via ps_quote())
+    // that may themselves contain host-shell-significant characters;
+    // -EncodedCommand sidesteps a second, painful layer of host-shell
+    // quoting entirely by passing the whole script as one opaque base64
+    // blob with no shell-metacharacter surface at all.
+    std::wstring script_w = utf8_to_wide(script);
+    std::string encoded = base64_encode_utf16le(script_w);
+    std::string cmdline_str = "pwsh.exe -NoProfile -NonInteractive -EncodedCommand " + encoded;
+    std::wstring cmdline_w = utf8_to_wide(cmdline_str);
+    std::vector<wchar_t> cmdline_buf(cmdline_w.begin(), cmdline_w.end());
+    cmdline_buf.push_back(L'\0');
+
+    BOOL created = CreateProcessW(nullptr, cmdline_buf.data(), nullptr, nullptr,
+                                   TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(stdout_write);
+    if (!created) {
+        CloseHandle(stdout_read);
+        return false;
+    }
+
+    // Drain the pipe on a background thread while waiting with a timeout
+    // on the process handle, so a chatty/hung remote command can't
+    // deadlock this thread by filling the pipe buffer before
+    // WaitForSingleObject returns.
+    std::string captured;
+    std::thread reader([&]() {
+        char buf[4096];
+        DWORD n = 0;
+        while (ReadFile(stdout_read, buf, sizeof(buf), &n, nullptr) && n > 0) {
+            captured.append(buf, n);
+        }
+    });
+
+    DWORD wait_rc = WaitForSingleObject(pi.hProcess, timeout_ms);
+    bool timed_out = false;
+    if (wait_rc == WAIT_TIMEOUT) {
+        timed_out = true;
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+    }
+    // reader's ReadFile loop unblocks on its own via EOF once the
+    // process (and its inherited copy of stdout_write, already closed
+    // on our side above) has no more open write handles -- true whether
+    // the process exited normally or was just terminated above, so
+    // join() here is always safe to call unconditionally.
+    reader.join();
+    CloseHandle(stdout_read);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    out_captured = captured;
+    if (out_timed_out) *out_timed_out = timed_out;
+    return !timed_out;
+}
 #endif
 
 } // namespace
@@ -184,71 +230,6 @@ HyperVSandbox::HyperVSandbox(std::string base_vhd_path, std::string guest_userna
 
 HyperVSandbox::~HyperVSandbox() {
     if (created_) destroy();
-}
-
-std::string HyperVSandbox::build_compute_system_document(std::string const& differencing_vhd_path,
-                                                           std::string const& workspace_host_dir,
-                                                           SandboxLimits const& limits) {
-    // HCS v2 schema. Field names follow the documented
-    // "Compute System Document" schema (HCS_SYSTEM_TYPE virtual machine
-    // variant): SchemaVersion, VirtualMachine.Chipset, .ComputeTopology,
-    // .Devices.Scsi (boot disk), .Devices.VirtualSmb (workspace share),
-    // .Devices.NetworkAdapters (only when network_enabled).
-    //
-    // VirtualSmb (not Plan9) is used here because the guest is Windows:
-    // Plan9/9p is the share transport WSL2 uses for its Linux guest, but
-    // a Windows guest speaks SMB natively. VirtualSmb.Shares[] is the
-    // same mechanism Windows Containers use to mount a host directory
-    // into a utility VM (confirmed against the hcsshim schema2 Go
-    // package and Check Point's HCS research write-up, which shows this
-    // exact "VirtualSmb":{"Shares":[{"Name":...,"Path":...}]} shape used
-    // by a real Windows Sandbox compute-system document) — if a
-    // different guest OS is substituted later, switch back to Plan9.
-    //
-    // NOTE: schema field names/casing have shifted across Windows Server
-    // 2019/2022/2025 HCS versions; this targets the 2.1/2.2 schema
-    // generation documented for Windows 11 24H2 / Server 2022+. Verify
-    // against the SDK headers' inline schema comments for the target
-    // build before shipping.
-    std::ostringstream oss;
-    oss << "{"
-        << "\"Owner\":\"nanoforge-agent\","
-        << "\"SchemaVersion\":{\"Major\":2,\"Minor\":2},"
-        << "\"VirtualMachine\":{"
-            << "\"Chipset\":{\"Uefi\":{\"BootThis\":{\"DeviceType\":\"ScsiDrive\",\"DiskNumber\":0}}},"
-            << "\"ComputeTopology\":{"
-                << "\"Memory\":{\"SizeInMB\":" << limits.memory_mb << ",\"AllowOvercommit\":false},"
-                << "\"Processor\":{\"Count\":" << limits.cpu_count << "}"
-            << "},"
-            << "\"Devices\":{"
-                << "\"Scsi\":{\"boot\":{\"Attachments\":{\"0\":{"
-                    << "\"Type\":\"VirtualDisk\","
-                    << "\"Path\":\"" << json_escape(differencing_vhd_path) << "\""
-                << "}}}},"
-                // VirtualSmb exposes the host workspace directory into
-                // the guest read/write, mirroring the Podman backend's
-                // bind mount. Inside the guest this share is reachable
-                // at \\<share-name>\ once the guest's SMB client mounts
-                // it (typically automatic for a Hyper-V-integrated
-                // Windows guest; confirm with `net use` or `Get-SmbMapping`
-                // in the guest if /workspace-equivalent access doesn't
-                // show up immediately after boot).
-                << "\"VirtualSmb\":{\"Shares\":[{"
-                    << "\"Name\":\"workspace\","
-                    << "\"Path\":\"" << json_escape(workspace_host_dir) << "\","
-                    << "\"Options\":{\"ReadOnly\":false}"
-                << "}]}"
-                << (limits.network_enabled
-                    ? std::string(",\"NetworkAdapters\":[{\"EndpointId\":\"") +
-                      "00000000-0000-0000-0000-000000000000\"}]"
-                    : std::string())
-                // network_enabled=false: omit NetworkAdapters entirely,
-                // same default-deny posture as PodmanSandbox's
-                // `--network none`.
-            << "}"
-        << "}"
-    << "}";
-    return oss.str();
 }
 
 std::string HyperVSandbox::resolve_workspace_path(std::string const& workspace_root,
@@ -348,108 +329,143 @@ bool HyperVSandbox::create(std::string const& workspace_host_dir, SandboxLimits 
 
     if (!create_differencing_disk()) return false;
 
-    std::string doc = build_compute_system_document(differencing_vhd_path_, workspace_host_dir_, limits_);
-    std::wstring id_w = utf8_to_wide(compute_system_id_);
-    std::wstring doc_w = utf8_to_wide(doc);
+    // One PowerShell script does New-VM (registers with VMMS, unlike the
+    // old HcsCreateComputeSystem approach -- see header comment for why
+    // that matters), sets CPU/memory limits, starts it, and reports back
+    // the VM's real GUID as JSON -- all in one pwsh.exe invocation rather
+    // than one std::system() call per step, so we get structured,
+    // parseable results and can distinguish exactly which step failed.
+    //
+    // -SwitchName: network_enabled selects whether the VM gets a NIC at
+    // all. "Default Switch" is the standard built-in Hyper-V switch
+    // present on any host with Hyper-V enabled (confirmed present on the
+    // test machine this was developed against via `Get-VM nfvm |
+    // Get-VMNetworkAdapter`, which showed it connected there) -- if a
+    // deployment target has renamed or removed it, this needs to become
+    // a configurable switch name rather than this hardcoded default.
+    // network_enabled=false: New-VM's -NoVMNetworkAdapter equivalent
+    // (omitting -SwitchName controls adapter presence per how New-VM's
+    // parameter behavior works -- confirm; some New-VM verb sets require
+    // 'Remove-VMNetworkAdapter' after creation instead of not creating
+    // one in the first place, which would be a documented gap if
+    // network_enabled=false turns out to leave a NIC attached anyway).
+    std::ostringstream script;
+    script << "$ErrorActionPreference='Stop';"
+           << "try {"
+           << "  New-VM -Name " << ps_quote(compute_system_id_)
+           << " -Generation 2 -MemoryStartupBytes " << (static_cast<int64_t>(limits.memory_mb) * 1024 * 1024)
+           << " -VHDPath " << ps_quote(differencing_vhd_path_)
+           << (limits.network_enabled ? std::string(" -SwitchName 'Default Switch'") : std::string())
+           << " | Out-Null;"
+           << "  Set-VMProcessor -VMName " << ps_quote(compute_system_id_)
+           << " -Count " << limits.cpu_count << ";"
+           << "  Set-VMFirmware -VMName " << ps_quote(compute_system_id_) << " -EnableSecureBoot Off;"
+           // Secure Boot disabled: the differencing disk's parent
+           // (base_vhd_path_) was validated in earlier manual testing
+           // with Secure Boot ON and it worked, but that was against the
+           // ORIGINAL registered VM (nfvm), not a fresh New-VM -- turning
+           // it off here removes one more variable from a
+           // not-yet-fully-tested path. Revisit if the base image
+           // actually requires Secure Boot to boot correctly.
+           << "  Start-VM -Name " << ps_quote(compute_system_id_) << ";"
+           << "  $vm = Get-VM -Name " << ps_quote(compute_system_id_) << ";"
+           << "  [PSCustomObject]@{ ok=$true; vm_id=$vm.Id.ToString(); error=$null } | ConvertTo-Json -Compress"
+           << "} catch {"
+           << "  [PSCustomObject]@{ ok=$false; vm_id=$null; error=$_.Exception.Message } | ConvertTo-Json -Compress"
+           << "}";
 
-    HCS_SYSTEM system_handle = nullptr;
-    HCS_OPERATION op = HcsCreateOperation(nullptr, nullptr);
-    HRESULT hr = HcsCreateComputeSystem(id_w.c_str(), doc_w.c_str(),
-                                         op, nullptr, &system_handle);
-    if (FAILED(hr)) {
-        std::ostringstream oss;
-        oss << "HcsCreateComputeSystem failed, hr=0x" << std::hex << hr;
-        last_error_ = oss.str();
-        HcsCloseOperation(op);
-        delete_differencing_disk();
-        return false;
-    }
-    // HcsCreateComputeSystem returning S_OK only means the create
-    // *operation started*; the actual outcome (including any schema
-    // validation errors) comes back through HcsWaitForOperationResult.
     std::string create_result_json;
-    hr = wait_operation(op, INFINITE, &create_result_json);
-    HcsCloseOperation(op);
-    if (FAILED(hr)) {
-        std::ostringstream oss;
-        oss << "HcsCreateComputeSystem operation failed, hr=0x" << std::hex << hr;
-        if (!create_result_json.empty()) oss << ", result: " << create_result_json;
-        last_error_ = oss.str();
-        HcsCloseComputeSystem(system_handle);
+    if (!run_pwsh_capture(script.str(), 120000, create_result_json)) {
+        last_error_ = "create(): failed to launch pwsh.exe driver for New-VM";
         delete_differencing_disk();
         return false;
     }
 
-    op = HcsCreateOperation(nullptr, nullptr);
-    hr = HcsStartComputeSystem(system_handle, op, nullptr);
-    std::string start_result_json;
-    HRESULT wait_hr = wait_operation(op, INFINITE, &start_result_json);
-    HcsCloseOperation(op);
-    if (FAILED(hr) || FAILED(wait_hr)) {
-        std::ostringstream oss;
-        oss << "HcsStartComputeSystem failed, hr=0x" << std::hex << (FAILED(hr) ? hr : wait_hr);
-        if (!start_result_json.empty()) oss << ", result: " << start_result_json;
-        last_error_ = oss.str();
-        HcsCloseComputeSystem(system_handle);
+    bool ok = false;
+    std::string vm_id, err;
+    try {
+        json::Value parsed = json::find_and_parse_first_object(create_result_json);
+        ok = parsed.get("ok").as_bool();
+        vm_id = parsed.get("vm_id").as_string();
+        err = parsed.get("error").as_string();
+    } catch (std::exception const& e) {
+        last_error_ = std::string("create(): could not parse New-VM driver output: ") + e.what() +
+                      "; raw output: " + create_result_json;
         delete_differencing_disk();
         return false;
     }
 
-    // PowerShell Direct (used by exec() -- see header comment for why
-    // HcsCreateProcess isn't used) needs the compute system's actual
-    // runtime VM GUID, which is NOT compute_system_id_ (see
-    // runtime_vm_guid_'s doc comment in the header). Query it now while
-    // the handle from HcsStartComputeSystem is still open, rather than
-    // reopening by our own string id later purely to ask this question.
+    if (!ok || vm_id.empty()) {
+        last_error_ = "create(): New-VM/Start-VM failed: " + (err.empty() ? create_result_json : err);
+        // Best-effort cleanup: New-VM may have partially registered the
+        // VM even if a later step (Set-VMProcessor, Start-VM, ...)
+        // failed inside the same try block -- Remove-VM here prevents an
+        // orphaned, never-started VM object from accumulating in VMMS
+        // across repeated failed create() calls. Errors from this best-
+        // effort cleanup are intentionally swallowed (run_pwsh_capture's
+        // return value is ignored) since create() is already returning
+        // failure regardless.
+        std::string cleanup_result;
+        run_pwsh_capture("Remove-VM -Name " + ps_quote(compute_system_id_) + " -Force -ErrorAction SilentlyContinue",
+                          15000, cleanup_result);
+        delete_differencing_disk();
+        return false;
+    }
+
+    runtime_vm_guid_ = vm_id;
+
+    // Start-VM returns once the VM begins powering on, NOT once the
+    // guest OS has booted far enough for PowerShell Direct to respond
+    // (confirmed by hand in earlier HCS-based testing: HcsStartComputeSystem
+    // returning success similarly only meant "powering on", and the
+    // guest took well over a minute afterward before Invoke-Command
+    // could reach it, worse under host memory pressure). Rather than
+    // guess a fixed sleep duration here, poll with a trivial
+    // Invoke-Command call until it succeeds or a generous ceiling is
+    // hit, so a fast-booting guest doesn't wait needlessly and a slow
+    // one still gets a real chance rather than a hardcoded timeout that
+    // might be wrong for a different host/guest combination.
     {
-        HCS_OPERATION props_op = HcsCreateOperation(nullptr, nullptr);
-        HRESULT props_hr = HcsGetComputeSystemProperties(system_handle, props_op, nullptr);
-        std::string props_json;
-        HRESULT props_wait_hr = wait_operation(props_op, 10000, &props_json);
-        HcsCloseOperation(props_op);
-        if (SUCCEEDED(props_hr) && SUCCEEDED(props_wait_hr) && !props_json.empty()) {
-            // The properties document's exact top-level shape isn't
-            // pinned down by the SDK headers' comments; RuntimeId is the
-            // documented field name for the VM's identity GUID in the
-            // HCS v2 schema, so try that first, falling back to Id/
-            // SystemId in case this HCS version surfaces it differently.
-            // Confirmed empirically that *some* field in this document
-            // carries the VM GUID, since `hcsdiag list` shows one exists
-            // and differs from our own Owner/Id string.
+        const int max_poll_attempts = 24;      // 24 * 10s = 240s ceiling
+        bool ready = false;
+        for (int attempt = 0; attempt < max_poll_attempts; ++attempt) {
+            std::ostringstream probe;
+            probe << "$ErrorActionPreference='Stop';"
+                  << "try {"
+                  << "  $sec = ConvertTo-SecureString " << ps_quote(guest_password_) << " -AsPlainText -Force;"
+                  << "  $cred = New-Object System.Management.Automation.PSCredential("
+                  << ps_quote(guest_username_) << ", $sec);"
+                  << "  Invoke-Command -VMId " << ps_quote(runtime_vm_guid_)
+                  << " -Credential $cred -ScriptBlock { $true } -ErrorAction Stop | Out-Null;"
+                  << "  [PSCustomObject]@{ ready=$true } | ConvertTo-Json -Compress"
+                  << "} catch {"
+                  << "  [PSCustomObject]@{ ready=$false } | ConvertTo-Json -Compress"
+                  << "}";
+            std::string probe_result;
+            run_pwsh_capture(probe.str(), 15000, probe_result);
             try {
-                json::Value props = json::parse(props_json);
-                std::string guid = props.get("RuntimeId").as_string();
-                if (guid.empty()) guid = props.get("Id").as_string();
-                if (guid.empty()) guid = props.get("SystemId").as_string();
-                runtime_vm_guid_ = guid;
+                json::Value parsed = json::find_and_parse_first_object(probe_result);
+                if (parsed.get("ready").as_bool()) { ready = true; break; }
             } catch (std::exception const&) {
-                // Leave runtime_vm_guid_ empty; exec() will report a
-                // clear error rather than silently using a wrong id.
+                // Treat a parse failure as "not ready yet" and keep polling
+                // rather than aborting create() over a transient hiccup.
             }
+            Sleep(10000);
         }
-        if (runtime_vm_guid_.empty()) {
-            last_error_ = "create() succeeded but could not determine the runtime VM GUID "
-                           "needed for PowerShell Direct exec (HcsGetComputeSystemProperties "
-                           "result: " + props_json + "). Check the field name this HCS "
-                           "version actually uses and update the lookup in create().";
-            HcsCloseComputeSystem(system_handle);
-            // Don't fail create() outright over this -- the VM is up and
-            // write_file/read_file still work via the VSMB share. Only
-            // exec() actually needs runtime_vm_guid_, and it will report
-            // last_error_ clearly if called without it.
+        if (!ready) {
+            last_error_ = "create(): VM started but PowerShell Direct never became reachable "
+                          "within the polling ceiling -- the guest may still be booting (check "
+                          "Guest Service Interface / vmicguestinterface status inside the guest "
+                          "by hand), or hyperv_guest_username/hyperv_guest_password may be wrong.";
+            // Not returning false here: the VM IS up and registered, and
+            // some callers might still get value from write_file() via
+            // Copy-VMFile even if this particular readiness probe
+            // (Invoke-Command) failed for a transient reason. exec() and
+            // write_file()/read_file() will each surface their own clear
+            // error on first real use if the guest genuinely isn't
+            // reachable.
         }
     }
-
-    // Stash the raw handle; ISandbox doesn't expose it, so we keep it in
-    // a static-lifetime map keyed by compute_system_id_ would be
-    // overengineering here — store directly as an opaque member instead.
-    // (Declared as void* in the header would require touching the public
-    // interface; instead we reopen the handle by id in destroy() via
-    // HcsOpenComputeSystem, trading a little overhead for keeping
-    // HCS_SYSTEM out of the public sandbox.hpp include chain. exec() no
-    // longer needs the HCS handle at all now that it uses PowerShell
-    // Direct instead of HcsCreateProcess.)
-    HcsCloseComputeSystem(system_handle);
 
     created_ = true;
     return true;
@@ -524,19 +540,19 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
     // resolve — same contract PodmanSandbox::exec has), capture stdout/
     // stderr separately, and report the process exit code as JSON on a
     // single line so the host side can parse it without scraping mixed
-    // text. WorkingDirectory equivalent: `workspace` VSMB share
-    // reachability inside the guest was previously assumed to be
-    // \\workspace\ (UNC); that assumption predates ever getting a real
-    // guest exec to run, so it is unverified — Set-Location is wrapped in
-    // try/catch and the failure (if any) is surfaced in the result
-    // JSON's "cwd_error" field rather than silently ignored, so a wrong
-    // share path fails loudly on first real use instead of quietly
-    // running in the wrong directory.
+    // text. Working directory is kGuestWorkspaceDir (see write_file's
+    // comment for why this fixed path replaced the old VSMB share) --
+    // created with -Force so exec() doesn't fail on a session's very
+    // first command if no write_file() call has happened yet to
+    // implicitly create it via Copy-VMFile's -CreateFullPath.
     std::string remote_script =
         "param(" + script_args_decl.str() + ")\n"
         "$ErrorActionPreference = 'Continue'\n"
         "$cwdErr = $null\n"
-        "try { Set-Location '\\\\workspace\\' } catch { $cwdErr = $_.Exception.Message }\n"
+        "try {\n"
+        "  New-Item -ItemType Directory -Force -Path '" + std::string(kGuestWorkspaceDir) + "' | Out-Null\n"
+        "  Set-Location '" + std::string(kGuestWorkspaceDir) + "'\n"
+        "} catch { $cwdErr = $_.Exception.Message }\n"
         "$stdout = $null; $stderr = $null; $exitCode = -1\n"
         "try {\n"
         "  $psi = New-Object System.Diagnostics.ProcessStartInfo\n"
@@ -579,96 +595,24 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
 
     std::string driver_script = driver.str();
 
-    // Run the driver as a host-side subprocess. This is a REAL host-side
-    // process launch (unlike create_differencing_disk()'s std::system
-    // call, which was fine for a one-shot fire-and-forget PowerShell
-    // command) because exec() needs to (a) capture stdout precisely and
-    // (b) enforce limits_.timeout_sec by killing the process on expiry --
-    // std::system offers neither. CreateProcess + a pipe + WaitForSingleObject
-    // is used directly rather than reaching for _popen, since _popen
-    // doesn't expose a HANDLE to wait on with a timeout.
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    HANDLE stdout_read = nullptr, stdout_write = nullptr;
-    if (!CreatePipe(&stdout_read, &stdout_write, &sa, 0)) {
-        last_error_ = "exec(): CreatePipe failed, GetLastError=" + std::to_string(GetLastError());
-        return result;
-    }
-    SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = stdout_write;
-    si.hStdError = stdout_write; // merge stderr into the same pipe; the
-                                  // one line we care about is the JSON
-                                  // ConvertTo-Json output on stdout, and
-                                  // PowerShell's own diagnostic noise (if
-                                  // any leaks past -ErrorAction Stop)
-                                  // ending up interleaved is preferable
-                                  // to a second pipe's added complexity
-                                  // for a value this codebase doesn't
-                                  // otherwise need split.
-    si.hStdInput = nullptr;
-    PROCESS_INFORMATION pi{};
-
-    // Script passed via -EncodedCommand (base64 UTF-16LE) rather than
-    // -Command "..." -- the driver script above embeds guest_password_
-    // and argv contents inside PowerShell single-quoted literals via
-    // ps_quote(); round-tripping that safely through the HOST's own
-    // cmd.exe-style argv quoting on top of PowerShell's quoting would be
-    // a second, genuinely painful quoting layer, and -EncodedCommand
-    // sidesteps it entirely by passing the whole script as one opaque
-    // base64 blob with no shell-metacharacter surface at all.
-    std::wstring script_w = utf8_to_wide(driver_script);
-    std::string encoded = base64_encode_utf16le(script_w);
-    std::string cmdline_str = "pwsh.exe -NoProfile -NonInteractive -EncodedCommand " + encoded;
-    std::wstring cmdline_w = utf8_to_wide(cmdline_str);
-    std::vector<wchar_t> cmdline_buf(cmdline_w.begin(), cmdline_w.end());
-    cmdline_buf.push_back(L'\0');
-
-    BOOL created = CreateProcessW(nullptr, cmdline_buf.data(), nullptr, nullptr,
-                                   TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CloseHandle(stdout_write);
-    if (!created) {
-        CloseHandle(stdout_read);
-        last_error_ = "exec(): failed to launch host-side powershell.exe driver, "
-                      "GetLastError=" + std::to_string(GetLastError());
-        return result;
-    }
-
-    // Drain the pipe on a background thread while we wait with a
-    // timeout on the process handle, so a chatty/hung remote command
-    // can't deadlock this thread by filling the pipe buffer before
-    // WaitForSingleObject returns.
+    // Run the driver via the shared helper (factored out after create()
+    // needed the identical launch+capture+timeout pattern for its own
+    // New-VM driver script -- see run_pwsh_capture's doc comment).
     std::string captured_stdout;
-    std::thread reader([&]() {
-        char buf[4096];
-        DWORD n = 0;
-        while (ReadFile(stdout_read, buf, sizeof(buf), &n, nullptr) && n > 0) {
-            captured_stdout.append(buf, n);
-        }
-    });
-
+    bool timed_out = false;
     DWORD wait_ms = static_cast<DWORD>(limits_.timeout_sec) * 1000;
-    DWORD wait_rc = WaitForSingleObject(pi.hProcess, wait_ms);
-    if (wait_rc == WAIT_TIMEOUT) {
-        result.timed_out = true;
-        TerminateProcess(pi.hProcess, 1);
-        WaitForSingleObject(pi.hProcess, 5000);
-    }
-    reader.join();
-    CloseHandle(stdout_read);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-
-    if (result.timed_out) {
-        last_error_ = "exec(): command exceeded timeout_sec=" + std::to_string(limits_.timeout_sec) +
-                      " (host-side deadline on the powershell.exe/Invoke-Command driver -- "
-                      "this remains the primary timeout enforcement, same as the old "
-                      "HcsCreateProcess path's rationale, since PowerShell Direct has no "
-                      "built-in per-invocation timeout of its own either)";
+    if (!run_pwsh_capture(driver_script, wait_ms, captured_stdout, &timed_out)) {
+        if (timed_out) {
+            result.timed_out = true;
+            last_error_ = "exec(): command exceeded timeout_sec=" + std::to_string(limits_.timeout_sec) +
+                          " (host-side deadline on the pwsh.exe/Invoke-Command driver -- "
+                          "this remains the primary timeout enforcement, same as the old "
+                          "HcsCreateProcess path's rationale, since PowerShell Direct has no "
+                          "built-in per-invocation timeout of its own either)";
+        } else {
+            last_error_ = "exec(): failed to launch host-side pwsh.exe driver, "
+                          "GetLastError=" + std::to_string(GetLastError());
+        }
         return result;
     }
 
@@ -710,18 +654,89 @@ bool HyperVSandbox::write_file(std::string const& relative_path, std::string con
     last_error_ = "HyperVSandbox is only supported on Windows";
     return false;
 #else
-    std::string resolved = resolve_workspace_path(workspace_host_dir_, relative_path);
-    if (resolved.empty()) {
+    if (!created_ || runtime_vm_guid_.empty()) {
+        last_error_ = "write_file() called before create() succeeded";
+        return false;
+    }
+    // resolve_workspace_path's ".."/absolute-path rejection is reused
+    // here purely for its path-confinement validation logic, applied
+    // against workspace_host_dir_ as before -- write_file/read_file
+    // still reason about relative_path the same way, even though the
+    // actual write now happens through a temp host file + Copy-VMFile
+    // rather than a direct write into workspace_host_dir_.
+    std::string resolved_host_check = resolve_workspace_path(workspace_host_dir_, relative_path);
+    if (resolved_host_check.empty()) {
         last_error_ = "write_file: path escapes workspace or is invalid: " + relative_path;
         return false;
     }
-    std::ofstream f(resolved, std::ios::binary | std::ios::trunc);
-    if (!f) {
-        last_error_ = "write_file: could not open for writing: " + resolved;
+
+    // Copy-VMFile copies an existing HOST file into the guest; it has no
+    // "write these bytes directly" form, so `content` is first staged to
+    // a temp file on the host, then copied in. The temp file is placed
+    // under workspace_host_dir_ (already known to exist and be under our
+    // control) rather than the system temp dir, purely so cleanup is one
+    // DeleteFileA call using a path we already validated.
+    std::string temp_host_path = workspace_host_dir_;
+    if (!temp_host_path.empty() && temp_host_path.back() != '\\' && temp_host_path.back() != '/') {
+        temp_host_path += '\\';
+    }
+    temp_host_path += "._nf_write_staging.tmp";
+    {
+        std::ofstream f(temp_host_path, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            last_error_ = "write_file: could not create staging file: " + temp_host_path;
+            return false;
+        }
+        f.write(content.data(), static_cast<std::streamsize>(content.size()));
+        if (!f) {
+            last_error_ = "write_file: failed writing staging file: " + temp_host_path;
+            DeleteFileA(temp_host_path.c_str());
+            return false;
+        }
+    }
+
+    // Guest-side destination: kGuestWorkspaceDir + the same relative
+    // path structure the caller asked for, so a caller writing
+    // "sub/dir/file.txt" ends up at C:\nf_workspace\sub\dir\file.txt in
+    // the guest, mirroring how the old VSMB approach preserved relative
+    // structure under \\workspace\.
+    std::string guest_rel = relative_path;
+    for (auto& c : guest_rel) if (c == '/') c = '\\';
+    std::string guest_dest = std::string(kGuestWorkspaceDir) + "\\" + guest_rel;
+
+    std::ostringstream script;
+    script << "$ErrorActionPreference='Stop';"
+           << "try {"
+           << "  Copy-VMFile -VMId " << ps_quote(runtime_vm_guid_)
+           << " -SourcePath " << ps_quote(temp_host_path)
+           << " -DestinationPath " << ps_quote(guest_dest)
+           << " -FileSource Host -CreateFullPath -Force;"
+           << "  [PSCustomObject]@{ ok=$true; error=$null } | ConvertTo-Json -Compress"
+           << "} catch {"
+           << "  [PSCustomObject]@{ ok=$false; error=$_.Exception.Message } | ConvertTo-Json -Compress"
+           << "}";
+
+    std::string captured;
+    bool ok_launch = run_pwsh_capture(script.str(), 30000, captured);
+    DeleteFileA(temp_host_path.c_str()); // staging file cleanup either way
+
+    if (!ok_launch) {
+        last_error_ = "write_file(): failed to launch pwsh.exe driver for Copy-VMFile";
         return false;
     }
-    f.write(content.data(), static_cast<std::streamsize>(content.size()));
-    return static_cast<bool>(f);
+    try {
+        json::Value parsed = json::find_and_parse_first_object(captured);
+        bool ok = parsed.get("ok").as_bool();
+        if (!ok) {
+            last_error_ = "write_file(): Copy-VMFile failed: " + parsed.get("error").as_string();
+            return false;
+        }
+        return true;
+    } catch (std::exception const& e) {
+        last_error_ = std::string("write_file(): could not parse Copy-VMFile driver output: ") +
+                      e.what() + "; raw output: " + captured;
+        return false;
+    }
 #endif
 }
 
@@ -731,19 +746,78 @@ bool HyperVSandbox::read_file(std::string const& relative_path, std::string& out
     last_error_ = "HyperVSandbox is only supported on Windows";
     return false;
 #else
-    std::string resolved = resolve_workspace_path(workspace_host_dir_, relative_path);
-    if (resolved.empty()) {
+    if (!created_ || runtime_vm_guid_.empty()) {
+        last_error_ = "read_file() called before create() succeeded";
+        return false;
+    }
+    std::string resolved_host_check = resolve_workspace_path(workspace_host_dir_, relative_path);
+    if (resolved_host_check.empty()) {
         last_error_ = "read_file: path escapes workspace or is invalid: " + relative_path;
         return false;
     }
-    std::ifstream f(resolved, std::ios::binary);
+
+    std::string guest_rel = relative_path;
+    for (auto& c : guest_rel) if (c == '/') c = '\\';
+    std::string guest_src = std::string(kGuestWorkspaceDir) + "\\" + guest_rel;
+
+    // Copy-VMFile's -FileSource Guest direction copies FROM the guest TO
+    // a host destination path, which -- unlike write_file()'s Host->Guest
+    // direction -- is the one this codebase has NOT tried by hand at all
+    // (see header comment's "untested end-to-end" caveat). If this
+    // fails, check first whether -FileSource Guest is even supported by
+    // the Copy-VMFile version on the target host: some older Hyper-V
+    // versions' Copy-VMFile only supports Host->Guest, not the reverse,
+    // in which case guest-to-host retrieval would need a different
+    // mechanism entirely (e.g. base64-encoding the file's bytes inside
+    // an exec() call and decoding host-side, reusing the JSON-over-
+    // PowerShell-Direct channel exec() already has working).
+    std::string temp_host_path = workspace_host_dir_;
+    if (!temp_host_path.empty() && temp_host_path.back() != '\\' && temp_host_path.back() != '/') {
+        temp_host_path += '\\';
+    }
+    temp_host_path += "._nf_read_staging.tmp";
+    DeleteFileA(temp_host_path.c_str()); // clear any stale leftover before Copy-VMFile writes here
+
+    std::ostringstream script;
+    script << "$ErrorActionPreference='Stop';"
+           << "try {"
+           << "  Copy-VMFile -VMId " << ps_quote(runtime_vm_guid_)
+           << " -SourcePath " << ps_quote(guest_src)
+           << " -DestinationPath " << ps_quote(temp_host_path)
+           << " -FileSource Guest -CreateFullPath -Force;"
+           << "  [PSCustomObject]@{ ok=$true; error=$null } | ConvertTo-Json -Compress"
+           << "} catch {"
+           << "  [PSCustomObject]@{ ok=$false; error=$_.Exception.Message } | ConvertTo-Json -Compress"
+           << "}";
+
+    std::string captured;
+    if (!run_pwsh_capture(script.str(), 30000, captured)) {
+        last_error_ = "read_file(): failed to launch pwsh.exe driver for Copy-VMFile";
+        return false;
+    }
+    try {
+        json::Value parsed = json::find_and_parse_first_object(captured);
+        bool ok = parsed.get("ok").as_bool();
+        if (!ok) {
+            last_error_ = "read_file(): Copy-VMFile failed: " + parsed.get("error").as_string();
+            return false;
+        }
+    } catch (std::exception const& e) {
+        last_error_ = std::string("read_file(): could not parse Copy-VMFile driver output: ") +
+                      e.what() + "; raw output: " + captured;
+        return false;
+    }
+
+    std::ifstream f(temp_host_path, std::ios::binary);
     if (!f) {
-        last_error_ = "read_file: could not open: " + resolved;
+        last_error_ = "read_file(): Copy-VMFile reported success but staging file is missing: " +
+                      temp_host_path;
         return false;
     }
     std::ostringstream oss;
     oss << f.rdbuf();
     out_content = oss.str();
+    DeleteFileA(temp_host_path.c_str());
     return true;
 #endif
 }
@@ -751,15 +825,16 @@ bool HyperVSandbox::read_file(std::string const& relative_path, std::string& out
 void HyperVSandbox::destroy() {
 #ifdef _WIN32
     if (created_) {
-        std::wstring id_w = utf8_to_wide(compute_system_id_);
-        HCS_SYSTEM system_handle = nullptr;
-        if (SUCCEEDED(HcsOpenComputeSystem(id_w.c_str(), GENERIC_ALL, &system_handle))) {
-            HCS_OPERATION op = HcsCreateOperation(nullptr, nullptr);
-            HcsTerminateComputeSystem(system_handle, op, nullptr);
-            wait_operation(op, 30000, nullptr);
-            HcsCloseOperation(op);
-            HcsCloseComputeSystem(system_handle);
-        }
+        // Stop-VM -TurnOff (not the default graceful shutdown): mirrors
+        // the old HcsTerminateComputeSystem's immediate-stop semantics
+        // rather than waiting on a graceful in-guest shutdown, which
+        // matters for a differencing disk that's about to be deleted
+        // regardless of clean shutdown state.
+        std::string result_json;
+        run_pwsh_capture(
+            "Stop-VM -Name " + ps_quote(compute_system_id_) + " -TurnOff -Force -ErrorAction SilentlyContinue; " +
+            "Remove-VM -Name " + ps_quote(compute_system_id_) + " -Force -ErrorAction SilentlyContinue",
+            30000, result_json);
         delete_differencing_disk();
         created_ = false;
     }

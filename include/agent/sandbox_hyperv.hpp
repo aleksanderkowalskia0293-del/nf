@@ -2,69 +2,64 @@
 // =============================================================================
 // NanoForge — Hyper-V Sandbox  (sandbox_hyperv.hpp)
 //
-// ISandbox implementation backed by a Hyper-V utility VM, driven through
-// the Host Compute Service (HCS) API (vmcompute.dll / computecore.dll,
-// declared in <computecore.h>/<computedefs.h> from the Windows SDK).
-// Windows-only; compiled only when NF_AGENT_USE_HYPERV is defined (see
-// CMakeLists.txt, which also gates this on MSVC + Windows SDK presence).
+// ISandbox implementation backed by a Hyper-V VM, driven entirely through
+// PowerShell (New-VM/Start-VM/Remove-VM, Invoke-Command -VMId for exec,
+// Copy-VMFile for file I/O) rather than the raw Host Compute Service
+// (HCS) API.
 //
-// This talks to the same underlying service Windows Containers and WSL2
-// use (HCS), but drives it directly rather than going through Docker
-// Desktop or wsl.exe, per the "raw Hyper-V" requirement: no Docker
-// Desktop dependency, no WSL distro dependency — just the HCS API plus a
-// prepared utility-VM VHDX (hyperv_base_vhd in AgentConfig) containing a
-// minimal Linux or Windows guest with an init process that can accept
-// exec requests.
+// THIS REPLACES AN EARLIER HCS-BASED VERSION. That version used
+// HcsCreateComputeSystem/HcsStartComputeSystem directly, which does work
+// (confirmed by hand: schema accepted, VM boots) but creates a compute
+// system that VMMS never registers -- `Get-VM`, `vmconnect`, and,
+// critically, `Invoke-Command -VMId` all query VMMS, not raw HCS, and all
+// fail against an HCS-only compute system with errors like "Hyper-V was
+// unable to find a virtual machine with id ..." (confirmed by hand).
+// Since exec() needs PowerShell Direct (see below for why), and
+// PowerShell Direct needs a VMMS-registered VM, create()/destroy() were
+// switched to go through VMMS too (New-VM/Remove-VM), so the whole
+// lifecycle uses one consistent, mutually-compatible registration path
+// instead of straddling two separate, non-interoperating VM registries.
 //
 // Lifecycle:
-//   create()  -> HcsCreateComputeSystem() with a JSON document describing
-//                a VM: base VHDX (copy-on-write differencing disk per
-//                session so the base image is never mutated), memory/CPU
-//                limits, a VSMB share mapping workspace_host_dir
-//                into the guest, and NIC settings (omitted entirely when
-//                network_enabled=false, matching Podman's --network none).
-//                HcsStartComputeSystem() then boots it.
-//   exec()    -> Invoke-Command over PowerShell Direct (VMId + guest
-//                credential), NOT HcsCreateProcess. HcsCreateProcess was
-//                tried first and confirmed, by hand against a real
-//                Windows 11 host with a real Windows guest VHDX, to fail
-//                every time with ERROR_NOT_SUPPORTED (0x80070032) --
-//                "Żądanie nie jest obsługiwane" / "The request is not
-//                supported" -- regardless of boot wait, Guest Service
-//                Interface state, or credentials passed in the process
-//                params. That's because HcsCreateProcess's guest-exec
-//                path is built for container / minimal-utility-VM guests
-//                (the ones with a purpose-built init process listening
-//                for HCS exec requests), not a normal desktop/server
-//                Windows install -- a stock Windows guest has nothing
-//                listening on that surface. PowerShell Direct
-//                (Invoke-Command -VMId, which rides the same VMBus/
-//                integration-services channel as vmicguestinterface) is
-//                the supported way to run commands inside a full Windows
-//                VM guest, and was confirmed working end-to-end against
-//                the same guest that HcsCreateProcess refused. create()/
-//                destroy() still use HCS directly for boot/teardown --
-//                only exec() was replaced.
-//   write/read_file() -> host filesystem I/O against workspace_host_dir,
-//                the same directory that's VSMB-shared into the
-//                guest, exactly mirroring the Podman backend's approach
-//                of using the bind mount rather than a guest-side copy
-//                command — same path-confinement logic is reused.
-//   destroy() -> HcsTerminateComputeSystem() + HcsCloseComputeSystem(),
-//                then delete the differencing disk.
+//   create()  -> New-VHD -Differencing (copy-on-write off the base VHDX,
+//                same as before), then New-VM -VHDPath <differencing
+//                disk> -Generation 2 ... plus Set-VMProcessor/
+//                Set-VMMemory for the CPU/memory limits, then Start-VM.
+//                All via a pwsh.exe subprocess (see create_differencing_disk()'s
+//                comment for why pwsh.exe specifically, not powershell.exe).
+//   exec()    -> Invoke-Command -VMId <guid> -Credential <guest cred>
+//                -ScriptBlock {...} over PowerShell Direct. Confirmed by
+//                hand that this requires (a) a VMMS-registered VM -- see
+//                above -- and (b) a non-blank guest account password:
+//                PowerShell Direct rejects blank-password accounts the
+//                same way normal network logon does, even though an
+//                interactive console session with no password works
+//                fine. HcsCreateProcess (the more "direct" HCS API for
+//                this) was tried first and confirmed, by hand, to fail
+//                every time with ERROR_NOT_SUPPORTED (0x80070032) against
+//                a full Windows VM guest -- that API path is built for
+//                container/minimal-utility-VM guests with a purpose-built
+//                init process listening for HCS exec requests, which a
+//                normal Windows install doesn't have.
+//   write/read_file() -> Copy-VMFile (guest<->host file copy over
+//                PowerShell Direct's channel), NOT a VSMB share. VSMB
+//                shares are an HCS-compute-system-document concept with
+//                no equivalent in the New-VM/VMMS model used here; Copy-VMFile
+//                is the standard, supported mechanism for host<->guest
+//                file transfer against a normal registered VM and needs
+//                no guest-side share-mount setup at all.
+//   destroy() -> Stop-VM -TurnOff, Remove-VM, then delete the
+//                differencing disk.
 //
-// IMPORTANT — untested on real hardware: this backend is written against
-// the documented HCS API surface and its JSON compute-system schema, but
-// has only been compiled (not run) in this environment, since HCS is
-// Windows-only and this development sandbox is Linux. Treat this as a
-// solid, conventions-following starting point that needs validation on
-// an actual Windows machine with Hyper-V enabled and a prepared base VHDX
-// before trusting it in production — in particular: (1) the exact JSON
-// schema field names for the HCS version in use (v2 schema shifts
-// between Windows releases), (2) VSMB share permissions/ACL setup for
-// the workspace mount, and (3) differencing-disk creation via
-// `Get-VHD`/`New-VHD -ParentPath` (done via PowerShell subprocess here
-// rather than the VirtDisk API, to keep the Win32 surface smaller).
+// IMPORTANT — untested on real hardware end-to-end: individual pieces of
+// this (New-VHD -Differencing, Start-VM against a real guest, PowerShell
+// Direct against a real guest) were each confirmed working by hand during
+// development, but the full create()->exec()->write_file()->destroy()
+// sequence as wired up in this file has not yet been run start-to-finish.
+// In particular Copy-VMFile has NOT been tried by hand at all (unlike
+// the pieces above) -- validate it against a real guest (e.g. via the
+// updated hcs_probe.cpp / a small standalone test) before trusting
+// write_file()/read_file() in production.
 // =============================================================================
 #include "../../include/agent/sandbox.hpp"
 #include <string>
@@ -91,15 +86,6 @@ public:
     const char* backend_name() const override { return "hyperv"; }
     std::string const& last_error() const override { return last_error_; }
 
-    // Builds the HCS v2 schema JSON document for HcsCreateComputeSystem
-    // from limits/workspace/base disk. Exposed for unit testing the
-    // document shape without a live HCS service (e.g. on the Linux CI
-    // machine that builds this file only up to -fsyntax-only, or via a
-    // JSON-schema snapshot test on Windows).
-    static std::string build_compute_system_document(std::string const& differencing_vhd_path,
-                                                        std::string const& workspace_host_dir,
-                                                        SandboxLimits const& limits);
-
     // Same path-confinement contract as PodmanSandbox::resolve_workspace_path
     // (".." / absolute-path / symlink-escape rejection); duplicated rather
     // than shared across the Windows/Linux compile boundary since the two
@@ -113,17 +99,18 @@ private:
     std::string guest_password_;
     std::string differencing_vhd_path_;
     std::string workspace_host_dir_;
+    // Used as the VM's -Name in New-VM. Unlike the earlier HCS-based
+    // version, this name IS registered with VMMS (New-VM does that), so
+    // `Get-VM <compute_system_id_>` etc. will find it -- unlike the old
+    // HCS-only compute system, which existed outside VMMS entirely.
     std::string compute_system_id_;
-    // The GUID PowerShell Direct (Invoke-Command -VMId) actually needs.
-    // This is NOT the same value as compute_system_id_: that's the
-    // arbitrary string name we pass to HcsCreateComputeSystem, but HCS
-    // assigns the compute system its own separate runtime GUID
-    // internally (confirmed by hand: `hcsdiag list` shows a compute
-    // system created with Owner/Id "hcs-probe-<hex>" running under an
-    // unrelated GUID like "9EA5BDB9-11D0-...") -- that GUID, not our
-    // string id, is what Hyper-V's VM-identity-based APIs (including
-    // PowerShell Direct) address it by. Captured in create() via
-    // HcsGetComputeSystemProperties right after start.
+    // The GUID PowerShell Direct (Invoke-Command -VMId) needs. Captured
+    // in create() via `(Get-VM -Name compute_system_id_).Id` after
+    // New-VM. Kept as a separate field from compute_system_id_ (rather
+    // than just using the name everywhere) because Invoke-Command
+    // -VMName was observed to be less reliable than -VMId in early
+    // testing of the old HCS-based approach's PowerShell Direct calls;
+    // -VMId is used throughout for consistency.
     std::string runtime_vm_guid_;
     SandboxLimits limits_;
     bool created_ = false;

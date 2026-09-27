@@ -422,6 +422,18 @@ if(NF_BUILD_TESTS)
     add_executable(test_flash_attention tests/test_flash_attention.cpp)
     if(NF_AGENT_USE_HYPERV)
         add_executable(hcs_probe tests/hcs_probe.cpp)
+        # newvm_probe supersedes hcs_probe's approach: it exercises the
+        # New-VM/Start-VM/Invoke-Command/Copy-VMFile sequence that
+        # sandbox_hyperv.cpp's create()/exec()/write_file()/read_file()
+        # now actually use, after the raw-HCS approach was abandoned
+        # (confirmed by hand: an HCS-only compute system is invisible to
+        # VMMS, and PowerShell Direct -- which exec() needs for a full
+        # Windows guest -- requires a VMMS-registered VM). hcs_probe is
+        # left in place for reference/comparison rather than deleted.
+        # Needs no HCS libs at all (shlwapi/user32 only, declared via
+        # #pragma comment in the .cpp itself, same convention hcs_probe
+        # uses -- no target_link_libraries needed here).
+        add_executable(newvm_probe tests/newvm_probe.cpp)
     endif()
 
     foreach(tgt
