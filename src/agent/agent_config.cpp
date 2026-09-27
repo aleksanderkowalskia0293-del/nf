@@ -70,6 +70,7 @@ AgentConfig AgentConfig::load_from_json_string(std::string const& json_text, boo
 
     static const char* kKnownKeys[] = {
         "sandbox_backend", "hyperv_base_vhd", "hyperv_vm_memory_mb", "hyperv_vm_cpu_count",
+        "hyperv_guest_username", "hyperv_guest_password",
         "podman_image", "podman_binary_path", "workspace_dir", "limits",
         "max_agent_turns", "max_tool_output_bytes"
     };
@@ -96,6 +97,12 @@ AgentConfig AgentConfig::load_from_json_string(std::string const& json_text, boo
     }
     if (Value const& v = root.get("hyperv_vm_cpu_count"); v.type == Type::Number) {
         cfg.hyperv_vm_cpu_count = static_cast<int>(v.as_number());
+    }
+    if (Value const& v = root.get("hyperv_guest_username"); v.is_string()) {
+        cfg.hyperv_guest_username = v.as_string();
+    }
+    if (Value const& v = root.get("hyperv_guest_password"); v.is_string()) {
+        cfg.hyperv_guest_password = v.as_string();
     }
     if (Value const& v = root.get("podman_image"); v.is_string()) {
         cfg.podman_image = v.as_string();

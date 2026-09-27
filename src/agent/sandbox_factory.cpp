@@ -25,7 +25,9 @@ std::unique_ptr<ISandbox> make_sandbox(AgentConfig const& cfg) {
 #endif
         case SandboxBackendKind::HyperV:
 #ifdef NF_AGENT_USE_HYPERV
-            return std::make_unique<HyperVSandbox>(cfg.hyperv_base_vhd);
+            return std::make_unique<HyperVSandbox>(cfg.hyperv_base_vhd,
+                                                     cfg.hyperv_guest_username,
+                                                     cfg.hyperv_guest_password);
 #else
             return nullptr; // unreachable: resolve_backend() already threw above
 #endif

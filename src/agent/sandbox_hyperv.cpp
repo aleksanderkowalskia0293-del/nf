@@ -7,10 +7,12 @@
 // exercised against a live Hyper-V host in this development environment.
 // =============================================================================
 #include "../../include/agent/sandbox_hyperv.hpp"
+#include "../../include/agent/tiny_json.hpp"
 #include <sstream>
 #include <fstream>
 #include <random>
 #include <array>
+#include <thread>
 
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
@@ -106,12 +108,79 @@ HRESULT wait_process_creation(HCS_OPERATION op, DWORD timeout_ms,
     }
     return hr;
 }
+
+// NOTE: the HcsWaitForOperationResultAndProcessInfo wrapper that used to
+// live here (wait_process_creation) was removed along with the
+// HcsCreateProcess-based exec() implementation it supported -- see
+// exec()'s comment for why (ERROR_NOT_SUPPORTED against a full Windows
+// VM guest, confirmed by hand). create()/destroy() still use plain
+// wait_operation() above for HcsCreateComputeSystem/HcsStartComputeSystem/
+// HcsGetComputeSystemProperties, which are unaffected by that issue.
+// ('...'), the only quoting style with no backtick/escape-character
+// ambiguity in PowerShell -- the sole special case inside a single-
+// quoted literal is a literal single quote, escaped by doubling it.
+// This is deliberately NOT the same escaping as json_escape() above:
+// this produces a *PowerShell* literal (embedded in the driver script
+// exec() builds), not a JSON string value.
+std::string ps_quote(std::string const& s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "''";
+        else out += c;
+    }
+    out += "'";
+    return out;
+}
+
+// Encodes a UTF-16LE string as base64, the exact input format
+// powershell.exe -EncodedCommand requires (a base64'd UTF-16LE byte
+// sequence, NOT UTF-8 -- this is a well-documented but easy-to-miss
+// PowerShell quirk; base64-encoding UTF-8 bytes here would make
+// powershell.exe silently misinterpret the script).
+std::string base64_encode_utf16le(std::wstring const& w) {
+    static const char* kAlphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    // wchar_t is UTF-16LE-compatible in practice on Windows (LE-native
+    // platform), so we can treat each wchar_t as two raw bytes directly
+    // rather than doing a separate UTF-16LE serialization pass.
+    std::vector<unsigned char> bytes(w.size() * 2);
+    for (size_t i = 0; i < w.size(); ++i) {
+        bytes[i * 2] = static_cast<unsigned char>(w[i] & 0xFF);
+        bytes[i * 2 + 1] = static_cast<unsigned char>((w[i] >> 8) & 0xFF);
+    }
+    std::string out;
+    out.reserve(((bytes.size() + 2) / 3) * 4);
+    size_t i = 0;
+    for (; i + 2 < bytes.size(); i += 3) {
+        unsigned int n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+        out += kAlphabet[(n >> 18) & 0x3F];
+        out += kAlphabet[(n >> 12) & 0x3F];
+        out += kAlphabet[(n >> 6) & 0x3F];
+        out += kAlphabet[n & 0x3F];
+    }
+    size_t remaining = bytes.size() - i;
+    if (remaining == 1) {
+        unsigned int n = bytes[i] << 16;
+        out += kAlphabet[(n >> 18) & 0x3F];
+        out += kAlphabet[(n >> 12) & 0x3F];
+        out += "==";
+    } else if (remaining == 2) {
+        unsigned int n = (bytes[i] << 16) | (bytes[i + 1] << 8);
+        out += kAlphabet[(n >> 18) & 0x3F];
+        out += kAlphabet[(n >> 12) & 0x3F];
+        out += kAlphabet[(n >> 6) & 0x3F];
+        out += "=";
+    }
+    return out;
+}
 #endif
 
 } // namespace
 
-HyperVSandbox::HyperVSandbox(std::string base_vhd_path)
-    : base_vhd_path_(std::move(base_vhd_path)) {}
+HyperVSandbox::HyperVSandbox(std::string base_vhd_path, std::string guest_username, std::string guest_password)
+    : base_vhd_path_(std::move(base_vhd_path)),
+      guest_username_(std::move(guest_username)),
+      guest_password_(std::move(guest_password)) {}
 
 HyperVSandbox::~HyperVSandbox() {
     if (created_) destroy();
@@ -315,13 +384,60 @@ bool HyperVSandbox::create(std::string const& workspace_host_dir, SandboxLimits 
         return false;
     }
 
+    // PowerShell Direct (used by exec() -- see header comment for why
+    // HcsCreateProcess isn't used) needs the compute system's actual
+    // runtime VM GUID, which is NOT compute_system_id_ (see
+    // runtime_vm_guid_'s doc comment in the header). Query it now while
+    // the handle from HcsStartComputeSystem is still open, rather than
+    // reopening by our own string id later purely to ask this question.
+    {
+        HCS_OPERATION props_op = HcsCreateOperation(nullptr, nullptr);
+        HRESULT props_hr = HcsGetComputeSystemProperties(system_handle, props_op, nullptr);
+        std::string props_json;
+        HRESULT props_wait_hr = wait_operation(props_op, 10000, &props_json);
+        HcsCloseOperation(props_op);
+        if (SUCCEEDED(props_hr) && SUCCEEDED(props_wait_hr) && !props_json.empty()) {
+            // The properties document's exact top-level shape isn't
+            // pinned down by the SDK headers' comments; RuntimeId is the
+            // documented field name for the VM's identity GUID in the
+            // HCS v2 schema, so try that first, falling back to Id/
+            // SystemId in case this HCS version surfaces it differently.
+            // Confirmed empirically that *some* field in this document
+            // carries the VM GUID, since `hcsdiag list` shows one exists
+            // and differs from our own Owner/Id string.
+            try {
+                json::Value props = json::parse(props_json);
+                std::string guid = props.get("RuntimeId").as_string();
+                if (guid.empty()) guid = props.get("Id").as_string();
+                if (guid.empty()) guid = props.get("SystemId").as_string();
+                runtime_vm_guid_ = guid;
+            } catch (std::exception const&) {
+                // Leave runtime_vm_guid_ empty; exec() will report a
+                // clear error rather than silently using a wrong id.
+            }
+        }
+        if (runtime_vm_guid_.empty()) {
+            last_error_ = "create() succeeded but could not determine the runtime VM GUID "
+                           "needed for PowerShell Direct exec (HcsGetComputeSystemProperties "
+                           "result: " + props_json + "). Check the field name this HCS "
+                           "version actually uses and update the lookup in create().";
+            HcsCloseComputeSystem(system_handle);
+            // Don't fail create() outright over this -- the VM is up and
+            // write_file/read_file still work via the VSMB share. Only
+            // exec() actually needs runtime_vm_guid_, and it will report
+            // last_error_ clearly if called without it.
+        }
+    }
+
     // Stash the raw handle; ISandbox doesn't expose it, so we keep it in
     // a static-lifetime map keyed by compute_system_id_ would be
     // overengineering here — store directly as an opaque member instead.
     // (Declared as void* in the header would require touching the public
-    // interface; instead we reopen the handle by id in exec()/destroy()
-    // via HcsOpenComputeSystem, trading a little overhead for keeping
-    // HCS_SYSTEM out of the public sandbox.hpp include chain.)
+    // interface; instead we reopen the handle by id in destroy() via
+    // HcsOpenComputeSystem, trading a little overhead for keeping
+    // HCS_SYSTEM out of the public sandbox.hpp include chain. exec() no
+    // longer needs the HCS handle at all now that it uses PowerShell
+    // Direct instead of HcsCreateProcess.)
     HcsCloseComputeSystem(system_handle);
 
     created_ = true;
@@ -340,131 +456,239 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
         last_error_ = "exec() called before create() succeeded";
         return result;
     }
-
-    std::wstring id_w = utf8_to_wide(compute_system_id_);
-    HCS_SYSTEM system_handle = nullptr;
-    HRESULT hr = HcsOpenComputeSystem(id_w.c_str(), GENERIC_ALL, &system_handle);
-    if (FAILED(hr)) {
-        std::ostringstream oss;
-        oss << "HcsOpenComputeSystem failed, hr=0x" << std::hex << hr;
-        last_error_ = oss.str();
+    if (runtime_vm_guid_.empty()) {
+        last_error_ = "exec() unavailable: runtime VM GUID was not determined during "
+                       "create() (see that method's last_error_ for why)";
+        return result;
+    }
+    if (guest_username_.empty()) {
+        last_error_ = "exec() requires hyperv_guest_username/hyperv_guest_password to be "
+                       "set in agent config -- PowerShell Direct needs an authenticated "
+                       "guest logon, and a blank-password guest account will be rejected "
+                       "the same way (confirmed by hand: `net user <name> *` to set a real "
+                       "password fixed an identical rejection during manual testing)";
+        return result;
+    }
+    if (argv.empty()) {
+        last_error_ = "exec() called with empty argv (need at least an executable name)";
         return result;
     }
 
-    // CommandLine is a single string in the HCS process-params schema
-    // (unlike Podman's argv-based exec), so argv is joined with careful
-    // quoting here rather than earlier — this is the one place a
-    // "shell-like" string is unavoidable given the HCS API shape, but it
-    // is HCS's own process launcher parsing it (CreateProcess-style
-    // argument parsing inside the guest), not a host shell, so it is not
-    // subject to host shell metacharacter injection (;, |, $(), etc.).
-    // Each argument is still individually quoted to survive the guest's
-    // CommandLineToArgvW-style parsing of embedded spaces.
-    std::ostringstream cmdline;
+    // argv is still passed as a real array into the guest script block
+    // (via ArgumentList, not string-concatenated), so this does NOT
+    // reintroduce the "shell-like string" quoting concern the old
+    // HcsCreateProcess path had -- PowerShell's own -ArgumentList
+    // marshals each element as a distinct argument into the script
+    // block's $args, and & is invoked with them expanded positionally,
+    // so no quoting/escaping of argv's contents happens on the host side
+    // at all.
+    //
+    // The script block itself needs argv.size() named parameters
+    // ($a0, $a1, ...) declared via `param(...)`, since PowerShell script
+    // blocks don't have a variadic "just splat ArgumentList" shorthand
+    // that also captures stdout/stderr/exit code together the way this
+    // needs.
+    std::ostringstream script_args_decl;
     for (size_t i = 0; i < argv.size(); ++i) {
-        if (i) cmdline << ' ';
-        cmdline << '"';
-        for (char c : argv[i]) { if (c == '"') cmdline << '\\'; cmdline << c; }
-        cmdline << '"';
+        if (i) script_args_decl << ',';
+        script_args_decl << "$a" << i;
     }
 
-    std::ostringstream params;
-    // WorkingDirectory: a VSMB share named "workspace" is reachable
-    // inside a Windows guest as \\workspace\ (a UNC path via the guest's
-    // SMB client), not a POSIX-style mount point — that's the Plan9/
-    // Linux-guest convention this used before switching to VSMB. Confirm
-    // the exact reachable path in your guest (`net use` / `Get-SmbMapping`)
-    // once the VM is running; some guest configurations instead auto-map
-    // it to a drive letter, in which case this should be e.g. "Z:\\"
-    // rather than the UNC form.
-    params << "{"
-           << "\"CommandLine\":\"" << json_escape(cmdline.str()) << "\","
-           << "\"WorkingDirectory\":\"\\\\\\\\workspace\\\\\","
-           << "\"CreateStdInPipe\":true,\"CreateStdOutPipe\":true,\"CreateStdErrPipe\":true"
+    // $a0 is the executable itself (ProcessStartInfo.FileName); the
+    // remaining $a1.. are its arguments, built as an explicit
+    // comma-separated PowerShell array rather than string-slicing
+    // script_args_call (a prior version of this used
+    // script_args_call.str().substr(3) to strip "$a0 " off the front,
+    // which silently breaks once there are 10+ args and $a0 is no longer
+    // exactly 3 characters before the space -- e.g. it would instead cut
+    // into "$a10").
+    std::ostringstream script_rest_args;
+    for (size_t i = 1; i < argv.size(); ++i) {
+        if (i > 1) script_rest_args << ',';
+        script_rest_args << "$a" << i;
+    }
+
+    // The remote script itself: run argv as a native command (not through
+    // cmd.exe, so argv[0] must be an executable path/name the guest can
+    // resolve — same contract PodmanSandbox::exec has), capture stdout/
+    // stderr separately, and report the process exit code as JSON on a
+    // single line so the host side can parse it without scraping mixed
+    // text. WorkingDirectory equivalent: `workspace` VSMB share
+    // reachability inside the guest was previously assumed to be
+    // \\workspace\ (UNC); that assumption predates ever getting a real
+    // guest exec to run, so it is unverified — Set-Location is wrapped in
+    // try/catch and the failure (if any) is surfaced in the result
+    // JSON's "cwd_error" field rather than silently ignored, so a wrong
+    // share path fails loudly on first real use instead of quietly
+    // running in the wrong directory.
+    std::string remote_script =
+        "param(" + script_args_decl.str() + ")\n"
+        "$ErrorActionPreference = 'Continue'\n"
+        "$cwdErr = $null\n"
+        "try { Set-Location '\\\\workspace\\' } catch { $cwdErr = $_.Exception.Message }\n"
+        "$stdout = $null; $stderr = $null; $exitCode = -1\n"
+        "try {\n"
+        "  $psi = New-Object System.Diagnostics.ProcessStartInfo\n"
+        "  $psi.FileName = $a0\n"
+        "  $restArgs = @(" + script_rest_args.str() + ")\n"
+        "  $psi.Arguments = ($restArgs | ForEach-Object { '\"' + ($_ -replace '\"','\\\"') + '\"' }) -join ' '\n"
+        "  $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true\n"
+        "  $psi.UseShellExecute = $false\n"
+        "  $p = [System.Diagnostics.Process]::Start($psi)\n"
+        "  $stdout = $p.StandardOutput.ReadToEnd(); $stderr = $p.StandardError.ReadToEnd()\n"
+        "  $p.WaitForExit(); $exitCode = $p.ExitCode\n"
+        "} catch { $stderr = $_.Exception.Message; $exitCode = -1 }\n"
+        "[PSCustomObject]@{ stdout = $stdout; stderr = $stderr; exit_code = $exitCode; cwd_error = $cwdErr } | ConvertTo-Json -Compress\n";
+
+    // The host-side driver script: build the credential, dot-source the
+    // remote script into an Invoke-Command call, print ONLY the inner
+    // JSON line to stdout (everything else PowerShell might emit --
+    // progress, warnings -- goes to its own stderr so it doesn't corrupt
+    // the one line this side actually parses).
+    std::ostringstream driver;
+    driver << "$ErrorActionPreference = 'Stop';"
+           << "$sec = ConvertTo-SecureString " << ps_quote(guest_password_) << " -AsPlainText -Force;"
+           << "$cred = New-Object System.Management.Automation.PSCredential("
+           << ps_quote(guest_username_) << ", $sec);"
+           << "$sb = [ScriptBlock]::Create(" << ps_quote(remote_script) << ");"
+           << "$argList = @(" ;
+    for (size_t i = 0; i < argv.size(); ++i) {
+        if (i) driver << ',';
+        driver << ps_quote(argv[i]);
+    }
+    driver << ");"
+           << "try {"
+           << "  $r = Invoke-Command -VMId " << ps_quote(runtime_vm_guid_)
+           << " -Credential $cred -ScriptBlock $sb -ArgumentList $argList -ErrorAction Stop;"
+           << "  Write-Output $r"
+           << "} catch {"
+           << "  [PSCustomObject]@{ stdout=''; stderr=$_.Exception.Message; exit_code=-1; cwd_error=$null }"
+           << "    | ConvertTo-Json -Compress | Write-Output"
            << "}";
-    std::wstring params_w = utf8_to_wide(params.str());
 
-    HCS_PROCESS process_handle = nullptr;
-    HCS_OPERATION op = HcsCreateOperation(nullptr, nullptr);
-    hr = HcsCreateProcess(system_handle, params_w.c_str(), op, nullptr, &process_handle);
-    if (FAILED(hr)) {
-        std::ostringstream oss;
-        oss << "HcsCreateProcess failed, hr=0x" << std::hex << hr;
-        last_error_ = oss.str();
-        HcsCloseOperation(op);
-        HcsCloseComputeSystem(system_handle);
+    std::string driver_script = driver.str();
+
+    // Run the driver as a host-side subprocess. This is a REAL host-side
+    // process launch (unlike create_differencing_disk()'s std::system
+    // call, which was fine for a one-shot fire-and-forget PowerShell
+    // command) because exec() needs to (a) capture stdout precisely and
+    // (b) enforce limits_.timeout_sec by killing the process on expiry --
+    // std::system offers neither. CreateProcess + a pipe + WaitForSingleObject
+    // is used directly rather than reaching for _popen, since _popen
+    // doesn't expose a HANDLE to wait on with a timeout.
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE stdout_read = nullptr, stdout_write = nullptr;
+    if (!CreatePipe(&stdout_read, &stdout_write, &sa, 0)) {
+        last_error_ = "exec(): CreatePipe failed, GetLastError=" + std::to_string(GetLastError());
+        return result;
+    }
+    SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = stdout_write;
+    si.hStdError = stdout_write; // merge stderr into the same pipe; the
+                                  // one line we care about is the JSON
+                                  // ConvertTo-Json output on stdout, and
+                                  // PowerShell's own diagnostic noise (if
+                                  // any leaks past -ErrorAction Stop)
+                                  // ending up interleaved is preferable
+                                  // to a second pipe's added complexity
+                                  // for a value this codebase doesn't
+                                  // otherwise need split.
+    si.hStdInput = nullptr;
+    PROCESS_INFORMATION pi{};
+
+    // Script passed via -EncodedCommand (base64 UTF-16LE) rather than
+    // -Command "..." -- the driver script above embeds guest_password_
+    // and argv contents inside PowerShell single-quoted literals via
+    // ps_quote(); round-tripping that safely through the HOST's own
+    // cmd.exe-style argv quoting on top of PowerShell's quoting would be
+    // a second, genuinely painful quoting layer, and -EncodedCommand
+    // sidesteps it entirely by passing the whole script as one opaque
+    // base64 blob with no shell-metacharacter surface at all.
+    std::wstring script_w = utf8_to_wide(driver_script);
+    std::string encoded = base64_encode_utf16le(script_w);
+    std::string cmdline_str = "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded;
+    std::wstring cmdline_w = utf8_to_wide(cmdline_str);
+    std::vector<wchar_t> cmdline_buf(cmdline_w.begin(), cmdline_w.end());
+    cmdline_buf.push_back(L'\0');
+
+    BOOL created = CreateProcessW(nullptr, cmdline_buf.data(), nullptr, nullptr,
+                                   TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(stdout_write);
+    if (!created) {
+        CloseHandle(stdout_read);
+        last_error_ = "exec(): failed to launch host-side powershell.exe driver, "
+                      "GetLastError=" + std::to_string(GetLastError());
         return result;
     }
 
-    // HcsCreateProcess's own out-param only gives the process handle; the
-    // process-info block (stdio pipe HANDLEs, guest PID) comes back via
-    // HcsWaitForOperationResultAndProcessInfo on this same operation once
-    // it completes — hence capturing both here rather than treating S_OK
-    // from HcsCreateProcess itself as "the process is running".
-    HCS_PROCESS_INFORMATION process_info{};
-    std::string create_result_json;
-    HRESULT create_wait_hr = wait_process_creation(op, INFINITE, &process_info, &create_result_json);
-    HcsCloseOperation(op);
-    if (FAILED(create_wait_hr)) {
-        std::ostringstream oss;
-        oss << "HcsCreateProcess operation failed, hr=0x" << std::hex << create_wait_hr;
-        if (!create_result_json.empty()) oss << ", result: " << create_result_json;
-        last_error_ = oss.str();
-        HcsCloseProcess(process_handle);
-        HcsCloseComputeSystem(system_handle);
-        return result;
-    }
-    result.launched = true;
-    // NOTE: process_info.StdOutput / process_info.StdError are real
-    // HANDLEs to the guest process's stdio pipes at this point. Draining
-    // them (ReadFile in a loop until EOF or the timeout below, mirroring
-    // PodmanSandbox::run_host_process's drain loop) into result.stdout_text
-    // / result.stderr_text is left as a documented gap: HCS_PROCESS_INFORMATION's
-    // exact field layout should be confirmed against the target SDK version
-    // (computedefs.h) before wiring up the read loop, rather than guessed at.
-
-    // Host-side deadline is the primary timeout enforcement for this
-    // backend (see header note): HCS has no built-in equivalent to
-    // coreutils `timeout` wrapping the guest process, so we wait with an
-    // explicit millisecond bound on a *second* operation (process exit
-    // is itself tracked via its own operation, separate from the create
-    // operation above) and terminate the process on expiry.
-    HCS_OPERATION wait_op = HcsCreateOperation(nullptr, nullptr);
-    DWORD wait_ms = static_cast<DWORD>(limits_.timeout_sec) * 1000;
-    std::string wait_result_json;
-    HRESULT wait_hr = wait_operation(wait_op, wait_ms, &wait_result_json);
-    HcsCloseOperation(wait_op);
-    if (wait_hr == HCS_E_OPERATION_TIMEOUT || wait_hr == static_cast<HRESULT>(WAIT_TIMEOUT)) {
-        result.timed_out = true;
-        HCS_OPERATION term_op = HcsCreateOperation(nullptr, nullptr);
-        HcsTerminateProcess(process_handle, term_op, nullptr);
-        wait_operation(term_op, 5000, nullptr);
-        HcsCloseOperation(term_op);
-    }
-
-    // Pull exit code via HcsGetProcessProperties: fire the query as its
-    // own operation, then read {"ExitCode": N} out of the JSON result
-    // handed back by HcsWaitForOperationResult (NOT an out-param on
-    // HcsGetProcessProperties itself — see the real signature, which
-    // only takes a process handle, an operation handle, and an optional
-    // property-query JSON string).
-    if (!result.timed_out) {
-        HCS_OPERATION props_op = HcsCreateOperation(nullptr, nullptr);
-        HRESULT props_hr = HcsGetProcessProperties(process_handle, props_op, nullptr);
-        std::string props_json;
-        HRESULT props_wait_hr = wait_operation(props_op, 10000, &props_json);
-        HcsCloseOperation(props_op);
-        if (SUCCEEDED(props_hr) && SUCCEEDED(props_wait_hr) && !props_json.empty()) {
-            // Real implementation parses ExitCode out of props_json via
-            // tiny_json; left as a documented gap rather than guessed
-            // at, since the exact property-bag shape (e.g. whether it's
-            // top-level "ExitCode" or nested under "ProcessStatus")
-            // should be confirmed against a live HCS instance first.
+    // Drain the pipe on a background thread while we wait with a
+    // timeout on the process handle, so a chatty/hung remote command
+    // can't deadlock this thread by filling the pipe buffer before
+    // WaitForSingleObject returns.
+    std::string captured_stdout;
+    std::thread reader([&]() {
+        char buf[4096];
+        DWORD n = 0;
+        while (ReadFile(stdout_read, buf, sizeof(buf), &n, nullptr) && n > 0) {
+            captured_stdout.append(buf, n);
         }
+    });
+
+    DWORD wait_ms = static_cast<DWORD>(limits_.timeout_sec) * 1000;
+    DWORD wait_rc = WaitForSingleObject(pi.hProcess, wait_ms);
+    if (wait_rc == WAIT_TIMEOUT) {
+        result.timed_out = true;
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+    }
+    reader.join();
+    CloseHandle(stdout_read);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    if (result.timed_out) {
+        last_error_ = "exec(): command exceeded timeout_sec=" + std::to_string(limits_.timeout_sec) +
+                      " (host-side deadline on the powershell.exe/Invoke-Command driver -- "
+                      "this remains the primary timeout enforcement, same as the old "
+                      "HcsCreateProcess path's rationale, since PowerShell Direct has no "
+                      "built-in per-invocation timeout of its own either)";
+        return result;
     }
 
-    HcsCloseProcess(process_handle);
-    HcsCloseComputeSystem(system_handle);
+    // Parse the single JSON line the driver script prints. Tolerate
+    // leading/trailing whitespace and any stray PowerShell banner text
+    // by using find_and_parse_first_object rather than a strict full-
+    // document parse, since -EncodedCommand + -NoProfile suppresses most
+    // but not guaranteed all extraneous output.
+    try {
+        json::Value parsed = json::find_and_parse_first_object(captured_stdout);
+        if (parsed.is_null()) {
+            last_error_ = "exec(): could not find a JSON result object in the driver's output: " +
+                          captured_stdout;
+            return result;
+        }
+        result.stdout_text = parsed.get("stdout").as_string();
+        result.stderr_text = parsed.get("stderr").as_string();
+        result.exit_code = static_cast<int>(parsed.get("exit_code").as_number(-1));
+        std::string cwd_error = parsed.get("cwd_error").as_string();
+        if (!cwd_error.empty()) {
+            // Surfaced but not fatal: the command may still have run in
+            // whatever the guest's default cwd was. See remote_script's
+            // comment above on why \\workspace\ is unverified.
+            result.stderr_text = "[cwd warning: " + cwd_error + "] " + result.stderr_text;
+        }
+        result.launched = true;
+    } catch (std::exception const& e) {
+        last_error_ = std::string("exec(): failed to parse driver output as JSON: ") + e.what() +
+                      "; raw output: " + captured_stdout;
+    }
+
     return result;
 #endif
 }

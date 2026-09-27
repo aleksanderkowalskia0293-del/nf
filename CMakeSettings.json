@@ -148,7 +148,7 @@
       "variables": [
         {
           "name": "NF_BUILD_TESTS",
-          "value": "False",
+          "value": "True",
           "type": "BOOL"
         }
       ]

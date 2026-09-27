@@ -28,6 +28,21 @@ struct AgentConfig {
     std::string hyperv_base_vhd;       // path to the base utility-VM VHDX
     int64_t     hyperv_vm_memory_mb = 2048;
     int         hyperv_vm_cpu_count = 2;
+    // Guest logon used for exec(). Required: a full Windows VM guest has
+    // no HcsCreateProcess-compatible init process (that API path only
+    // works against container/minimal-VM guests, confirmed by hand
+    // against a real Windows 11 host — HcsCreateProcess returns
+    // ERROR_NOT_SUPPORTED (0x80070032) every time against a normal
+    // desktop/server Windows guest, regardless of boot wait or Guest
+    // Service Interface state). exec() instead shells out to
+    // `Invoke-Command -VMId ... -Credential ...` (PowerShell Direct),
+    // which was confirmed working end-to-end against a real guest. The
+    // guest account's password must be non-blank: PowerShell Direct
+    // rejects blank-password accounts the same way normal network logon
+    // does, even though an interactive console session with no password
+    // works fine.
+    std::string hyperv_guest_username;
+    std::string hyperv_guest_password;
 
     // Podman specific
     std::string podman_image = "docker.io/library/alpine:3.20";

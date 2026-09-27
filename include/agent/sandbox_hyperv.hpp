@@ -24,13 +24,27 @@
 //                into the guest, and NIC settings (omitted entirely when
 //                network_enabled=false, matching Podman's --network none).
 //                HcsStartComputeSystem() then boots it.
-//   exec()    -> HcsCreateProcess() inside the running compute system,
-//                with stdio pipes wired to HCS's process host, and a
-//                host-side wait timeout mirroring the Podman backend's
-//                `timeout` wrapper (HCS has no in-guest timeout binary
-//                equivalent to coreutils `timeout` by default, so the
-//                host-side deadline here is the *primary* enforcement,
-//                not a secondary net as in the Podman backend).
+//   exec()    -> Invoke-Command over PowerShell Direct (VMId + guest
+//                credential), NOT HcsCreateProcess. HcsCreateProcess was
+//                tried first and confirmed, by hand against a real
+//                Windows 11 host with a real Windows guest VHDX, to fail
+//                every time with ERROR_NOT_SUPPORTED (0x80070032) --
+//                "Żądanie nie jest obsługiwane" / "The request is not
+//                supported" -- regardless of boot wait, Guest Service
+//                Interface state, or credentials passed in the process
+//                params. That's because HcsCreateProcess's guest-exec
+//                path is built for container / minimal-utility-VM guests
+//                (the ones with a purpose-built init process listening
+//                for HCS exec requests), not a normal desktop/server
+//                Windows install -- a stock Windows guest has nothing
+//                listening on that surface. PowerShell Direct
+//                (Invoke-Command -VMId, which rides the same VMBus/
+//                integration-services channel as vmicguestinterface) is
+//                the supported way to run commands inside a full Windows
+//                VM guest, and was confirmed working end-to-end against
+//                the same guest that HcsCreateProcess refused. create()/
+//                destroy() still use HCS directly for boot/teardown --
+//                only exec() was replaced.
 //   write/read_file() -> host filesystem I/O against workspace_host_dir,
 //                the same directory that's VSMB-shared into the
 //                guest, exactly mirroring the Podman backend's approach
@@ -61,9 +75,12 @@ namespace agent {
 class HyperVSandbox : public ISandbox {
 public:
     // base_vhd_path: path to the golden/parent VHDX for the utility VM.
-    // Must already have a guest OS + minimal agent init process installed
-    // (see tools/hyperv_image/ for the packer script that builds this).
-    explicit HyperVSandbox(std::string base_vhd_path);
+    // Must already have a guest OS installed. guest_username/guest_password:
+    // logon used by exec() via PowerShell Direct (see exec()'s comment for
+    // why this replaced HcsCreateProcess). The guest account must have a
+    // non-blank password -- PowerShell Direct rejects blank-password
+    // accounts.
+    HyperVSandbox(std::string base_vhd_path, std::string guest_username, std::string guest_password);
     ~HyperVSandbox() override;
 
     bool create(std::string const& workspace_host_dir, SandboxLimits const& limits) override;
@@ -92,9 +109,22 @@ public:
 
 private:
     std::string base_vhd_path_;
+    std::string guest_username_;
+    std::string guest_password_;
     std::string differencing_vhd_path_;
     std::string workspace_host_dir_;
     std::string compute_system_id_;
+    // The GUID PowerShell Direct (Invoke-Command -VMId) actually needs.
+    // This is NOT the same value as compute_system_id_: that's the
+    // arbitrary string name we pass to HcsCreateComputeSystem, but HCS
+    // assigns the compute system its own separate runtime GUID
+    // internally (confirmed by hand: `hcsdiag list` shows a compute
+    // system created with Owner/Id "hcs-probe-<hex>" running under an
+    // unrelated GUID like "9EA5BDB9-11D0-...") -- that GUID, not our
+    // string id, is what Hyper-V's VM-identity-based APIs (including
+    // PowerShell Direct) address it by. Captured in create() via
+    // HcsGetComputeSystemProperties right after start.
+    std::string runtime_vm_guid_;
     SandboxLimits limits_;
     bool created_ = false;
     mutable std::string last_error_;
