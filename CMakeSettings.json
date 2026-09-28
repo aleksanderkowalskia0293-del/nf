@@ -150,6 +150,11 @@
           "name": "NF_BUILD_TESTS",
           "value": "True",
           "type": "BOOL"
+        },
+        {
+          "name": "NF_AGENT_USE_HYPERV",
+          "value": "True",
+          "type": "BOOL"
         }
       ]
     },

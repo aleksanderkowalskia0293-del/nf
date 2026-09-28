@@ -400,6 +400,28 @@ bool HyperVSandbox::create(std::string const& workspace_host_dir, SandboxLimits 
            // it off here removes one more variable from a
            // not-yet-fully-tested path. Revisit if the base image
            // actually requires Secure Boot to boot correctly.
+           << "  Get-VMIntegrationService -VMName " << ps_quote(compute_system_id_)
+           << " | Where-Object { $_.Id -like '*6C09BB55-D683-4DA0-8931-C9BF705F6480*' }"
+           << " | Enable-VMIntegrationService;"
+           // Matched by the Guest Service Interface's fixed service GUID
+           // (6C09BB55-D683-4DA0-8931-C9BF705F6480), NOT by its display
+           // name: the name is localized (a Polish host shows "Interfejs
+           // usługi gościa"), so `-Name 'Guest Service Interface'` would
+           // fail on non-English hosts and, under
+           // $ErrorActionPreference='Stop', abort the whole create().
+           // Guest Service Interface is believed to be OFF BY DEFAULT on a
+           // freshly New-VM'd VM (it was off by default on the original
+           // nfvm VM). Observed: Copy-VMFile against a fresh VM failed
+           // with "device not ready", 0x80070015 -- "cannot initiate
+           // file copy to guest". That this integration service being
+           // disabled is the cause is an inference from that error plus
+           // the nfvm history, NOT yet verified on a fresh VM -- the
+           // newvm_probe rerun after adding this line is what confirms
+           // or refutes it. The host-side per-VM toggle and the
+           // guest-side service start type (already Automatic inside the
+           // guest image from an earlier manual fix) are two separate
+           // settings, which is why this is needed even though the
+           // guest side was already fixed.
            << "  Start-VM -Name " << ps_quote(compute_system_id_) << ";"
            << "  $vm = Get-VM -Name " << ps_quote(compute_system_id_) << ";"
            << "  [PSCustomObject]@{ ok=$true; vm_id=$vm.Id.ToString(); error=$null } | ConvertTo-Json -Compress"

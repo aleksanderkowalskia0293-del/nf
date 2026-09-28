@@ -298,6 +298,9 @@ int main(int argc, char** argv) {
                << " -SwitchName 'Default Switch' | Out-Null;"
                << "  Set-VMProcessor -VMName " << ps_quote(vm_name) << " -Count 2;"
                << "  Set-VMFirmware -VMName " << ps_quote(vm_name) << " -EnableSecureBoot Off;"
+               << "  Get-VMIntegrationService -VMName " << ps_quote(vm_name)
+               << " | Where-Object { $_.Id -like '*6C09BB55-D683-4DA0-8931-C9BF705F6480*' }"
+               << " | Enable-VMIntegrationService;"
                << "  Start-VM -Name " << ps_quote(vm_name) << ";"
                << "  $vm = Get-VM -Name " << ps_quote(vm_name) << ";"
                << "  [PSCustomObject]@{ ok=$true; vm_id=$vm.Id.ToString(); error=$null } | ConvertTo-Json -Compress"
