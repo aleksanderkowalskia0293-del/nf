@@ -539,7 +539,7 @@ NF_API const char* nf_status_str(NfStatus s) {
     }
 }
 
-NF_API const char* nf_version(void) { return "NanoForge 1.1.0"; }
+NF_API const char* nf_version(void) { return "NanoForge 1.1.1"; }
 
 NF_API const char* nf_model_summary(NfModel h) {
     if (!h || !h->ready()) return "(no model loaded)";

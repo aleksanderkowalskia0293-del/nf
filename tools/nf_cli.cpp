@@ -5,16 +5,21 @@
 //                  and use tools/converter/ instead.
 //   nf_cli run     --model model.nfw [--tok tok.nft] --prompt "..." [--tokens 128]
 //   nf_cli info    --model model.nfw
+//   nf_cli agent   --model model.nfw [--tok tok.nft] --task "..." [--agent-config agent.json]
 // =============================================================================
 #include "../include/model/transformer.hpp"
 #include "../include/model/tokenizer.hpp"
 #include "../include/api/nanoforge.h"
+#include "../include/agent/agent_config.hpp"
+#include "../include/agent/agent_loop.hpp"
+#include "../include/agent/sandbox_factory.hpp"
 #include <iostream>
 #include <string>
 #include <vector>
 #include <cstring>
 #include <chrono>
 #include <stdexcept>
+#include <memory>
 
 // Simple arg parser
 struct Args {
@@ -36,6 +41,11 @@ struct Args {
     float presence_penalty = 0.0f;  // 0.0 = off.
     int no_repeat_ngram = 0;        // 0 = off.
     std::vector<std::string> stop_strings; // repeatable --stop "..."
+
+    // agent command
+    std::string task;               // --task "..." (the coding task for the agent)
+    std::string agent_config_path;  // --agent-config agent.json (optional; defaults below)
+    std::string sandbox_backend_override; // --sandbox auto|hyperv|podman|none (overrides config file)
 };
 
 // Maps the --kv-cache string to an NfKVCacheType. Returns false (and prints
@@ -101,13 +111,16 @@ static Args parse_args(int argc, char** argv) {
         if (s == "--no-repeat-ngram" && i + 1 < argc) a.no_repeat_ngram = std::stoi(argv[++i]);
         if (s == "--stop" && i + 1 < argc) a.stop_strings.push_back(argv[++i]);
         if (s == "--greedy")               a.greedy = true;
+        if (s == "--task" && i + 1 < argc) a.task = argv[++i];
+        if (s == "--agent-config" && i + 1 < argc) a.agent_config_path = argv[++i];
+        if (s == "--sandbox" && i + 1 < argc) a.sandbox_backend_override = argv[++i];
     }
     return a;
 }
 
 static void print_usage() {
     std::cout <<
-        "NanoForge CLI v1.1.0\n\n"
+        "NanoForge CLI v1.1.1\n\n"
         "Commands:\n"
         "  init   [disabled] Random weights aren't a usable model.\n"
         "         Download pretrained weights from https://huggingface.co and\n"
@@ -120,6 +133,12 @@ static void print_usage() {
         "         Run inference on a prompt.\n\n"
         "  info   --model <file.nfw> [--backend auto|cpu|opencl|sycl] [--kv-cache f32|f16|q8_0]\n"
         "         Print model architecture summary.\n\n"
+        "  agent  --model <file.nfw> [--tok <file.nft>] --task \"...\"\n"
+        "         [--agent-config agent.json] [--sandbox auto|hyperv|podman|none]\n"
+        "         Run the coding-agent loop: the model calls exec/write_file/\n"
+        "         read_file/finish as JSON tool-call blocks; each exec runs inside\n"
+        "         an isolated sandbox (Hyper-V on Windows, Podman on Linux by\n"
+        "         default -- see --sandbox and agent-config-example.json).\n\n"
         "Getting a model:\n"
         "  Download pretrained weights from https://huggingface.co and use the\n"
         "  converters in tools/converter/ (convert_safetensors.py, convert_gguf.py,\n"
@@ -356,6 +375,126 @@ static int cmd_info(Args const& a) {
 }
 
 // ---------------------------------------------------------------------------
+// Command: agent
+// ---------------------------------------------------------------------------
+// Runs the coding-agent loop: load model -> resolve+create a sandbox
+// (HyperV on Windows, Podman on Linux, chosen by AgentConfig -- see
+// include/agent/agent_config.hpp for how "auto" resolves) -> generate,
+// parse tool calls out of the model's own output, execute them in the
+// sandbox, feed results back, repeat until the model calls "finish" or
+// max_agent_turns is hit.
+static int cmd_agent(Args const& a) {
+    if (a.model_path.empty()) {
+        std::cerr << "No --model specified\n";
+        return 1;
+    }
+    if (a.task.empty()) {
+        std::cerr << "No --task specified (what should the agent do?)\n";
+        return 1;
+    }
+
+    // ---- Load agent config --------------------------------------------
+    nf::agent::AgentConfig cfg;
+    try {
+        if (!a.agent_config_path.empty()) {
+            cfg = nf::agent::AgentConfig::load_from_file(a.agent_config_path);
+            std::cout << "Loaded agent config from " << a.agent_config_path << "\n";
+        } else {
+            std::cout << "No --agent-config given; using built-in defaults "
+                          "(sandbox_backend=auto, workspace=./nf_agent_workspace)\n";
+        }
+        if (!a.sandbox_backend_override.empty()) {
+            if (a.sandbox_backend_override == "auto")        cfg.sandbox_backend = nf::agent::SandboxBackendKind::Auto;
+            else if (a.sandbox_backend_override == "hyperv") cfg.sandbox_backend = nf::agent::SandboxBackendKind::HyperV;
+            else if (a.sandbox_backend_override == "podman") cfg.sandbox_backend = nf::agent::SandboxBackendKind::Podman;
+            else if (a.sandbox_backend_override == "none")   cfg.sandbox_backend = nf::agent::SandboxBackendKind::None;
+            else {
+                std::cerr << "Unknown --sandbox '" << a.sandbox_backend_override
+                    << "' (expected auto|hyperv|podman|none)\n";
+                return 1;
+            }
+        }
+    } catch (std::exception const& e) {
+        std::cerr << "Agent config error: " << e.what() << "\n";
+        return 1;
+    }
+
+    std::cout << "Sandbox capabilities: " << nf::agent::agent_sandbox_capabilities() << "\n";
+    std::cout << "Sandbox backend requested: " << nf::agent::to_string(cfg.sandbox_backend) << "\n";
+
+    // ---- Create sandbox (before loading the model -- fail fast if the
+    // chosen backend isn't available on this host/build, rather than
+    // paying model-load time first) --------------------------------------
+    std::unique_ptr<nf::agent::ISandbox> sandbox;
+    try {
+        sandbox = nf::agent::make_sandbox(cfg);
+    } catch (std::exception const& e) {
+        std::cerr << "Sandbox resolution failed: " << e.what() << "\n";
+        return 1;
+    }
+    if (!sandbox) {
+        std::cerr << "sandbox_backend=\"none\" -- agent loop requires a sandbox to execute "
+                      "tool calls. Set sandbox_backend to \"hyperv\" or \"podman\" in the "
+                      "agent config, or pass --sandbox.\n";
+        return 1;
+    }
+
+    if (!sandbox->create(cfg.workspace_dir, cfg.limits)) {
+        std::cerr << "Failed to create " << sandbox->backend_name()
+            << " sandbox: " << sandbox->last_error() << "\n";
+        return 1;
+    }
+    std::cout << "Sandbox active: " << sandbox->backend_name()
+        << " (workspace: " << cfg.workspace_dir << ")\n";
+
+    // ---- Load model ------------------------------------------------------
+    std::cout << "Loading model from " << a.model_path << " ...\n";
+    NfModel h = nf_create_model();
+    if (!h) {
+        std::cerr << "Failed to allocate model\n";
+        sandbox->destroy();
+        return 1;
+    }
+    if (!apply_backend(a.backend)) { nf_free_model(h); sandbox->destroy(); return 1; }
+
+    NfStatus st = nf_load_weights(h, a.model_path.c_str(),
+        a.tok_path.empty() ? nullptr : a.tok_path.c_str());
+    if (st != NF_OK) {
+        std::cerr << "Load failed: " << nf_status_str(st) << "\n";
+        nf_free_model(h);
+        sandbox->destroy();
+        return 1;
+    }
+    std::cout << nf_model_summary(h) << "\n";
+
+    // ---- Run the agent loop ------------------------------------------
+    std::cout << "\n--- Agent task ---\n" << a.task << "\n--- Session ---\n";
+
+    auto trace = [](std::string const& line) { std::cout << line << "\n"; };
+    auto t0 = std::chrono::steady_clock::now();
+    nf::agent::AgentSessionResult result =
+        nf::agent::run_agent_session(h, *sandbox, cfg, a.task, trace);
+    auto t1 = std::chrono::steady_clock::now();
+    double elapsed = std::chrono::duration<double>(t1 - t0).count();
+
+    std::cout << "\n--- Result ---\n";
+    if (result.completed) {
+        std::cout << "Finished after " << result.turns.size() << " turn(s): "
+            << result.final_summary << "\n";
+    } else if (result.hit_turn_limit) {
+        std::cout << "Stopped: hit max_agent_turns (" << cfg.max_agent_turns
+            << ") without the model calling finish.\n";
+    }
+    std::cout << "[" << std::fixed << elapsed << "s elapsed]\n";
+
+    // Workspace is left on disk for inspection even on failure/turn-limit;
+    // only the sandbox process/container/VM itself is torn down here.
+    sandbox->destroy();
+    nf_free_model(h);
+    return result.completed ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 int main(int argc, char** argv) {
@@ -366,6 +505,7 @@ int main(int argc, char** argv) {
         if (a.command == "init") return cmd_init(a);
         if (a.command == "run")  return cmd_run(a);
         if (a.command == "info") return cmd_info(a);
+        if (a.command == "agent") return cmd_agent(a);
     }
     catch (std::exception const& e) {
         std::cerr << "Error: " << e.what() << "\n";
