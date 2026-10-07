@@ -93,9 +93,9 @@ public:
         // compute::matmul); the transpose stays on CPU (IBackend has no
         // transpose op), so there's still a small CPU step here even in the
         // GPU case.
-        Tensor Q = compute::matmul(x, ops::transpose_last2(*Wq)); // x*Wq^T
-        Tensor K = compute::matmul(x, ops::transpose_last2(*Wk));
-        Tensor V = compute::matmul(x, ops::transpose_last2(*Wv));
+        Tensor Q = compute::linear(x, *Wq); // x*Wq^T
+        Tensor K = compute::linear(x, *Wk);
+        Tensor V = compute::linear(x, *Wv);
 
         // add_bias_inplace has no IBackend equivalent — always CPU.
         if (bq) ops::add_bias_inplace(Q, *bq);
@@ -178,7 +178,7 @@ public:
         merge_heads(attn_out, merged, T, n_heads, d_head);
 
         // --- Output projection ---------------------------------------------
-        Tensor out = compute::matmul(merged, ops::transpose_last2(*Wo));
+        Tensor out = compute::linear(merged, *Wo);
         if (bo) ops::add_bias_inplace(out, *bo);
         return out;
     }

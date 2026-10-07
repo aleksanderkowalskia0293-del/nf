@@ -120,7 +120,7 @@ static Args parse_args(int argc, char** argv) {
 
 static void print_usage() {
     std::cout <<
-        "NanoForge CLI v1.1.1\n\n"
+        "NanoForge CLI v1.1.2\n\n"
         "Commands:\n"
         "  init   [disabled] Random weights aren't a usable model.\n"
         "         Download pretrained weights from https://huggingface.co and\n"

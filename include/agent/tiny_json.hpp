@@ -5,7 +5,7 @@
 // A small, dependency-free JSON reader used only by the agent module
 // (agent_config.cpp, tool_protocol.cpp). NOT a general-purpose JSON
 // library: no writer beyond simple string escaping, no comments/trailing
-// commas, no big-number/unicode-escape edge cases beyond \uXXXX -> UTF-8.
+// commas, no big-number edge cases. \uXXXX escapes (including surrogate pairs) -> UTF-8.
 // This is deliberate — the schemas it parses (agent.json, tool-call
 // blocks) are small and fixed, and pulling in a full third-party JSON
 // dependency for that isn't worth the build-system churn.

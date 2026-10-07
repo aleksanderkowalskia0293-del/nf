@@ -7,6 +7,7 @@
 #include "tensor.hpp"
 #include "thread_pool.hpp"
 #include "../backend/simd_gemm.hpp"
+#include "../backend/stream_gemv.hpp"
 #include <cmath>
 #include <algorithm>
 #include <cassert>
@@ -226,6 +227,9 @@ inline void gemm(Tensor const& A, Tensor const& B, Tensor& C,
             else          simd::gemv_avx1_row(a_in, b_in, c_out, K, n_len, ld, alpha, tB);
         };
 
+        // transB (weights stored [N,K], the model-file layout) goes to the
+        // streaming kernel in stream_gemv.hpp: 4 rows x 2 accumulators and a
+        // double/triple-buffered software-prefetch window (see that header).
         // Parallelise across the N (output) dimension — each thread computes
         // an independent contiguous slice of output columns. No write
         // contention since slices don't overlap.
@@ -234,11 +238,13 @@ inline void gemm(Tensor const& A, Tensor const& B, Tensor& C,
                 int nlen = (int)(n1 - n0);
                 if (!transB)
                     run_gemv(a_row, pB + n0, pC + n0, nlen, ldb, false);
-                else
+                else if (!simd::stream_gemv_t(a_row, pB + (size_t)n0 * ldb, pC + n0,
+                                               K, nlen, (size_t)ldb, alpha))
                     run_gemv(a_row, pB + (size_t)n0 * ldb, pC + n0, nlen, ldb, true);
             });
         } else {
-            run_gemv(a_row, pB, pC, N, ldb, transB);
+            if (!(transB && simd::stream_gemv_t(a_row, pB, pC, K, N, (size_t)ldb, alpha)))
+                run_gemv(a_row, pB, pC, N, ldb, transB);
         }
         return;
     }

@@ -112,20 +112,41 @@ private:
         return v;
     }
 
-    // Decodes a UTF-8 codepoint into `out` (appends). Minimal: handles the
-    // \uXXXX escape as a single BMP codepoint; does not handle surrogate
-    // pairs for astral codepoints (not needed for this module's schemas).
+    // Appends codepoint `cp` to `out` as UTF-8. Supports the full Unicode
+    // range (1-4 byte sequences). Lone/invalid surrogates and out-of-range
+    // values are replaced with U+FFFD so the output is always valid UTF-8.
     static void append_utf8(std::string& out, uint32_t cp) {
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
         if (cp <= 0x7F) {
             out.push_back(static_cast<char>(cp));
         } else if (cp <= 0x7FF) {
             out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else {
+        } else if (cp <= 0xFFFF) {
             out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
             out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
         }
+    }
+
+    // Reads exactly 4 hex digits at the cursor (after "\\u") and returns the value.
+    uint32_t parse_hex4() {
+        if (i_ + 4 > n_) fail("truncated \\u escape");
+        uint32_t cp = 0;
+        for (int k = 0; k < 4; ++k) {
+            char h = s_[i_++];
+            cp <<= 4;
+            if (h >= '0' && h <= '9') cp |= (h - '0');
+            else if (h >= 'a' && h <= 'f') cp |= (h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') cp |= (h - 'A' + 10);
+            else fail("invalid \\u escape digit");
+        }
+        return cp;
     }
 
     std::string parse_raw_string() {
@@ -148,15 +169,20 @@ private:
                     case 'r': out.push_back('\r'); break;
                     case 't': out.push_back('\t'); break;
                     case 'u': {
-                        if (i_ + 4 > n_) fail("truncated \\u escape");
-                        uint32_t cp = 0;
-                        for (int k = 0; k < 4; ++k) {
-                            char h = s_[i_++];
-                            cp <<= 4;
-                            if (h >= '0' && h <= '9') cp |= (h - '0');
-                            else if (h >= 'a' && h <= 'f') cp |= (h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') cp |= (h - 'A' + 10);
-                            else fail("invalid \\u escape digit");
+                        uint32_t cp = parse_hex4();
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            // High surrogate: combine with a following \uDC00-\uDFFF
+                            // low surrogate into one astral codepoint.
+                            if (i_ + 1 < n_ && s_[i_] == '\\' && s_[i_ + 1] == 'u') {
+                                size_t save = i_;
+                                i_ += 2;
+                                uint32_t lo = parse_hex4();
+                                if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                } else {
+                                    i_ = save; // not a pair; lone high -> U+FFFD below
+                                }
+                            }
                         }
                         append_utf8(out, cp);
                         break;

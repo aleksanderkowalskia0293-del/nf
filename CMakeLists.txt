@@ -5,7 +5,7 @@ if(MSVC)
     string(REPLACE "/Ob2" "/Ob3" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
 endif()
 
-project(NanoForge VERSION 1.1.1 LANGUAGES CXX)
+project(NanoForge VERSION 1.1.2 LANGUAGES CXX)
 
 # =============================================================================
 # C++ standard

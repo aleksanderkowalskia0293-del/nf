@@ -1,7 +1,7 @@
 #pragma once
 // =============================================================================
 // NanoForge — BPE Tokenizer
-// Minimal Byte-Pair Encoding tokenizer compatible with GPT-2 / LLaMA / tiktoken
+// Byte-Pair Encoding tokenizer compatible with GPT-2 / LLaMA / tiktoken
 // -derived style vocabularies.
 //
 // File format (.nft):
@@ -165,36 +165,135 @@ namespace nf {
             return c0;
         }
 
-        // Minimal approximation of Unicode \p{L} (letter) categories:
-        // ASCII letters plus the common multi-script letter ranges. This
-        // covers Latin-1 Supplement, Latin Extended, Greek, Cyrillic, Hebrew,
-        // Arabic, and the CJK/Hiragana/Katakana/Hangul blocks likely to
-        // appear in real prompts. Not a full Unicode database, but far more
-        // correct than byte-level ASCII-only classification.
+        // Sorted, non-overlapping codepoint range tables approximating the
+        // Unicode general categories used by the GPT-2 pre-tokenizer regex.
+        // They cover every major script block (Latin incl. extended, Greek,
+        // Cyrillic, Armenian, Hebrew, Arabic, Indic, Thai/Lao/Tibetan,
+        // Georgian, Hangul, Kana, Bopomofo, CJK incl. supplementary
+        // ideographs, fullwidth forms). Looked up by binary search.
+        struct CpRange { int lo, hi; };
+
+        inline bool in_ranges(CpRange const* r, size_t n, int cp) {
+            size_t lo = 0, hi = n;
+            while (lo < hi) {
+                size_t mid = (lo + hi) / 2;
+                if (cp < r[mid].lo)      hi = mid;
+                else if (cp > r[mid].hi) lo = mid + 1;
+                else return true;
+            }
+            return false;
+        }
+
+        // Approximation of Unicode \p{L} (letter).
         inline bool is_letter(int cp) {
             if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
             if (cp < 0x80) return false; // other ASCII: digits/punct handled elsewhere
-            if (cp >= 0x00C0 && cp <= 0x02AF) return true; // Latin-1 Supp. + Latin Extended A/B
-            if (cp >= 0x0370 && cp <= 0x03FF) return true; // Greek
-            if (cp >= 0x0400 && cp <= 0x04FF) return true; // Cyrillic
-            if (cp >= 0x0590 && cp <= 0x05FF) return true; // Hebrew
-            if (cp >= 0x0600 && cp <= 0x06FF) return true; // Arabic
-            if (cp >= 0x3040 && cp <= 0x30FF) return true; // Hiragana + Katakana
-            if (cp >= 0x3400 && cp <= 0x9FFF) return true; // CJK unified + extension A
-            if (cp >= 0xAC00 && cp <= 0xD7A3) return true; // Hangul syllables
-            return false;
+            static const CpRange kLetters[] = {
+                {0x00AA,0x00AA},{0x00B5,0x00B5},{0x00BA,0x00BA},
+                {0x00C0,0x00D6},{0x00D8,0x00F6},{0x00F8,0x02C1},  // Latin-1 .. Latin Ext-B, IPA
+                {0x02C6,0x02D1},{0x02E0,0x02E4},{0x02EC,0x02EC},{0x02EE,0x02EE},
+                {0x0370,0x0374},{0x0376,0x0377},{0x037A,0x037D},{0x037F,0x037F},
+                {0x0386,0x0386},{0x0388,0x03F5},{0x03F7,0x0481},  // Greek, Cyrillic
+                {0x048A,0x052F},                                  // Cyrillic ext + supplement
+                {0x0531,0x0556},{0x0560,0x0588},                  // Armenian
+                {0x05D0,0x05EA},{0x05EF,0x05F2},                  // Hebrew
+                {0x0620,0x064A},{0x066E,0x066F},{0x0671,0x06D3},  // Arabic
+                {0x06D5,0x06D5},{0x06E5,0x06E6},{0x06EE,0x06EF},{0x06FA,0x06FC},{0x06FF,0x06FF},
+                {0x0710,0x0710},{0x0712,0x072F},{0x074D,0x07A5},  // Syriac, Thaana
+                {0x07B1,0x07B1},{0x07CA,0x07EA},                  // NKo
+                {0x0800,0x0815},{0x0840,0x0858},{0x0860,0x086A},{0x08A0,0x08C9},
+                {0x0904,0x0939},{0x093D,0x093D},{0x0950,0x0950},  // Devanagari
+                {0x0958,0x0961},{0x0971,0x0980},
+                {0x0985,0x09B9},{0x09BD,0x09BD},{0x09CE,0x09CE},{0x09DC,0x09E1},{0x09F0,0x09F1}, // Bengali
+                {0x0A05,0x0A39},{0x0A59,0x0A5E},{0x0A72,0x0A74},  // Gurmukhi
+                {0x0A85,0x0AB9},{0x0ABD,0x0ABD},{0x0AD0,0x0AE1},  // Gujarati
+                {0x0B05,0x0B39},{0x0B3D,0x0B3D},{0x0B5C,0x0B61},{0x0B71,0x0B71}, // Oriya
+                {0x0B83,0x0BB9},{0x0BD0,0x0BD0},                  // Tamil
+                {0x0C05,0x0C39},{0x0C3D,0x0C3D},{0x0C58,0x0C61},{0x0C80,0x0C80}, // Telugu
+                {0x0C85,0x0CB9},{0x0CBD,0x0CBD},{0x0CDD,0x0CE1},{0x0CF1,0x0CF2}, // Kannada
+                {0x0D05,0x0D3A},{0x0D3D,0x0D3D},{0x0D4E,0x0D4E},{0x0D54,0x0D56},{0x0D5F,0x0D61},{0x0D7A,0x0D7F}, // Malayalam
+                {0x0D85,0x0DC6},                                  // Sinhala
+                {0x0E01,0x0E30},{0x0E32,0x0E33},{0x0E40,0x0E46},  // Thai
+                {0x0E81,0x0EB0},{0x0EB2,0x0EB3},{0x0EBD,0x0EC6},  // Lao
+                {0x0EDC,0x0EDF},{0x0F00,0x0F00},{0x0F40,0x0F6C},{0x0F88,0x0F8C}, // Tibetan
+                {0x1000,0x102A},{0x103F,0x103F},{0x1050,0x1055},  // Myanmar
+                {0x10A0,0x10C5},{0x10C7,0x10C7},{0x10CD,0x10CD},  // Georgian
+                {0x10D0,0x10FA},{0x10FC,0x1248},                  // Georgian, Hangul Jamo, Ethiopic
+                {0x124A,0x135A},{0x1380,0x138F},{0x13A0,0x13F5},{0x13F8,0x13FD}, // Ethiopic, Cherokee
+                {0x1401,0x166C},{0x166F,0x167F},{0x1681,0x169A},  // Canadian Syllabics, Ogham
+                {0x16A0,0x16EA},{0x16F1,0x16F8},{0x1700,0x1711},  // Runic, Tagalog
+                {0x1780,0x17B3},{0x17D7,0x17D7},{0x17DC,0x17DC},  // Khmer
+                {0x1820,0x1878},{0x1880,0x18A8},                  // Mongolian
+                {0x1D00,0x1DBF},                                  // Phonetic extensions
+                {0x1E00,0x1F15},{0x1F18,0x1F1D},{0x1F20,0x1F45},{0x1F48,0x1F4D}, // Latin Ext Additional, Greek Ext
+                {0x1F50,0x1F57},{0x1F59,0x1F59},{0x1F5B,0x1F5B},{0x1F5D,0x1F5D},{0x1F5F,0x1F7D},
+                {0x1F80,0x1FB4},{0x1FB6,0x1FBC},{0x1FBE,0x1FBE},{0x1FC2,0x1FC4},{0x1FC6,0x1FCC},
+                {0x1FD0,0x1FD3},{0x1FD6,0x1FDB},{0x1FE0,0x1FEC},{0x1FF2,0x1FF4},{0x1FF6,0x1FFC},
+                {0x2071,0x2071},{0x207F,0x207F},{0x2090,0x209C},
+                {0x2102,0x2102},{0x2107,0x2107},{0x210A,0x2113},{0x2115,0x2115},{0x2119,0x211D},
+                {0x2124,0x2124},{0x2126,0x2126},{0x2128,0x2128},{0x212A,0x212D},{0x212F,0x2139},
+                {0x213C,0x213F},{0x2145,0x2149},{0x214E,0x214E},{0x2183,0x2184},
+                {0x2C00,0x2CE4},{0x2CEB,0x2CEE},{0x2CF2,0x2CF3},  // Glagolitic, Latin Ext-C, Coptic
+                {0x2D00,0x2D25},{0x2D27,0x2D27},{0x2D2D,0x2D2D},{0x2D30,0x2D67},{0x2D6F,0x2D6F},
+                {0x2D80,0x2DDE},
+                {0x3005,0x3006},{0x3031,0x3035},{0x303B,0x303C},  // CJK iteration/ideographic marks
+                {0x3041,0x3096},{0x309D,0x309F},                  // Hiragana
+                {0x30A1,0x30FA},{0x30FC,0x30FF},                  // Katakana
+                {0x3105,0x312F},{0x3131,0x318E},{0x31A0,0x31BF},  // Bopomofo, Hangul compat Jamo
+                {0x31F0,0x31FF},
+                {0x3400,0x4DBF},{0x4E00,0xA48C},                  // CJK Ext-A, Unified, Yi
+                {0xA4D0,0xA4FD},{0xA500,0xA60C},{0xA610,0xA61F},{0xA62A,0xA62B},
+                {0xA640,0xA66E},{0xA67F,0xA69D},{0xA6A0,0xA6E5},
+                {0xA717,0xA71F},{0xA722,0xA788},{0xA78B,0xA7CA},{0xA7D0,0xA7D9},{0xA7F2,0xA801},
+                {0xAC00,0xD7A3},{0xD7B0,0xD7C6},{0xD7CB,0xD7FB},  // Hangul syllables + Jamo ext
+                {0xF900,0xFAD9},                                  // CJK compatibility ideographs
+                {0xFB00,0xFB06},{0xFB13,0xFB17},{0xFB1D,0xFB1D},{0xFB1F,0xFB28},{0xFB2A,0xFB4F},
+                {0xFB50,0xFBB1},{0xFBD3,0xFD3D},{0xFD50,0xFDFB},{0xFE70,0xFEFC}, // Arabic presentation forms
+                {0xFF21,0xFF3A},{0xFF41,0xFF5A},{0xFF66,0xFFDC},  // Fullwidth / halfwidth letters
+                {0x10000,0x100FA},{0x10280,0x1031F},{0x10330,0x10340},{0x10400,0x1049D}, // Linear B, Gothic, Deseret
+                {0x1D400,0x1D7CB},                                // Mathematical alphanumerics (letters)
+                {0x20000,0x2A6DF},{0x2A700,0x2EBE0},{0x2F800,0x2FA1D},{0x30000,0x3134A}, // CJK Ext-B..G
+            };
+            return in_ranges(kLetters, sizeof(kLetters) / sizeof(kLetters[0]), cp);
         }
 
-        // Approximation of Unicode \p{N} (number).
+        // Approximation of Unicode \p{N} (number: Nd + Nl + No).
         inline bool is_number(int cp) {
             if (cp >= '0' && cp <= '9') return true;
-            if (cp >= 0x0660 && cp <= 0x0669) return true; // Arabic-Indic digits
-            if (cp >= 0xFF10 && cp <= 0xFF19) return true; // fullwidth digits
-            return false;
+            if (cp < 0x80) return false;
+            static const CpRange kNumbers[] = {
+                {0x00B2,0x00B3},{0x00B9,0x00B9},{0x00BC,0x00BE},  // superscripts, vulgar fractions
+                {0x0660,0x0669},{0x06F0,0x06F9},{0x07C0,0x07C9},  // Arabic-Indic, Extended, NKo
+                {0x0966,0x096F},{0x09E6,0x09EF},{0x09F4,0x09F9},
+                {0x0A66,0x0A6F},{0x0AE6,0x0AEF},{0x0B66,0x0B6F},{0x0B72,0x0B77},
+                {0x0BE6,0x0BF2},{0x0C66,0x0C6F},{0x0C78,0x0C7E},{0x0CE6,0x0CEF},
+                {0x0D58,0x0D5E},{0x0D66,0x0D78},{0x0DE6,0x0DEF},
+                {0x0E50,0x0E59},{0x0ED0,0x0ED9},{0x0F20,0x0F33},  // Thai, Lao, Tibetan
+                {0x1040,0x1049},{0x1090,0x1099},{0x1369,0x137C},{0x16EE,0x16F0},
+                {0x17E0,0x17E9},{0x17F0,0x17F9},{0x1810,0x1819},
+                {0x2070,0x2070},{0x2074,0x2079},{0x2080,0x2089},  // super/subscripts
+                {0x2150,0x2182},{0x2185,0x2189},                  // number forms (roman numerals, fractions)
+                {0x2460,0x249B},{0x24EA,0x24FF},{0x2776,0x2793},  // enclosed / dingbat numbers
+                {0x2CFD,0x2CFD},
+                {0x3007,0x3007},{0x3021,0x3029},{0x3038,0x303A},  // CJK numerals
+                {0x3192,0x3195},{0x3220,0x3229},{0x3248,0x324F},{0x3251,0x325F},
+                {0x3280,0x3289},{0x32B1,0x32BF},
+                {0xA620,0xA629},{0xA6E6,0xA6EF},{0xA830,0xA835},{0xA8D0,0xA8D9},
+                {0xFF10,0xFF19},                                  // fullwidth digits
+                {0x1D7CE,0x1D7FF},                                // mathematical digits
+            };
+            return in_ranges(kNumbers, sizeof(kNumbers) / sizeof(kNumbers[0]), cp);
         }
 
+        // Unicode \s (White_Space property), matching the regex class used by
+        // the GPT-2 pre-tokenizer pattern.
         inline bool is_space(int cp) {
-            return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f';
+            if (cp == ' ' || (cp >= '\t' && cp <= '\r')) return true; // \t \n \v \f \r
+            if (cp < 0x80) return false;
+            return cp == 0x85 || cp == 0xA0 || cp == 0x1680 ||
+                   (cp >= 0x2000 && cp <= 0x200A) ||
+                   cp == 0x2028 || cp == 0x2029 || cp == 0x202F ||
+                   cp == 0x205F || cp == 0x3000;
         }
 
         // Split `text` into chunks following the GPT-2 pattern's precedence
