@@ -409,7 +409,7 @@ public:
         // whole forward pass; revisit if profiling shows this specific call
         // is a bottleneck.
         Tensor last   = normed.row_slice(T - 1, 1);
-        Tensor logits = compute::matmul(last, ops::transpose_last2(*lm_head_w));
+        Tensor logits = compute::linear(last, *lm_head_w);
 
         // MuP logits scaling (IBM Granite 4.0+): divide AFTER the LM head
         // matmul, matching modeling_granitemoehybrid.py's

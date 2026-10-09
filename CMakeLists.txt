@@ -5,7 +5,7 @@ if(MSVC)
     string(REPLACE "/Ob2" "/Ob3" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
 endif()
 
-project(NanoForge VERSION 1.1.0 LANGUAGES CXX)
+project(NanoForge VERSION 1.1.2 LANGUAGES CXX)
 
 # =============================================================================
 # C++ standard
@@ -24,6 +24,17 @@ option(NF_USE_SYCL       "Enable Intel SYCL backend"  OFF)
 option(NF_USE_ONEMKL     "Use Intel oneMKL for GEMM"  OFF)
 option(NF_ENABLE_LTO     "Enable link-time optimisation" OFF)
 option(NF_USE_AVX2       "Enable hand-written AVX2/FMA GEMM kernels (ignored if NF_USE_ONEMKL=ON)" OFF)
+
+# Coding-agent sandbox backends (nf_cli agent). Default ON on their native
+# platform, OFF cross-platform, since each depends on host-specific
+# tooling (Podman CLI on the PATH; Hyper-V + Windows SDK's computecore.h
+# on Windows). "auto" backend selection at runtime (see AgentConfig::
+# resolve_backend in include/agent/agent_config.hpp) is a NO-OP unless the
+# matching option here was ON at configure time — resolve_backend()
+# throws a clear error rather than silently falling back if the request
+# doesn't match what this build was compiled with.
+option(NF_AGENT_USE_PODMAN "Enable the Podman sandbox backend for the coding agent (Linux/macOS)" OFF)
+option(NF_AGENT_USE_HYPERV "Enable the Hyper-V sandbox backend for the coding agent (Windows only, requires Windows SDK's computecore.h)" OFF)
 
 # Explicit SIMD target — overrides NF_USE_AVX2 when set to AVX1.
 # Use AVX1 for laptops/older machines: 3rd-gen Intel Core (Ivy Bridge, 2012)
@@ -46,6 +57,14 @@ set_property(CACHE NF_TARGET_ARCH PROPERTY STRINGS AUTO AVX2 AVX1 NONE)
 # =============================================================================
 if(WIN32)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+
+# Fail fast with a clear message rather than a wall of missing-header
+# errors deep in sandbox_hyperv.cpp if someone forces this ON cross-platform.
+if(NF_AGENT_USE_HYPERV AND NOT WIN32)
+    message(FATAL_ERROR
+        "NF_AGENT_USE_HYPERV=ON requires Windows (Host Compute Service API, "
+        "computecore.h, is Windows-only). Use NF_AGENT_USE_PODMAN on Linux/macOS instead.")
 endif()
 
 # =============================================================================
@@ -321,6 +340,53 @@ endif()
 target_link_libraries(nanoforge_static PRIVATE Threads::Threads)
 
 # =============================================================================
+# NanoForge agent library (coding-agent loop + sandbox backends)
+#
+# Kept as its own static library rather than folded into nanoforge_static:
+# it depends on neither the transformer/backend code nor NF_BUILD_DLL, and
+# keeping it separate means tools/tests that don't need the agent loop
+# (e.g. the existing test_*.cpp binaries) don't pull in Hyper-V/Podman
+# platform code or its extra link libraries at all.
+# =============================================================================
+add_library(nanoforge_agent STATIC
+    src/agent/tiny_json.cpp
+    src/agent/agent_config.cpp
+    src/agent/tool_protocol.cpp
+    src/agent/sandbox.cpp
+    src/agent/sandbox_factory.cpp
+    src/agent/agent_loop.cpp
+)
+target_include_directories(nanoforge_agent PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(nanoforge_agent PRIVATE Threads::Threads)
+
+if(NF_AGENT_USE_PODMAN)
+    target_sources(nanoforge_agent PRIVATE src/agent/sandbox_podman.cpp)
+    target_compile_definitions(nanoforge_agent PUBLIC NF_AGENT_USE_PODMAN)
+endif()
+
+if(NF_AGENT_USE_HYPERV)
+    target_sources(nanoforge_agent PRIVATE src/agent/sandbox_hyperv.cpp)
+    target_compile_definitions(nanoforge_agent PUBLIC NF_AGENT_USE_HYPERV)
+    # computecore.lib / shlwapi.lib ship with the Windows SDK (no separate
+    # NuGet/vcpkg package needed) — just need the SDK's lib dir on the
+    # linker path, which CMake's default Visual Studio generator already
+    # sets up. computecore.h itself needs a reasonably recent SDK (the
+    # HCS v2 schema targeted here matches Windows 11 24H2 / Server 2022+
+    # headers — see the schema-version comment in sandbox_hyperv.cpp).
+    target_link_libraries(nanoforge_agent PRIVATE computecore.lib shlwapi.lib)
+endif()
+
+if(NOT NF_AGENT_USE_PODMAN AND NOT NF_AGENT_USE_HYPERV)
+    message(STATUS
+        "Neither NF_AGENT_USE_PODMAN nor NF_AGENT_USE_HYPERV is enabled: "
+        "'nf_cli agent' will build but can only run with sandbox_backend=none "
+        "(i.e. it cannot actually execute tool calls). Enable the backend "
+        "matching your platform to use the coding-agent loop for real.")
+endif()
+
+# =============================================================================
 # CLI Tool: nf_cli
 # =============================================================================
 if(NF_BUILD_TOOLS)
@@ -333,7 +399,7 @@ if(NF_BUILD_TOOLS)
     if(NF_USE_SYCL)
         target_compile_definitions(nf_cli PRIVATE NF_USE_SYCL)
     endif()
-    target_link_libraries(nf_cli PRIVATE nanoforge_static Threads::Threads)
+    target_link_libraries(nf_cli PRIVATE nanoforge_static nanoforge_agent Threads::Threads)
     if(WIN32)
         target_compile_definitions(nf_cli PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     endif()
@@ -354,6 +420,21 @@ if(NF_BUILD_TESTS)
     add_executable(test_gpt2_pretokenizer tests/test_gpt2_pretokenizer.cpp)
     add_executable(test_kv_cache_quant tests/test_kv_cache_quant.cpp)
     add_executable(test_flash_attention tests/test_flash_attention.cpp)
+    if(NF_AGENT_USE_HYPERV)
+        add_executable(hcs_probe tests/hcs_probe.cpp)
+        # newvm_probe supersedes hcs_probe's approach: it exercises the
+        # New-VM/Start-VM/Invoke-Command/Copy-VMFile sequence that
+        # sandbox_hyperv.cpp's create()/exec()/write_file()/read_file()
+        # now actually use, after the raw-HCS approach was abandoned
+        # (confirmed by hand: an HCS-only compute system is invisible to
+        # VMMS, and PowerShell Direct -- which exec() needs for a full
+        # Windows guest -- requires a VMMS-registered VM). hcs_probe is
+        # left in place for reference/comparison rather than deleted.
+        # Needs no HCS libs at all (shlwapi/user32 only, declared via
+        # #pragma comment in the .cpp itself, same convention hcs_probe
+        # uses -- no target_link_libraries needed here).
+        add_executable(newvm_probe tests/newvm_probe.cpp)
+    endif()
 
     foreach(tgt
         test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer test_kv_cache_quant test_flash_attention)
@@ -392,4 +473,6 @@ message(STATUS "  SYCL backend   : ${NF_USE_SYCL}")
 message(STATUS "  oneMKL GEMM    : ${NF_USE_ONEMKL}")
 message(STATUS "  Build tests    : ${NF_BUILD_TESTS}")
 message(STATUS "  Build tools    : ${NF_BUILD_TOOLS}")
+message(STATUS "  Agent (Podman) : ${NF_AGENT_USE_PODMAN}")
+message(STATUS "  Agent (Hyper-V): ${NF_AGENT_USE_HYPERV}")
 message(STATUS "======================================")

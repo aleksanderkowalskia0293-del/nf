@@ -49,13 +49,13 @@ public:
         // h = x @ W1^T  + b1    [T, d_ff]
         // GEMM routes to GPU when active; transpose and bias-add have no
         // IBackend equivalent and stay on CPU either way.
-        Tensor h = compute::matmul(x, ops::transpose_last2(*W1));
+        Tensor h = compute::linear(x, *W1);
         if (b1) ops::add_bias_inplace(h, *b1);
 
         if (gated) {
             // gate path for SwiGLU — silu_inplace/multiply_inplace have no
             // IBackend equivalent, always CPU.
-            Tensor g = compute::matmul(x, ops::transpose_last2(*Wg));
+            Tensor g = compute::linear(x, *Wg);
             ops::silu_inplace(g);        // sigmoid-gated linear unit
             ops::multiply_inplace(h, g); // element-wise gate
         } else {
@@ -69,7 +69,7 @@ public:
         }
 
         // out = h @ W2^T + b2   [T, d_model]
-        Tensor out = compute::matmul(h, ops::transpose_last2(*W2));
+        Tensor out = compute::linear(h, *W2);
         if (b2) ops::add_bias_inplace(out, *b2);
         return out;
     }

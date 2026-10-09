@@ -53,6 +53,18 @@ inline Tensor matmul(Tensor const& A, Tensor const& B) {
     return C;
 }
 
+// Linear layer exactly as weights are stored in the model file:
+//   out[M,N] = x[M,K] * W[N,K]^T
+// Passes transB=true so the weight matrix is read IN PLACE. The previous
+// pattern, matmul(x, ops::transpose_last2(W)), materialised a full
+// transposed copy of W (single-threaded, strided writes, fresh zeroed
+// allocation) on EVERY call — i.e. every weight matrix, every token.
+inline Tensor linear(Tensor const& x, Tensor const& W) {
+    Tensor C({x.dim(0), W.dim(0)});
+    gemm(x, W, C, 1.f, 0.f, false, true);
+    return C;
+}
+
 inline void layer_norm(Tensor const& x, Tensor const& w, Tensor const& b,
                         Tensor& out, float eps) {
     if (gpu_active()) {
