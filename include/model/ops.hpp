@@ -249,6 +249,32 @@ inline void gemm(Tensor const& A, Tensor const& B, Tensor& C,
         return;
     }
 
+    // Small-batch path (2 <= M <= 16, weights in model layout / transB, A not
+    // transposed): this is batched decode (M sequences x 1 token) and short
+    // prefills. Reads each weight row once and dots it against all M rows —
+    // no B packing, no per-row weight re-streaming. See
+    // simd::gemm_smallm_t_* in simd_gemm.hpp. Parallelised over N like the
+    // M == 1 path; slices are disjoint column ranges of C so no write
+    // contention.
+    constexpr int kSmallMMax = 16;
+    if ((use_avx2 || use_avx1) && transB && !transA &&
+        M >= 2 && M <= kSmallMMax && K >= 8 && N >= 8) {
+        float const* pA = A.data_ptr();
+        float const* pB = B.data_ptr();
+        auto run = [&](int64_t n0, int64_t n1) {
+            int nlen = (int)(n1 - n0);
+            if (use_avx2)
+                simd::gemm_smallm_t_avx2(pA, lda, pB + (size_t)n0 * ldb, (size_t)ldb,
+                                         pC + n0, ldc, M, K, nlen, alpha);
+            else
+                simd::gemm_smallm_t_avx1(pA, lda, pB + (size_t)n0 * ldb, (size_t)ldb,
+                                         pC + n0, ldc, M, K, nlen, alpha);
+        };
+        if (N >= 256) parallel_for(N, run);
+        else          run(0, N);
+        return;
+    }
+
     if ((use_avx2 || use_avx1) && M >= 4 && K >= 8 && N >= 8) {
         float const* pA = A.data_ptr();
         float const* pB = B.data_ptr();

@@ -470,6 +470,125 @@ inline bool gemm_avx1(float const* A, float const* B, float* C,
 }
 
 // ---------------------------------------------------------------------------
+// Small-batch GEMM (2 <= M <= ~16), weights in model-file layout (transB):
+//
+//     C[M,N] += alpha * A[M,K] * W[N,K]^T
+//
+// This is the shape of BATCHED DECODE: M sequences, one token each, against
+// the same weight matrix. It exists because the two pre-existing paths are
+// both wrong for it:
+//   * M == 1 gemv kernels only handle a single activation row, so calling
+//     them M times would stream the whole weight matrix from DRAM M times —
+//     the exact cost batching is meant to amortise.
+//   * M in [2,3] fell all the way through to the scalar tiled loop, and
+//     M >= 4 packs ALL of B into panels on every call (O(K*N) extra memory
+//     traffic that is not repaid at tiny M).
+//
+// Here each weight row W[n,:] is loaded ONCE into registers (K/8 loads) and
+// dotted against up to 4 activation rows at a time, so DRAM weight traffic is
+// the same as for a single token regardless of M (the A rows, M*K floats, stay
+// resident in L1/L2). Rows beyond the 4-row register tile re-read W[n,:] from
+// L1 — it is only K floats and was just touched.
+//
+// Single-threaded over the slice [0,N) it is given; ops::gemm splits N across
+// the thread pool exactly as it does for the M == 1 path. `C` and `W` must
+// already be offset to the slice's first column/row by the caller.
+// ---------------------------------------------------------------------------
+#if NF_X86
+#define NF_HSUM256(acc_, out_) do {                                       \
+        __m128 lo_ = _mm256_castps256_ps128(acc_);                        \
+        __m128 hi_ = _mm256_extractf128_ps((acc_), 1);                    \
+        __m128 s_  = _mm_add_ps(lo_, hi_);                                \
+        s_ = _mm_hadd_ps(s_, s_);                                         \
+        s_ = _mm_hadd_ps(s_, s_);                                         \
+        (out_) = _mm_cvtss_f32(s_);                                       \
+    } while (0)
+
+NF_TARGET_AVX2_FMA
+inline void gemm_smallm_t_avx2(float const* A, int lda,
+                               float const* W, size_t ldw,
+                               float* C, int ldc,
+                               int M, int K, int N, float alpha) {
+    const int K8 = (K / 8) * 8;
+    for (int n = 0; n < N; ++n) {
+        float const* w = W + (size_t)n * ldw;
+        for (int m0 = 0; m0 < M; m0 += 4) {
+            const int mb = std::min(4, M - m0);
+            // Clamp row pointers so the 4-wide tile is always valid; the
+            // duplicated rows' results are simply not stored.
+            float const* a0 = A + (size_t)(m0 + 0) * lda;
+            float const* a1 = A + (size_t)(m0 + std::min(1, mb - 1)) * lda;
+            float const* a2 = A + (size_t)(m0 + std::min(2, mb - 1)) * lda;
+            float const* a3 = A + (size_t)(m0 + std::min(3, mb - 1)) * lda;
+            __m256 c0 = _mm256_setzero_ps(), c1 = c0, c2 = c0, c3 = c0;
+            int k = 0;
+            for (; k < K8; k += 8) {
+                __m256 wv = _mm256_loadu_ps(w + k);
+                c0 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + k), wv, c0);
+                c1 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + k), wv, c1);
+                c2 = _mm256_fmadd_ps(_mm256_loadu_ps(a2 + k), wv, c2);
+                c3 = _mm256_fmadd_ps(_mm256_loadu_ps(a3 + k), wv, c3);
+            }
+            float s0, s1, s2, s3;
+            NF_HSUM256(c0, s0); NF_HSUM256(c1, s1);
+            NF_HSUM256(c2, s2); NF_HSUM256(c3, s3);
+            for (; k < K; ++k) {
+                float wk = w[k];
+                s0 += a0[k] * wk; s1 += a1[k] * wk;
+                s2 += a2[k] * wk; s3 += a3[k] * wk;
+            }
+            float* c = C + (size_t)m0 * ldc + n;
+            c[0] += alpha * s0;
+            if (mb > 1) c[(size_t)ldc]     += alpha * s1;
+            if (mb > 2) c[(size_t)ldc * 2] += alpha * s2;
+            if (mb > 3) c[(size_t)ldc * 3] += alpha * s3;
+        }
+    }
+}
+
+// AVX1 twin of the above (separate mul + add, no FMA).
+inline void gemm_smallm_t_avx1(float const* A, int lda,
+                               float const* W, size_t ldw,
+                               float* C, int ldc,
+                               int M, int K, int N, float alpha) {
+    const int K8 = (K / 8) * 8;
+    for (int n = 0; n < N; ++n) {
+        float const* w = W + (size_t)n * ldw;
+        for (int m0 = 0; m0 < M; m0 += 4) {
+            const int mb = std::min(4, M - m0);
+            float const* a0 = A + (size_t)(m0 + 0) * lda;
+            float const* a1 = A + (size_t)(m0 + std::min(1, mb - 1)) * lda;
+            float const* a2 = A + (size_t)(m0 + std::min(2, mb - 1)) * lda;
+            float const* a3 = A + (size_t)(m0 + std::min(3, mb - 1)) * lda;
+            __m256 c0 = _mm256_setzero_ps(), c1 = c0, c2 = c0, c3 = c0;
+            int k = 0;
+            for (; k < K8; k += 8) {
+                __m256 wv = _mm256_loadu_ps(w + k);
+                c0 = _mm256_add_ps(c0, _mm256_mul_ps(_mm256_loadu_ps(a0 + k), wv));
+                c1 = _mm256_add_ps(c1, _mm256_mul_ps(_mm256_loadu_ps(a1 + k), wv));
+                c2 = _mm256_add_ps(c2, _mm256_mul_ps(_mm256_loadu_ps(a2 + k), wv));
+                c3 = _mm256_add_ps(c3, _mm256_mul_ps(_mm256_loadu_ps(a3 + k), wv));
+            }
+            float s0, s1, s2, s3;
+            NF_HSUM256(c0, s0); NF_HSUM256(c1, s1);
+            NF_HSUM256(c2, s2); NF_HSUM256(c3, s3);
+            for (; k < K; ++k) {
+                float wk = w[k];
+                s0 += a0[k] * wk; s1 += a1[k] * wk;
+                s2 += a2[k] * wk; s3 += a3[k] * wk;
+            }
+            float* c = C + (size_t)m0 * ldc + n;
+            c[0] += alpha * s0;
+            if (mb > 1) c[(size_t)ldc]     += alpha * s1;
+            if (mb > 2) c[(size_t)ldc * 2] += alpha * s2;
+            if (mb > 3) c[(size_t)ldc * 3] += alpha * s3;
+        }
+    }
+}
+#undef NF_HSUM256
+#endif // NF_X86
+
+// ---------------------------------------------------------------------------
 // oneMKL backend (compile-time opt-in via -DNF_USE_ONEMKL)
 // ---------------------------------------------------------------------------
 #ifdef NF_USE_ONEMKL

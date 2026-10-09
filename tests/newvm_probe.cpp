@@ -46,8 +46,10 @@
 // Each step prints PASS/FAIL plus the raw JSON/output so a failure is
 // diagnosable without re-running under a debugger.
 // =============================================================================
+#ifndef WIN32_LEAN_AND_MEAN && NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <shlwapi.h>
 #pragma comment(lib, "shlwapi.lib")

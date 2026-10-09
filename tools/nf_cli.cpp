@@ -4,6 +4,8 @@
 //   nf_cli init    [disabled] throws — download weights from huggingface.co
 //                  and use tools/converter/ instead.
 //   nf_cli run     --model model.nfw [--tok tok.nft] --prompt "..." [--tokens 128]
+//   nf_cli batch   --model model.nfw [--tok tok.nft] (--prompt "..." ... | --prompts-file f.txt)
+//                  [--tokens 128] [--batch-size 8] [--prefill-chunk 512]
 //   nf_cli info    --model model.nfw
 //   nf_cli agent   --model model.nfw [--tok tok.nft] --task "..." [--agent-config agent.json]
 // =============================================================================
@@ -14,6 +16,8 @@
 #include "../include/agent/agent_loop.hpp"
 #include "../include/agent/sandbox_factory.hpp"
 #include <iostream>
+#include <fstream>
+#include <iomanip>
 #include <string>
 #include <vector>
 #include <cstring>
@@ -28,6 +32,10 @@ struct Args {
     std::string tok_path;
     std::string out_path;
     std::string prompt;
+    std::vector<std::string> prompts;  // every --prompt occurrence (used by `batch`)
+    std::string prompts_file;          // --prompts-file: one prompt per line (used by `batch`)
+    int batch_size = 8;                // --batch-size: sequences decoded together
+    int prefill_chunk = 0;             // --prefill-chunk: 0 = library default, <0 = unlimited
     std::string config_name = "small";
     int max_tokens = 128;
     int ctx_len = 0;        // 0 = use model default (capped by RAM)
@@ -97,7 +105,10 @@ static Args parse_args(int argc, char** argv) {
         if (s == "--model" && i + 1 < argc) a.model_path = argv[++i];
         if (s == "--tok" && i + 1 < argc) a.tok_path = argv[++i];
         if (s == "--out" && i + 1 < argc) a.out_path = argv[++i];
-        if (s == "--prompt" && i + 1 < argc) a.prompt = argv[++i];
+        if (s == "--prompt" && i + 1 < argc) { a.prompt = argv[++i]; a.prompts.push_back(a.prompt); }
+        if (s == "--prompts-file" && i + 1 < argc) a.prompts_file = argv[++i];
+        if (s == "--batch-size" && i + 1 < argc) a.batch_size = std::stoi(argv[++i]);
+        if (s == "--prefill-chunk" && i + 1 < argc) a.prefill_chunk = std::stoi(argv[++i]);
         if (s == "--config" && i + 1 < argc) a.config_name = argv[++i];
         if (s == "--tokens" && i + 1 < argc) a.max_tokens = std::stoi(argv[++i]);
         if (s == "--ctx" && i + 1 < argc) a.ctx_len = std::stoi(argv[++i]);
@@ -131,6 +142,19 @@ static void print_usage() {
         "         [--repeat-penalty F] [--freq-penalty F] [--presence-penalty F]\n"
         "         [--no-repeat-ngram N] [--stop \"...\"]  (--stop is repeatable)\n"
         "         Run inference on a prompt.\n\n"
+        "  batch  --model <file.nfw> [--tok <file.nft>]\n"
+        "         (--prompt \"...\" [--prompt \"...\" ...] | --prompts-file <file>)\n"
+        "         [--tokens N] [--batch-size N] [--prefill-chunk N] [--ctx N] [--temp F]\n"
+        "         [--seed N] [--greedy] [--backend ...] [--kv-cache ...] [repetition/stop opts]\n"
+        "         Generate for many prompts at once. Prompts are decoded TOGETHER, so the\n"
+        "         model weights are read once per step for all of them: throughput rises\n"
+        "         with --batch-size (default 8) instead of every prompt paying for its own\n"
+        "         pass over the weights. --prompts-file holds one prompt per line (blank\n"
+        "         lines skipped). More prompts than --batch-size queue up and start as\n"
+        "         earlier ones finish. --prefill-chunk caps prompt tokens fed per step\n"
+        "         (default 512, -1 = unlimited) so a long prompt can't stall the others.\n"
+        "         Results are printed in input order (--prompt arguments first, then the\n"
+        "         lines of --prompts-file).\n\n"
         "  info   --model <file.nfw> [--backend auto|cpu|opencl|sycl] [--kv-cache f32|f16|q8_0]\n"
         "         Print model architecture summary.\n\n"
         "  agent  --model <file.nfw> [--tok <file.nft>] --task \"...\"\n"
@@ -163,6 +187,7 @@ static void print_usage() {
         "Examples:\n"
         "  nf_cli run    --model small.nfw --prompt \"int main\" --tokens 64\n"
         "  nf_cli run    --model small.nfw --prompt \"int main\" --kv-cache q8_0 --ctx 8192\n"
+        "  nf_cli batch  --model small.nfw --prompts-file prompts.txt --tokens 64 --batch-size 8\n"
         "  nf_cli info   --model small.nfw\n";
 }
 
@@ -179,42 +204,11 @@ static int cmd_init(Args const& a) {
 }
 
 // ---------------------------------------------------------------------------
-// Command: run
+// Shared by `run` and `batch`: applies --ctx / --kv-cache / --seed /
+// repetition-control / --stop to a freshly loaded model and prints the usual
+// model banner. Returns false on a fatal option error (already reported).
 // ---------------------------------------------------------------------------
-static int cmd_run(Args const& a) {
-    if (a.model_path.empty()) {
-        std::cerr << "No --model specified\n";
-        return 1;
-    }
-    if (a.prompt.empty()) {
-        std::cerr << "No --prompt specified\n";
-        return 1;
-    }
-
-    // ---- Load model -------------------------------------------------------
-    std::cout << "Loading model from " << a.model_path << " ...\n";
-
-    NfModel h = nf_create_model();
-    if (!h) { std::cerr << "Failed to allocate model\n"; return 1; }
-
-    // Select compute backend before loading weights / running inference.
-    // The backend registry is a process-wide singleton (not per-model), so
-    // it just needs to be set once, before the first op runs.
-    if (!apply_backend(a.backend)) { nf_free_model(h); return 1; }
-
-    // If --ctx specified, patch config.json or override after load
-    // by setting max_seq_len before KV cache allocation.
-    // We do this by writing a temporary override via nf_set_ctx (added below),
-    // or simply by capping in nf_load_weights via params.
-    // Simplest: override max_new_tokens and context via NfModelParams after load.
-    NfStatus st = nf_load_weights(h, a.model_path.c_str(),
-        a.tok_path.empty() ? nullptr : a.tok_path.c_str());
-    if (st != NF_OK) {
-        std::cerr << "Load failed: " << nf_status_str(st) << "\n";
-        nf_free_model(h);
-        return 1;
-    }
-
+static bool setup_loaded_model(NfModel h, Args const& a) {
     // Apply --ctx override (auto-cap already happened inside nf_load_weights)
     if (a.ctx_len > 0) {
         NfStatus cs = nf_set_ctx(h, a.ctx_len);
@@ -226,7 +220,7 @@ static int cmd_run(Args const& a) {
     // already allocated; f16/q8_0 reallocate the cache at the smaller size).
     {
         NfKVCacheType kvt;
-        if (!parse_kv_cache_type(a.kv_cache, kvt)) { nf_free_model(h); return 1; }
+        if (!parse_kv_cache_type(a.kv_cache, kvt)) return false;
         NfStatus ks = nf_set_kv_cache_type(h, kvt);
         if (ks != NF_OK) {
             std::cerr << "Warning: nf_set_kv_cache_type(\"" << a.kv_cache
@@ -276,6 +270,47 @@ static int cmd_run(Args const& a) {
             std::cout << "Stop strings     : " << a.stop_strings.size() << " configured\n";
         }
     }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Command: run
+// ---------------------------------------------------------------------------
+static int cmd_run(Args const& a) {
+    if (a.model_path.empty()) {
+        std::cerr << "No --model specified\n";
+        return 1;
+    }
+    if (a.prompt.empty()) {
+        std::cerr << "No --prompt specified\n";
+        return 1;
+    }
+
+    // ---- Load model -------------------------------------------------------
+    std::cout << "Loading model from " << a.model_path << " ...\n";
+
+    NfModel h = nf_create_model();
+    if (!h) { std::cerr << "Failed to allocate model\n"; return 1; }
+
+    // Select compute backend before loading weights / running inference.
+    // The backend registry is a process-wide singleton (not per-model), so
+    // it just needs to be set once, before the first op runs.
+    if (!apply_backend(a.backend)) { nf_free_model(h); return 1; }
+
+    // If --ctx specified, patch config.json or override after load
+    // by setting max_seq_len before KV cache allocation.
+    // We do this by writing a temporary override via nf_set_ctx (added below),
+    // or simply by capping in nf_load_weights via params.
+    // Simplest: override max_new_tokens and context via NfModelParams after load.
+    NfStatus st = nf_load_weights(h, a.model_path.c_str(),
+        a.tok_path.empty() ? nullptr : a.tok_path.c_str());
+    if (st != NF_OK) {
+        std::cerr << "Load failed: " << nf_status_str(st) << "\n";
+        nf_free_model(h);
+        return 1;
+    }
+
+    if (!setup_loaded_model(h, a)) { nf_free_model(h); return 1; }
 
     // ---- Generate ---------------------------------------------------------
     char out_buf[65536] = {};
@@ -312,6 +347,108 @@ static int cmd_run(Args const& a) {
 
     nf_free_model(h);
     return st == NF_OK ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
+// Command: batch
+// ---------------------------------------------------------------------------
+// Generates for many prompts in one nf_generate_batch() call. Prompts come
+// from repeated --prompt and/or --prompts-file (one per line). Output is
+// printed per prompt, in input order, after the whole batch finishes (tokens
+// of different prompts are produced interleaved, so live streaming of a single
+// text would be meaningless here).
+static int cmd_batch(Args const& a) {
+    if (a.model_path.empty()) {
+        std::cerr << "No --model specified\n";
+        return 1;
+    }
+
+    std::vector<std::string> prompts = a.prompts;
+    if (!a.prompts_file.empty()) {
+        std::ifstream f(a.prompts_file);
+        if (!f) {
+            std::cerr << "Cannot open --prompts-file '" << a.prompts_file << "'\n";
+            return 1;
+        }
+        std::string line;
+        while (std::getline(f, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();   // tolerate CRLF files
+            if (!line.empty()) prompts.push_back(line);
+        }
+    }
+    if (prompts.empty()) {
+        std::cerr << "No prompts: give at least one --prompt or a --prompts-file\n";
+        return 1;
+    }
+    if (a.batch_size < 1) {
+        std::cerr << "--batch-size must be >= 1\n";
+        return 1;
+    }
+
+    std::cout << "Loading model from " << a.model_path << " ...\n";
+    NfModel h = nf_create_model();
+    if (!h) { std::cerr << "Failed to allocate model\n"; return 1; }
+    if (!apply_backend(a.backend)) { nf_free_model(h); return 1; }
+
+    NfStatus st = nf_load_weights(h, a.model_path.c_str(),
+        a.tok_path.empty() ? nullptr : a.tok_path.c_str());
+    if (st != NF_OK) {
+        std::cerr << "Load failed: " << nf_status_str(st) << "\n";
+        nf_free_model(h);
+        return 1;
+    }
+    if (!setup_loaded_model(h, a)) { nf_free_model(h); return 1; }
+
+    // ---- Build items --------------------------------------------------------
+    constexpr int kOutText = 16384;
+    std::vector<NfBatchItem> items(prompts.size());
+    std::memset(items.data(), 0, items.size() * sizeof(NfBatchItem));
+    std::vector<std::vector<char>> text_bufs(prompts.size(), std::vector<char>(kOutText, 0));
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        items[i].prompt       = prompts[i].c_str();
+        items[i].max_tokens   = a.max_tokens;
+        items[i].out_text     = text_bufs[i].data();
+        items[i].out_text_cap = kOutText;
+    }
+
+    std::cout << "\n--- Batch: " << prompts.size() << " prompt(s), batch size "
+              << a.batch_size << " ---\n" << std::flush;
+
+    auto t0 = std::chrono::steady_clock::now();
+    st = nf_generate_batch(h, items.data(), (int32_t)items.size(),
+                           a.batch_size, a.prefill_chunk, nullptr, nullptr);
+    auto t1 = std::chrono::steady_clock::now();
+    double elapsed = std::chrono::duration<double>(t1 - t0).count();
+
+    if (st != NF_OK) {
+        std::cerr << "Batch generation error: " << nf_status_str(st) << "\n";
+        nf_free_model(h);
+        return 1;
+    }
+
+    // ---- Report ---------------------------------------------------------------
+    long long total_gen = 0;
+    int failed = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        std::cout << "\n[" << i << "] " << prompts[i] << "\n";
+        if (items[i].status != NF_OK) {
+            std::cout << "    (not run: " << nf_status_str(items[i].status) << ")\n";
+            ++failed;
+            continue;
+        }
+        std::cout << "--> " << text_bufs[i].data() << "\n"
+                  << "    [" << items[i].n_generated << " tokens"
+                  << (items[i].hit_eos ? ", EOS" : "") << "]\n";
+        total_gen += items[i].n_generated;
+    }
+    std::cout << "\n[" << total_gen << " tokens generated across "
+              << (items.size() - failed) << " prompt(s) in "
+              << std::fixed << elapsed << "s";
+    if (elapsed > 0) std::cout << " = " << std::setprecision(1) << (total_gen / elapsed) << " tok/s aggregate";
+    std::cout << "]\n";
+
+    nf_free_model(h);
+    return failed == 0 ? 0 : 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -504,6 +641,7 @@ int main(int argc, char** argv) {
     try {
         if (a.command == "init") return cmd_init(a);
         if (a.command == "run")  return cmd_run(a);
+        if (a.command == "batch") return cmd_batch(a);
         if (a.command == "info") return cmd_info(a);
         if (a.command == "agent") return cmd_agent(a);
     }
@@ -515,4 +653,4 @@ int main(int argc, char** argv) {
     std::cerr << "Unknown command '" << a.command << "'\n\n";
     print_usage();
     return 1;
-}
+}

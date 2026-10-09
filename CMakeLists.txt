@@ -420,6 +420,7 @@ if(NF_BUILD_TESTS)
     add_executable(test_gpt2_pretokenizer tests/test_gpt2_pretokenizer.cpp)
     add_executable(test_kv_cache_quant tests/test_kv_cache_quant.cpp)
     add_executable(test_flash_attention tests/test_flash_attention.cpp)
+    add_executable(test_batch tests/test_batch.cpp)
     if(NF_AGENT_USE_HYPERV)
         add_executable(hcs_probe tests/hcs_probe.cpp)
         # newvm_probe supersedes hcs_probe's approach: it exercises the
@@ -437,7 +438,7 @@ if(NF_BUILD_TESTS)
     endif()
 
     foreach(tgt
-        test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer test_kv_cache_quant test_flash_attention)
+        test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer test_kv_cache_quant test_flash_attention test_batch)
         target_include_directories(${tgt} PRIVATE ${NF_INCLUDE_DIRS})
         if(NF_USE_OPENCL)
             target_compile_definitions(${tgt} PRIVATE NF_USE_OPENCL)

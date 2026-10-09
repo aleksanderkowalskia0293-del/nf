@@ -22,6 +22,7 @@
 #include "attention.hpp"
 #include "feedforward.hpp"
 #include "transformer_block.hpp"
+#include "batch.hpp"
 #include "tokenizer.hpp"
 #include <vector>
 #include <string>
@@ -30,6 +31,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <deque>
+#include <memory>
+#include <functional>
 
 namespace nf {
 
@@ -422,6 +426,135 @@ public:
     }
 
     // -----------------------------------------------------------------------
+    // forward_batch() — run a RAGGED BATCH of independent sequences through
+    // all layers in ONE pass.
+    //
+    //   tokens : every span's tokens, concatenated in span order
+    //   spans  : who the tokens belong to (see BatchSpan). Each sequence's
+    //            tokens are appended to ITS OWN SequenceState (never to this
+    //            model's built-in kv_caches), at ITS OWN position.
+    //   returns: logits [R, vocab_size] — one row per span with
+    //            want_logits == true, in span order (R == 0 -> empty Tensor).
+    //
+    // Why: autoregressive decode is memory-bandwidth bound — every token
+    // streams the whole weight set from DRAM. Stacking the current token of B
+    // sequences into one [B, d_model] activation turns each of those weight
+    // reads from 1 token's worth of work into B tokens' worth (see the
+    // small-M GEMM path in ops::gemm). In streaming-weights mode it also means
+    // each layer is loaded from disk once per step for all B sequences.
+    //
+    // Results are identical (to float rounding) to calling forward() on each
+    // sequence by itself; there is no cross-sequence interaction anywhere.
+    // Validation happens BEFORE any state is modified, so a thrown
+    // std::runtime_error leaves every SequenceState untouched.
+    // -----------------------------------------------------------------------
+    Tensor forward_batch(std::vector<int> const& tokens,
+                         std::vector<BatchSpan> const& spans)
+    {
+        // ---- Validate ------------------------------------------------------
+        if (spans.empty())
+            throw std::runtime_error("TransformerModel::forward_batch: no spans");
+        {
+            int64_t total = 0;
+            std::vector<SequenceState const*> seen;
+            seen.reserve(spans.size());
+            for (auto const& sp : spans) {
+                if (!sp.seq || sp.len <= 0)
+                    throw std::runtime_error("TransformerModel::forward_batch: invalid span");
+                if ((int)sp.seq->kv.size() != cfg.n_layers)
+                    throw std::runtime_error("TransformerModel::forward_batch: SequenceState layer count mismatch");
+                if (sp.seq->used() + sp.len > sp.seq->capacity)
+                    throw std::runtime_error("TransformerModel::forward_batch: sequence exceeds its KV capacity");
+                if (sp.seq->used() + sp.len > cfg.max_seq_len)
+                    throw std::runtime_error("TransformerModel::forward_batch: sequence exceeds max_seq_len");
+                seen.push_back(sp.seq);
+                total += sp.len;
+            }
+            if (total != (int64_t)tokens.size())
+                throw std::runtime_error("TransformerModel::forward_batch: token count != sum of span lengths");
+            std::sort(seen.begin(), seen.end());
+            if (std::adjacent_find(seen.begin(), seen.end()) != seen.end())
+                throw std::runtime_error("TransformerModel::forward_batch: a sequence appears in more than one span");
+        }
+
+        const int S = (int)spans.size();
+        const int N = (int)tokens.size();
+
+        // ---- 1. Embedding [N, d_model] ------------------------------------
+        Tensor x = ops::embedding_lookup(*embed_w, tokens);
+        if (cfg.embedding_multiplier != 1.0f)
+            ops::scale_inplace(x, cfg.embedding_multiplier);
+
+        // ---- 2. Positional encoding, per sequence --------------------------
+        // Each sequence sits at its own absolute position (= its own cache
+        // length). RoPE is applied inside attention; sinusoidal / learned
+        // embeddings are added here, span by span.
+        std::vector<RaggedSeq> rs(S);
+        {
+            int off = 0;
+            for (int i = 0; i < S; ++i) {
+                rs[i].offset = off;
+                rs[i].len    = spans[i].len;
+                const int pos = spans[i].seq->used();
+                if (cfg.pos_embedding == PosEmbedding::SINUSOIDAL) {
+                    Tensor xs = x.row_slice(off, spans[i].len);
+                    ops::add_sinusoidal_pe(xs, pos);
+                } else if (cfg.pos_embedding == PosEmbedding::LEARNED && pos_embed_w) {
+                    Tensor xs = x.row_slice(off, spans[i].len);
+                    Tensor pe = pos_embed_w->row_slice(pos, spans[i].len);
+                    ops::add_inplace(xs, pe);   // host-side slice add; trivial cost
+                }
+                off += spans[i].len;
+            }
+        }
+
+        // ---- 3. Layers -------------------------------------------------------
+        // Streaming mode: each layer is loaded ONCE per call and serves every
+        // sequence in the batch.
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            wm.load_layer(l);
+            if (wm.is_streaming())
+                layers[l].rebind();
+            for (int i = 0; i < S; ++i)
+                rs[i].cache = &spans[i].seq->kv[l];
+            x = layers[l].forward_batch(x, rs);
+        }
+
+        // ---- 4. Final norm + LM head, ONLY for rows that need logits --------
+        // Prefill chunks (want_logits == false) never reach the LM head, which
+        // for a 32k-vocab model is a large GEMM. Norm is row-independent, so
+        // gathering first and normalising after is equivalent to forward().
+        int R = 0;
+        for (auto const& sp : spans) if (sp.want_logits) ++R;
+        if (R == 0) return Tensor{};
+
+        Tensor last({R, cfg.d_model});
+        {
+            int r = 0;
+            for (int i = 0; i < S; ++i) {
+                if (!spans[i].want_logits) continue;
+                int row = rs[i].offset + rs[i].len - 1;
+                std::copy(x.data_ptr() + (size_t)row * cfg.d_model,
+                          x.data_ptr() + (size_t)(row + 1) * cfg.d_model,
+                          last.data_ptr() + (size_t)r * cfg.d_model);
+                ++r;
+            }
+        }
+        (void)N;
+
+        Tensor normed = like(last);
+        if (cfg.use_rms_norm)
+            ops::rms_norm(last, *ln_final_w, normed, cfg.layer_norm_eps);
+        else
+            compute::layer_norm(last, *ln_final_w, *ln_final_b, normed, cfg.layer_norm_eps);
+
+        Tensor logits = compute::linear(normed, *lm_head_w);      // [R, vocab]
+        if (cfg.logits_scaling != 1.0f)
+            ops::scale_inplace(logits, 1.0f / cfg.logits_scaling);
+        return logits;
+    }
+
+    // -----------------------------------------------------------------------
     // GenerationResult
     // -----------------------------------------------------------------------
     struct GenerationResult {
@@ -431,6 +564,118 @@ public:
         bool             hit_eos{false};
     };
 
+    // Result of one request in generate_batch(). `error` is non-empty iff the
+    // request was rejected before running (e.g. prompt longer than the
+    // context window); in that case token_ids holds just the prompt.
+    struct BatchResult : GenerationResult {
+        std::string error;
+        bool ok() const { return error.empty(); }
+    };
+
+private:
+    // -----------------------------------------------------------------------
+    // DecodeState — everything generate() tracks PER SEQUENCE between steps:
+    // the penalty histogram, n-gram history and stop-string tail. Factored out
+    // of generate() so generate() and generate_batch() share one definition
+    // of "pick the next token / decide whether to stop" and cannot drift.
+    // -----------------------------------------------------------------------
+    struct DecodeState {
+        GenerationConfig const* gc{nullptr};
+        int                     eos{-1};
+
+        // Histogram of GENERATED tokens only (excludes the prompt — see
+        // GenerationConfig's field comments for why), sized to vocab so the
+        // penalty loop can index it directly without a hash map.
+        std::vector<int> token_counts;
+        std::vector<int> generated_ids;   // generated-only, for n-gram blocking
+
+        // Tail of decoded text, used to check stop_strings without
+        // re-decoding the whole sequence every step. Only the longest
+        // stop string's length of history needs to be kept.
+        std::string decoded_tail;
+        size_t      max_stop_len{0};
+        bool        hit_stop{false};
+        size_t      stop_match_len{0};
+
+        DecodeState() = default;
+        DecodeState(GenerationConfig const& g, int vocab_size, int eos_id)
+            : gc(&g), eos(eos_id), token_counts((size_t)vocab_size, 0)
+        {
+            if (g.max_new_tokens > 0) generated_ids.reserve((size_t)g.max_new_tokens);
+            for (auto const& st : g.stop_strings)
+                max_stop_len = std::max(max_stop_len, st.size());
+        }
+
+        // Penalties -> n-gram block -> sample/argmax. Modifies `logits`.
+        int pick(Tensor& logits, std::mt19937& rng) const {
+            sampler::apply_repetition_penalties(logits, token_counts,
+                                                 gc->repetition_penalty,
+                                                 gc->frequency_penalty,
+                                                 gc->presence_penalty);
+            sampler::block_repeated_ngrams(logits, generated_ids, gc->no_repeat_ngram_size);
+            return gc->do_sample
+                 ? sampler::sample(logits, gc->temperature, gc->top_p, gc->top_k, rng)
+                 : sampler::argmax(logits);
+        }
+
+        // Record `next_id`; returns true if generation must stop NOW (callback
+        // declined, EOS, or a stop string completed). Order of checks matches
+        // the original generate() exactly.
+        bool commit(int next_id, GenerationResult& result, Tokenizer const* tok) {
+            result.token_ids.push_back(next_id);
+            generated_ids.push_back(next_id);
+            if (next_id >= 0 && next_id < (int)token_counts.size())
+                token_counts[next_id]++;
+            result.tokens_generated++;
+
+            // Optional streaming callback — returning false stops generation
+            if (gc->on_token && !gc->on_token(next_id)) return true;
+
+            if (next_id == eos) {
+                result.hit_eos = true;
+                return true;
+            }
+
+            // Stop-string check: decode just this token's text and append
+            // to a rolling tail, trimmed to the longest stop string's
+            // length so this stays O(1) per step instead of re-decoding
+            // the whole sequence. Requires a tokenizer; silently skipped
+            // (not an error) if tok == nullptr — see GenerationConfig.
+            if (tok && !gc->stop_strings.empty()) {
+                decoded_tail += tok->decode_token(next_id);
+                if (decoded_tail.size() > max_stop_len * 2 + 64) {
+                    // Keep the tail bounded; +64 slack avoids trimming
+                    // mid-match on multi-byte UTF-8 sequences.
+                    decoded_tail.erase(0, decoded_tail.size() - (max_stop_len * 2 + 64));
+                }
+                for (auto const& stop : gc->stop_strings) {
+                    if (stop.empty()) continue;
+                    auto pos = decoded_tail.rfind(stop);
+                    if (pos != std::string::npos && pos + stop.size() == decoded_tail.size()) {
+                        hit_stop = true;
+                        stop_match_len = stop.size();
+                        break;
+                    }
+                }
+                if (hit_stop) return true;
+            }
+            return false;
+        }
+
+        // Decode final text and trim the matched stop string off the end —
+        // it's an instruction to STOP, not content the caller asked for.
+        // Token ids are left as-is (the stop string may span a token boundary
+        // oddly and there's no clean way to "un-append" a partial token),
+        // only the text is trimmed.
+        void finalize(GenerationResult& result, Tokenizer const* tok) const {
+            if (!tok) return;
+            result.text = tok->decode(result.token_ids);
+            if (hit_stop && result.text.size() >= stop_match_len)
+                result.text.erase(result.text.size() - stop_match_len);
+        }
+    };
+
+public:
     // -----------------------------------------------------------------------
     // generate() — prefill + autoregressive decode loop
     // -----------------------------------------------------------------------
@@ -450,21 +695,7 @@ public:
                        : prompt_ids.back();
         result.token_ids = prompt_ids;
 
-        // Histogram of GENERATED tokens only (excludes the prompt — see
-        // GenerationConfig's field comments for why), sized to vocab so the
-        // penalty loop can index it directly without a hash map.
-        std::vector<int> token_counts(cfg.vocab_size, 0);
-        std::vector<int> generated_ids; // generated-only, for n-gram blocking
-        generated_ids.reserve(gc.max_new_tokens);
-
-        // Tail of decoded text, used to check stop_strings without
-        // re-decoding the whole sequence every step. Only the longest
-        // stop string's length of history needs to be kept.
-        std::string decoded_tail;
-        size_t max_stop_len = 0;
-        for (auto const& s : gc.stop_strings) max_stop_len = std::max(max_stop_len, s.size());
-        bool hit_stop = false;
-        size_t stop_match_len = 0;
+        DecodeState ds(gc, cfg.vocab_size, cfg.eos_token_id);
 
         // ---- Decode loop
         for (int step = 0; step < gc.max_new_tokens; ++step) {
@@ -479,69 +710,213 @@ public:
             // Single-token forward; each layer is load→rebind→run→free inside
             Tensor logits = forward({last_token}, true);
 
-            sampler::apply_repetition_penalties(logits, token_counts,
-                                                 gc.repetition_penalty,
-                                                 gc.frequency_penalty,
-                                                 gc.presence_penalty);
-            sampler::block_repeated_ngrams(logits, generated_ids, gc.no_repeat_ngram_size);
-
-            int next_id = gc.do_sample
-                ? sampler::sample(logits, gc.temperature, gc.top_p, gc.top_k, rng)
-                : sampler::argmax(logits);
-
-            result.token_ids.push_back(next_id);
-            generated_ids.push_back(next_id);
-            if (next_id >= 0 && next_id < (int)token_counts.size())
-                token_counts[next_id]++;
-            result.tokens_generated++;
+            int next_id = ds.pick(logits, rng);
             last_token = next_id;
+            if (ds.commit(next_id, result, tok)) break;
+        }
 
-            // Optional streaming callback — returning false stops generation
-            if (gc.on_token && !gc.on_token(next_id)) break;
+        ds.finalize(result, tok);
+        return result;
+    }
 
-            if (next_id == cfg.eos_token_id) {
-                result.hit_eos = true;
-                break;
+    // -----------------------------------------------------------------------
+    // generate_batch() — generate for MANY prompts at once with continuous
+    // batching.
+    //
+    //   reqs : independent requests (own prompt, own GenerationConfig).
+    //   tok  : optional tokenizer (needed for result.text and stop strings,
+    //          exactly as in generate()).
+    //   opt  : max_batch_size / prefill_chunk (see BatchOptions).
+    //   stats: optional out-parameter.
+    //
+    // Scheduling: up to opt.max_batch_size requests are resident. Each step
+    // feeds ONE ragged forward pass containing, for every resident sequence,
+    // either its next prefill chunk or its single pending decode token — so
+    // new prompts are prefilled alongside other sequences' decoding rather
+    // than stalling them. When a sequence finishes (EOS, max_new_tokens,
+    // stop string, callback returned false, or context full) its KV memory
+    // is released and the next queued request takes the slot immediately.
+    //
+    // Per-request semantics match generate(): same penalties / n-gram
+    // blocking / stop strings / callback / EOS handling, because both use
+    // DecodeState. Results come back in request order. Greedy requests
+    // reproduce generate() token-for-token (up to float rounding of the
+    // batched GEMMs); sampling requests each draw from their OWN RNG, seeded
+    // up front from this->rng in request order — so output is reproducible via
+    // rng.seed() AND independent of max_batch_size / scheduling.
+    //
+    // Notes:
+    //  * Does NOT touch this->kv_caches / context_used(): every request has
+    //    its own SequenceState. A batch can therefore run any time without
+    //    clobbering the built-in single conversation.
+    //  * Mirrors generate()'s existing prefill/decode hand-off: after the
+    //    prompt is prefilled, decoding starts by feeding the LAST PROMPT TOKEN
+    //    again (or BOS for an empty prompt). Kept identical on purpose so
+    //    batched and unbatched outputs agree.
+    //  * Requests that cannot run (prompt longer than max_seq_len) are not
+    //    fatal to the batch: BatchResult::error is set and others proceed.
+    // -----------------------------------------------------------------------
+    std::vector<BatchResult> generate_batch(std::vector<BatchRequest> const& reqs,
+                                            Tokenizer const* tok = nullptr,
+                                            BatchOptions     opt = {},
+                                            BatchStats*      stats = nullptr)
+    {
+        const int n = (int)reqs.size();
+        std::vector<BatchResult> results(n);
+        BatchStats local_stats;
+        BatchStats& st = stats ? *stats : local_stats;
+        st = BatchStats{};
+
+        if (opt.max_batch_size < 1) opt.max_batch_size = 1;
+        if (opt.prefill_chunk  < 0) opt.prefill_chunk  = 0;
+
+        // Per-request RNG seeds, drawn in request order BEFORE any work so
+        // scheduling cannot influence which random stream a request gets.
+        std::vector<uint32_t> seeds(n);
+        for (int i = 0; i < n; ++i) seeds[i] = (uint32_t)rng();
+
+        struct Slot {
+            int                 req{0};
+            SequenceState       seq;
+            DecodeState         ds;
+            std::mt19937        rng;
+            size_t              prompt_pos{0};
+            bool                decoding{false};
+            int                 pending{0};      // token to feed next (decode)
+            bool                done{false};
+        };
+
+        std::deque<int> queue;
+        for (int i = 0; i < n; ++i) {
+            auto const& r = reqs[i];
+            results[i].token_ids = r.prompt_ids;
+            if ((int)r.prompt_ids.size() > cfg.max_seq_len) {
+                results[i].error = "prompt (" + std::to_string(r.prompt_ids.size()) +
+                                   " tokens) exceeds max_seq_len (" +
+                                   std::to_string(cfg.max_seq_len) + ")";
+                continue;
+            }
+            bool bad_tok = false;
+            for (int t : r.prompt_ids)
+                if (t < 0 || t >= cfg.vocab_size) { bad_tok = true; break; }
+            if (bad_tok) {
+                results[i].error = "prompt contains a token id outside [0, vocab_size)";
+                continue;
+            }
+            if (r.gc.max_new_tokens <= 0) {
+                // Nothing to generate; generate() would prefill and return the
+                // prompt unchanged, so skip the (unobservable) work.
+                if (tok) results[i].text = tok->decode(results[i].token_ids);
+                continue;
+            }
+            queue.push_back(i);
+        }
+
+        std::vector<std::unique_ptr<Slot>> active;
+        std::vector<int>       step_tokens;
+        std::vector<BatchSpan> spans;
+        std::vector<Slot*>     decode_slots;
+
+        auto retire = [&](Slot& s) {
+            s.ds.finalize(results[s.req], tok);
+        };
+
+        while (!queue.empty() || !active.empty()) {
+            // ---- Admit -------------------------------------------------------
+            while ((int)active.size() < opt.max_batch_size && !queue.empty()) {
+                int i = queue.front(); queue.pop_front();
+                auto const& r = reqs[i];
+                auto s = std::make_unique<Slot>();
+                s->req = i;
+                // Exactly the cache length this request can ever need.
+                int64_t need = (int64_t)r.prompt_ids.size() + r.gc.max_new_tokens;
+                s->seq = SequenceState(cfg, (int)std::min<int64_t>(need, cfg.max_seq_len));
+                s->ds  = DecodeState(r.gc, cfg.vocab_size, cfg.eos_token_id);
+                s->rng.seed(seeds[i]);
+                if (r.prompt_ids.empty()) {
+                    s->decoding = true;
+                    s->pending  = cfg.bos_token_id;
+                }
+                active.push_back(std::move(s));
             }
 
-            // Stop-string check: decode just this token's text and append
-            // to a rolling tail, trimmed to the longest stop string's
-            // length so this stays O(1) per step instead of re-decoding
-            // the whole sequence. Requires a tokenizer; silently skipped
-            // (not an error) if tok == nullptr — see GenerationConfig.
-            if (tok && !gc.stop_strings.empty()) {
-                decoded_tail += tok->decode_token(next_id);
-                if (decoded_tail.size() > max_stop_len * 2 + 64) {
-                    // Keep the tail bounded; +64 slack avoids trimming
-                    // mid-match on multi-byte UTF-8 sequences.
-                    decoded_tail.erase(0, decoded_tail.size() - (max_stop_len * 2 + 64));
+            // Streaming weights: drop the last layer left resident by the
+            // previous step (same as generate()'s per-token free).
+            if (wm.is_streaming() && wm.streamed_layer >= 0)
+                wm.free_layer(wm.streamed_layer);
+
+            // ---- Build this step's ragged batch ------------------------------
+            step_tokens.clear();
+            spans.clear();
+            decode_slots.clear();
+            for (auto& up : active) {
+                Slot& s = *up;
+                auto const& r = reqs[s.req];
+                if (!s.decoding) {
+                    size_t remaining = r.prompt_ids.size() - s.prompt_pos;
+                    size_t len = opt.prefill_chunk > 0
+                               ? std::min<size_t>(remaining, (size_t)opt.prefill_chunk)
+                               : remaining;
+                    step_tokens.insert(step_tokens.end(),
+                                       r.prompt_ids.begin() + s.prompt_pos,
+                                       r.prompt_ids.begin() + s.prompt_pos + len);
+                    spans.push_back({&s.seq, (int)len, false});
+                    st.prefill_tokens += (int64_t)len;
+                } else {
+                    // Context full (generate()'s `context_used() >= max_seq_len`)
+                    if (s.seq.used() >= s.seq.capacity) { s.done = true; continue; }
+                    step_tokens.push_back(s.pending);
+                    spans.push_back({&s.seq, 1, true});
+                    decode_slots.push_back(&s);
                 }
-                for (auto const& stop : gc.stop_strings) {
-                    if (stop.empty()) continue;
-                    auto pos = decoded_tail.rfind(stop);
-                    if (pos != std::string::npos && pos + stop.size() == decoded_tail.size()) {
-                        hit_stop = true;
-                        stop_match_len = stop.size();
-                        break;
+            }
+
+            if (!spans.empty()) {
+                Tensor logits = forward_batch(step_tokens, spans);
+                ++st.steps;
+                st.peak_batch = std::max(st.peak_batch, (int)spans.size());
+
+                // Advance prefill slots (those spans had want_logits == false).
+                {
+                    size_t si = 0;
+                    for (auto& up : active) {
+                        Slot& s = *up;
+                        if (s.done) continue;
+                        if (!s.decoding) {
+                            s.prompt_pos += (size_t)spans[si].len;
+                            if (s.prompt_pos >= reqs[s.req].prompt_ids.size()) {
+                                s.decoding = true;
+                                s.pending  = reqs[s.req].prompt_ids.back();
+                            }
+                        }
+                        ++si;
                     }
                 }
-                if (hit_stop) break;
-            }
-        }
 
-        if (tok) {
-            result.text = tok->decode(result.token_ids);
-            // Trim the matched stop string itself off the end of the
-            // decoded text so callers don't have to strip it themselves —
-            // it's an instruction to STOP, not content the caller asked
-            // for. Token ids are left as-is (the stop string may span a
-            // token boundary oddly and there's no clean way to "un-append"
-            // a partial token), only the text is trimmed.
-            if (hit_stop && result.text.size() >= stop_match_len) {
-                result.text.erase(result.text.size() - stop_match_len);
+                // Sample for decode slots: logits row r <-> decode_slots[r].
+                for (size_t r = 0; r < decode_slots.size(); ++r) {
+                    Slot& s = *decode_slots[r];
+                    Tensor row = logits.row_slice((int32_t)r, 1).view({cfg.vocab_size});
+                    int next_id = s.ds.pick(row, s.rng);
+                    s.pending = next_id;
+                    ++st.decode_tokens;
+                    bool stop = s.ds.commit(next_id, results[s.req], tok);
+                    if (stop || results[s.req].tokens_generated >= reqs[s.req].gc.max_new_tokens)
+                        s.done = true;
+                }
+            }
+
+            // ---- Retire finished sequences (frees their KV memory) -----------
+            for (size_t i = 0; i < active.size();) {
+                if (active[i]->done) {
+                    retire(*active[i]);
+                    active.erase(active.begin() + (std::ptrdiff_t)i);
+                } else {
+                    ++i;
+                }
             }
         }
-        return result;
+        return results;
     }
 
     // Convenience overload — uses generation defaults from cfg

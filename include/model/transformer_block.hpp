@@ -20,6 +20,7 @@
 #include "attention.hpp"
 #include "feedforward.hpp"
 #include <string>
+#include <vector>
 
 namespace nf {
 
@@ -157,6 +158,39 @@ public:
             return f;
         } else {
             Tensor a = attn.forward(x, kv_cache);
+            if (residual_multiplier != 1.0f) ops::scale_inplace(a, residual_multiplier);
+            compute::add_inplace(a, x);
+            Tensor h1 = normalise1(a);
+
+            Tensor f  = ffn.forward(h1);
+            if (residual_multiplier != 1.0f) ops::scale_inplace(f, residual_multiplier);
+            compute::add_inplace(f, h1);
+            return normalise2(f);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // forward_batch — one layer over a RAGGED BATCH (see RaggedSeq in
+    // attention.hpp). x is [N, d_model] with every sequence's tokens packed
+    // back-to-back. Identical math to forward_v2 applied per sequence:
+    // norms, FFN, residuals and the MuP residual multiplier are all
+    // row-independent so they run once over all N rows; only attention needs
+    // to know where sequence boundaries are.
+    // -----------------------------------------------------------------------
+    Tensor forward_batch(Tensor const& x, std::vector<RaggedSeq> const& seqs) const {
+        if (pre_norm) {
+            Tensor h1 = normalise1(x);
+            Tensor a  = attn.forward_batch(h1, seqs);
+            if (residual_multiplier != 1.0f) ops::scale_inplace(a, residual_multiplier);
+            compute::add_inplace(a, x);
+
+            Tensor h2 = normalise2(a);
+            Tensor f  = ffn.forward(h2);
+            if (residual_multiplier != 1.0f) ops::scale_inplace(f, residual_multiplier);
+            compute::add_inplace(f, a);
+            return f;
+        } else {
+            Tensor a = attn.forward_batch(x, seqs);
             if (residual_multiplier != 1.0f) ops::scale_inplace(a, residual_multiplier);
             compute::add_inplace(a, x);
             Tensor h1 = normalise1(a);
