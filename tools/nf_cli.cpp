@@ -6,16 +6,20 @@
 //   nf_cli run     --model model.nfw [--tok tok.nft] --prompt "..." [--tokens 128]
 //   nf_cli batch   --model model.nfw [--tok tok.nft] (--prompt "..." ... | --prompts-file f.txt)
 //                  [--tokens 128] [--batch-size 8] [--prefill-chunk 512]
+//   nf_cli chat    --model model.nfw --tok tok.nft [--template plain|chatml|llama2]
+//                  [--system "..."] [--ensemble 2] [--show-drafts]
 //   nf_cli info    --model model.nfw
 //   nf_cli agent   --model model.nfw [--tok tok.nft] --task "..." [--agent-config agent.json]
 // =============================================================================
 #include "../include/model/transformer.hpp"
 #include "../include/model/tokenizer.hpp"
 #include "../include/api/nanoforge.h"
+#include "chat_util.hpp"
 #include "../include/agent/agent_config.hpp"
 #include "../include/agent/agent_loop.hpp"
 #include "../include/agent/sandbox_factory.hpp"
 #include <iostream>
+#include <csignal>
 #include <fstream>
 #include <iomanip>
 #include <string>
@@ -49,6 +53,13 @@ struct Args {
     float presence_penalty = 0.0f;  // 0.0 = off.
     int no_repeat_ngram = 0;        // 0 = off.
     std::vector<std::string> stop_strings; // repeatable --stop "..."
+
+    // chat command
+    std::string system;             // --system "..." (system prompt)
+    std::string chat_template = "plain"; // --template plain|chatml|llama2
+    int ensemble = 1;               // --ensemble N: N parallel drafts then merge (1 = off)
+    bool show_drafts = false;       // --show-drafts: print each draft before the merged answer
+    int merge_tokens = 0;           // --merge-tokens: max tokens of the merged answer (0 = --tokens)
 
     // agent command
     std::string task;               // --task "..." (the coding task for the agent)
@@ -122,6 +133,11 @@ static Args parse_args(int argc, char** argv) {
         if (s == "--no-repeat-ngram" && i + 1 < argc) a.no_repeat_ngram = std::stoi(argv[++i]);
         if (s == "--stop" && i + 1 < argc) a.stop_strings.push_back(argv[++i]);
         if (s == "--greedy")               a.greedy = true;
+        if (s == "--system" && i + 1 < argc) a.system = argv[++i];
+        if (s == "--template" && i + 1 < argc) a.chat_template = argv[++i];
+        if (s == "--ensemble" && i + 1 < argc) a.ensemble = std::stoi(argv[++i]);
+        if (s == "--show-drafts")          a.show_drafts = true;
+        if (s == "--merge-tokens" && i + 1 < argc) a.merge_tokens = std::stoi(argv[++i]);
         if (s == "--task" && i + 1 < argc) a.task = argv[++i];
         if (s == "--agent-config" && i + 1 < argc) a.agent_config_path = argv[++i];
         if (s == "--sandbox" && i + 1 < argc) a.sandbox_backend_override = argv[++i];
@@ -155,6 +171,19 @@ static void print_usage() {
         "         (default 512, -1 = unlimited) so a long prompt can't stall the others.\n"
         "         Results are printed in input order (--prompt arguments first, then the\n"
         "         lines of --prompts-file).\n\n"
+        "  chat   --model <file.nfw> --tok <file.nft> [--template plain|chatml|llama2]\n"
+        "         [--system \"...\"] [--tokens N] [--ctx N] [--temp F] [--seed N] [--greedy]\n"
+        "         [--ensemble N] [--show-drafts] [--merge-tokens N] [--stop \"...\"] [...]\n"
+        "         Interactive chat. The conversation history is formatted with the chosen\n"
+        "         template and re-sent each turn; when it would not fit the context window\n"
+        "         (minus room for the reply) the OLDEST turns are dropped automatically.\n"
+        "         The system prompt and your newest message are never dropped.\n"
+        "         --ensemble N (N >= 2) answers each message with N independent drafts\n"
+        "         generated IN PARALLEL as one batch (sampling is forced on so they differ),\n"
+        "         then asks the model to merge the best ideas of all drafts into one final\n"
+        "         answer, which is what gets printed and kept in the history. --show-drafts\n"
+        "         also prints the drafts. Chat commands: /help /reset /system <text>\n"
+        "         /ensemble <n> /history /quit\n\n"
         "  info   --model <file.nfw> [--backend auto|cpu|opencl|sycl] [--kv-cache f32|f16|q8_0]\n"
         "         Print model architecture summary.\n\n"
         "  agent  --model <file.nfw> [--tok <file.nft>] --task \"...\"\n"
@@ -188,6 +217,7 @@ static void print_usage() {
         "  nf_cli run    --model small.nfw --prompt \"int main\" --tokens 64\n"
         "  nf_cli run    --model small.nfw --prompt \"int main\" --kv-cache q8_0 --ctx 8192\n"
         "  nf_cli batch  --model small.nfw --prompts-file prompts.txt --tokens 64 --batch-size 8\n"
+        "  nf_cli chat   --model small.nfw --tok small.nft --template chatml --ensemble 2\n"
         "  nf_cli info   --model small.nfw\n";
 }
 
@@ -452,6 +482,268 @@ static int cmd_batch(Args const& a) {
 }
 
 // ---------------------------------------------------------------------------
+// Command: chat
+// ---------------------------------------------------------------------------
+// Ctrl+C while a reply is being generated stops that reply (the conversation
+// continues); Ctrl+C at the input prompt exits as usual.
+static volatile std::sig_atomic_t g_chat_generating = 0;
+static volatile std::sig_atomic_t g_chat_interrupt  = 0;
+static void chat_on_sigint(int) {
+    if (g_chat_generating) {
+        g_chat_interrupt = 1;
+        std::signal(SIGINT, chat_on_sigint);      // re-arm (Windows resets to default)
+    } else {
+        std::signal(SIGINT, SIG_DFL);
+        std::raise(SIGINT);
+    }
+}
+
+static int chat_single_cb(void* ud, int32_t /*id*/, const char* piece) {
+    if (g_chat_interrupt) return 0;
+    return static_cast<nfchat::StreamFilter*>(ud)->feed(piece) ? 1 : 0;
+}
+static int chat_batch_cb(void* ud, int32_t item, int32_t /*id*/, const char* piece) {
+    if (g_chat_interrupt) return 0;
+    return (*static_cast<std::vector<nfchat::StreamFilter>*>(ud))[(size_t)item].feed(piece) ? 1 : 0;
+}
+
+// Token count of `text` as the model will see it (BOS included); < 0 on error.
+static int chat_count_tokens(NfModel h, std::string const& text) {
+    std::vector<int32_t> ids(text.size() + 16);
+    int32_t n = (int32_t)ids.size();
+    if (nf_encode(h, text.c_str(), ids.data(), &n, 1) != NF_OK) return -1;
+    return (int)n;
+}
+
+// Streams one reply for `prompt` into `f` (prints as it goes if f has a sink).
+static NfStatus chat_generate_stream(NfModel h, std::string const& prompt, int max_tokens,
+                                     nfchat::StreamFilter& f) {
+    char dummy[16] = {};     // nf_generate_text requires an output buffer; we use the filter's text
+    g_chat_generating = 1;
+    NfStatus st = nf_generate_text(h, prompt.c_str(), dummy, (int32_t)sizeof(dummy),
+                                   max_tokens, chat_single_cb, &f);
+    g_chat_generating = 0;
+    f.finish();
+    return st;
+}
+
+static int cmd_chat(Args const& a) {
+    using namespace nfchat;
+    if (a.model_path.empty()) { std::cerr << "No --model specified\n"; return 1; }
+    TemplateKind kind;
+    if (!parse_template(a.chat_template, kind)) {
+        std::cerr << "Unknown --template '" << a.chat_template << "' (plain|chatml|llama2)\n";
+        return 1;
+    }
+    if (a.ensemble < 1 || a.ensemble > 16) { std::cerr << "--ensemble must be in [1, 16]\n"; return 1; }
+    if (a.max_tokens < 1) { std::cerr << "--tokens must be >= 1\n"; return 1; }
+
+    std::cout << "Loading model from " << a.model_path << " ...\n";
+    NfModel h = nf_create_model();
+    if (!h) { std::cerr << "Failed to allocate model\n"; return 1; }
+    if (!apply_backend(a.backend)) { nf_free_model(h); return 1; }
+    NfStatus st = nf_load_weights(h, a.model_path.c_str(),
+        a.tok_path.empty() ? nullptr : a.tok_path.c_str());
+    if (st != NF_OK) {
+        std::cerr << "Load failed: " << nf_status_str(st) << "\n";
+        nf_free_model(h);
+        return 1;
+    }
+    if (!setup_loaded_model(h, a)) { nf_free_model(h); return 1; }
+
+    if (chat_count_tokens(h, "hello") < 0) {
+        std::cerr << "chat needs a tokenizer: pass --tok <file.nft>\n";
+        nf_free_model(h);
+        return 1;
+    }
+
+    // Chat-specific sampling: honour --temp, and force sampling on when drafts
+    // must differ (identical greedy drafts would make the merge pointless).
+    int ensemble = a.ensemble;
+    {
+        NfModelParams p{};
+        nf_get_params(h, &p);
+        p.temperature = a.temperature;
+        if (ensemble > 1) {
+            if (a.greedy)
+                std::cout << "Note: --greedy ignored while --ensemble > 1 (drafts would be identical)\n";
+            p.use_sampling = 1;
+        }
+        nf_set_generation_params(h, &p);
+    }
+    NfModelParams mp{};
+    nf_get_params(h, &mp);
+    const int max_ctx = mp.max_seq_len;
+    // Room kept free for the reply: the prompt must fit in (context - reply).
+    auto budget_for = [&](int reply_tokens) { return max_ctx - std::min(reply_tokens, max_ctx / 2); };
+    const int merge_tokens = a.merge_tokens > 0 ? a.merge_tokens : a.max_tokens;
+
+    std::vector<std::string> stops = default_stops(kind);
+    stops.insert(stops.end(), a.stop_strings.begin(), a.stop_strings.end());
+    auto count = [&](std::string const& t) { return chat_count_tokens(h, t); };
+    auto print_sink = [](std::string const& t) { std::cout << t << std::flush; };
+
+    std::vector<Turn> history;
+    std::string system = a.system;
+
+    std::cout << "\n=== NanoForge chat ===  template: " << template_name(kind)
+              << "  context: " << max_ctx << " tokens  reply: up to " << a.max_tokens << "\n";
+    if (ensemble > 1)
+        std::cout << "Ensemble: " << ensemble << " parallel drafts, then merged\n";
+    std::cout << "Oldest turns are dropped automatically when the history outgrows the context.\n"
+                 "Type /help for commands, /quit to exit.\n";
+
+    std::signal(SIGINT, chat_on_sigint);
+
+    std::string line;
+    for (;;) {
+        std::cout << "\nYou> " << std::flush;
+        if (!std::getline(std::cin, line)) break;                  // EOF
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        size_t b = line.find_first_not_of(" \t");
+        if (b == std::string::npos) continue;
+        line.erase(0, b);
+
+        // ---- slash commands -------------------------------------------------
+        if (line[0] == '/') {
+            std::string cmd = line.substr(0, line.find(' '));
+            std::string arg = line.size() > cmd.size() ? line.substr(cmd.size() + 1) : "";
+            if (cmd == "/quit" || cmd == "/exit") break;
+            else if (cmd == "/reset") { history.clear(); std::cout << "[conversation cleared]\n"; }
+            else if (cmd == "/system") {
+                if (arg.empty()) std::cout << "[system prompt: " << (system.empty() ? "(none)" : system) << "]\n";
+                else { system = arg; std::cout << "[system prompt set]\n"; }
+            }
+            else if (cmd == "/ensemble") {
+                int n = arg.empty() ? 0 : std::atoi(arg.c_str());
+                if (n < 1 || n > 16) std::cout << "[usage: /ensemble <1-16>   (1 = off); now " << ensemble << "]\n";
+                else {
+                    ensemble = n;
+                    if (n > 1) {
+                        NfModelParams p{}; nf_get_params(h, &p); p.use_sampling = 1; nf_set_generation_params(h, &p);
+                    }
+                    std::cout << "[ensemble: " << (n > 1 ? std::to_string(n) + " drafts, merged" : "off") << "]\n";
+                }
+            }
+            else if (cmd == "/history") {
+                int t = chat_count_tokens(h, render(kind, system, history, ""));
+                std::cout << "[" << history.size() << " turn(s) kept, ~" << t << " of " << max_ctx << " context tokens]\n";
+            }
+            else if (cmd == "/help") {
+                std::cout << "  /reset            forget the conversation\n"
+                             "  /system <text>    set the system prompt (no text: show it)\n"
+                             "  /ensemble <n>     n parallel drafts merged into one answer (1 = off)\n"
+                             "  /history          show how much context the conversation uses\n"
+                             "  /quit             exit\n"
+                             "  Ctrl+C            stop the reply being generated\n";
+            }
+            else std::cout << "[unknown command " << cmd << "; try /help]\n";
+            continue;
+        }
+
+        // ---- fit the new message: trim oldest turns if needed ----------------
+        std::vector<Turn> trial = history;
+        FitResult fr = fit_history(kind, system, trial, line, budget_for(a.max_tokens), count);
+        if (fr.count_error) { std::cerr << "[tokenizer error]\n"; continue; }
+        if (!fr.ok) {
+            std::cout << "[message too long for the context window (" << fr.tokens
+                      << " tokens vs " << budget_for(a.max_tokens) << " available) - not sent]\n";
+            continue;
+        }
+        history = std::move(trial);
+        if (fr.trimmed > 0)
+            std::cout << "[context full: dropped the " << fr.trimmed << " oldest turn(s)]\n";
+
+        std::string answer;
+
+        if (ensemble <= 1) {
+            // ---- single reply, streamed ---------------------------------------
+            std::cout << "Assistant> " << std::flush;
+            StreamFilter f(stops, print_sink);
+            g_chat_interrupt = 0;
+            auto t0 = std::chrono::steady_clock::now();
+            st = chat_generate_stream(h, fr.prompt, a.max_tokens, f);
+            double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::cout << "\n";
+            if (st != NF_OK) { std::cerr << "[generation error: " << nf_status_str(st) << "]\n"; continue; }
+            if (g_chat_interrupt) { std::cout << "[interrupted]\n"; g_chat_interrupt = 0; }
+            std::cout << "[" << std::fixed << std::setprecision(2) << el << "s]\n";
+            answer = f.text();
+        } else {
+            // ---- N drafts of the SAME prompt as one batch ---------------------
+            std::cout << "[generating " << ensemble << " drafts in parallel ...]\n" << std::flush;
+            std::vector<StreamFilter> fs;
+            for (int i = 0; i < ensemble; ++i) fs.emplace_back(stops, nullptr);
+            std::vector<NfBatchItem> items((size_t)ensemble);
+            std::memset(items.data(), 0, items.size() * sizeof(NfBatchItem));
+            for (auto& it : items) { it.prompt = fr.prompt.c_str(); it.max_tokens = a.max_tokens; }
+
+            g_chat_interrupt = 0;
+            g_chat_generating = 1;
+            auto t0 = std::chrono::steady_clock::now();
+            st = nf_generate_batch(h, items.data(), ensemble, ensemble, 0, chat_batch_cb, &fs);
+            double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            g_chat_generating = 0;
+            for (auto& f : fs) f.finish();
+            if (st != NF_OK) { std::cerr << "[batch error: " << nf_status_str(st) << "]\n"; continue; }
+            if (g_chat_interrupt) { std::cout << "[interrupted]\n"; g_chat_interrupt = 0; continue; }
+
+            std::vector<std::string> drafts;
+            long long toks = 0;
+            for (int i = 0; i < ensemble; ++i) {
+                toks += items[i].n_generated;
+                if (items[i].status == NF_OK && !fs[i].text().empty()) drafts.push_back(fs[i].text());
+            }
+            std::cout << "[" << drafts.size() << " draft(s), " << toks << " tokens in "
+                      << std::fixed << std::setprecision(2) << el << "s";
+            if (el > 0) std::cout << " = " << std::setprecision(1) << (toks / el) << " tok/s aggregate";
+            std::cout << "]\n";
+            if (a.show_drafts)
+                for (size_t i = 0; i < drafts.size(); ++i)
+                    std::cout << "\n--- Draft " << (i + 1) << " ---\n" << drafts[i] << "\n";
+
+            if (drafts.empty()) { std::cout << "[no usable draft was produced]\n"; continue; }
+            if (drafts.size() == 1) {
+                std::cout << "Assistant> " << drafts[0] << "\n[only one usable draft; nothing to merge]\n";
+                answer = drafts[0];
+            } else {
+                // ---- merge: ask the model to combine the drafts -----------------
+                // Trim a COPY of the history for the merge prompt: one big merge
+                // prompt must not make the real conversation forget turns.
+                std::vector<Turn> hcopy = history;
+                SynthFit sf = fit_synthesis(kind, system, hcopy, line, drafts,
+                                            budget_for(merge_tokens), count);
+                if (sf.count_error) { std::cerr << "[tokenizer error]\n"; continue; }
+                if (!sf.ok) {
+                    std::cout << "[drafts too long to merge in this context; using draft 1]\n";
+                    std::cout << "Assistant> " << drafts[0] << "\n";
+                    answer = drafts[0];
+                } else {
+                    if (sf.trimmed_turns > 0 || sf.shrink_rounds > 0)
+                        std::cout << "[merge prompt tight: dropped " << sf.trimmed_turns
+                                  << " older turn(s) from it, shortened drafts " << sf.shrink_rounds << "x]\n";
+                    std::cout << "\nAssistant (merged)> " << std::flush;
+                    StreamFilter mf(stops, print_sink);
+                    g_chat_interrupt = 0;
+                    st = chat_generate_stream(h, sf.prompt, merge_tokens, mf);
+                    std::cout << "\n";
+                    if (st != NF_OK) { std::cerr << "[merge error: " << nf_status_str(st) << "]\n"; continue; }
+                    if (g_chat_interrupt) { std::cout << "[interrupted]\n"; g_chat_interrupt = 0; }
+                    answer = mf.text();
+                }
+            }
+        }
+
+        if (answer.empty()) std::cout << "[empty reply]\n";
+        history.push_back({line, answer});
+    }
+
+    std::cout << "\nBye.\n";
+    nf_free_model(h);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
 // Command: info
 // ---------------------------------------------------------------------------
 static int cmd_info(Args const& a) {
@@ -642,6 +934,7 @@ int main(int argc, char** argv) {
         if (a.command == "init") return cmd_init(a);
         if (a.command == "run")  return cmd_run(a);
         if (a.command == "batch") return cmd_batch(a);
+        if (a.command == "chat")  return cmd_chat(a);
         if (a.command == "info") return cmd_info(a);
         if (a.command == "agent") return cmd_agent(a);
     }
