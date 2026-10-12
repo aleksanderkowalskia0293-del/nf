@@ -125,6 +125,12 @@ struct ModelConfig {
     float presence_penalty   = 0.0f;
     int   no_repeat_ngram_size = 0;
 
+    // Speculative decoding (prompt-lookup drafting) — see GenerationConfig.
+    // 0 draft tokens = off. Persisted copies of the same knobs.
+    int   spec_draft_tokens = 0;
+    int   spec_ngram_max    = 3;
+    int   spec_ngram_min    = 2;
+
     // ---- Metadata --------------------------------------------------------
     std::string model_name    = "nanoforge-base";
     std::string model_version = "1.0.0";

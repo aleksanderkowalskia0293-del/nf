@@ -65,6 +65,35 @@ struct GenerationConfig {
     // generation has no text to match against.
     std::vector<std::string> stop_strings;
 
+    // ---- Speculative decoding (prompt-lookup drafting) -----------------------
+    // Lossless decode speedup: instead of one token per forward pass, the model
+    // verifies up to `spec_draft_tokens` guessed tokens in a single pass and
+    // keeps the longest prefix it agrees with (plus one token of its own).
+    // Drafts come from the context itself (no second model): the longest
+    // suffix n-gram of the text so far that occurred earlier is assumed to
+    // continue the way it did before. Works best when the output copies from
+    // the prompt or repeats itself (code edits, summaries/quotes, tool output).
+    //
+    //   spec_draft_tokens : max tokens guessed per pass. 0 = off (default).
+    //                       Typical 4-8. Wrong guesses cost extra compute in
+    //                       the verification pass, so it is a net loss on
+    //                       compute-bound hardware with low acceptance.
+    //                       This is a CAP: the draft length adapts per pass (grows
+    //                       after fully-accepted drafts, shrinks after misses) and
+    //                       drafting pauses briefly after a fully-rejected pass, so
+    //                       text the drafter cannot predict costs only a few percent.
+    //   spec_ngram_max/min: longest/shortest suffix n-gram tried when looking
+    //                       for an earlier match (longer = fewer but more
+    //                       reliable drafts).
+    //
+    // Greedy decoding reproduces the non-speculative output (up to float
+    // rounding of batched vs. single-token matmuls). Sampling keeps the exact
+    // output DISTRIBUTION (rejection sampling) but not the same RNG stream.
+    // Ignored (plain decoding is used) when a GPU backend is active.
+    int spec_draft_tokens = 0;
+    int spec_ngram_max    = 3;
+    int spec_ngram_min    = 2;
+
     // Optional streaming callback: called after each new token is sampled.
     // Returning false stops generation early.
     std::function<bool(int /*token_id*/)> on_token;

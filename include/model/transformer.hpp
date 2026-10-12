@@ -121,15 +121,14 @@ inline void block_repeated_ngrams(Tensor& logits,
     }
 }
 
-// Apply temperature, top-k, top-p filtering, then draw one sample.
-// logits tensor is modified in-place.
-inline int sample(Tensor& logits, float temperature, float top_p, int top_k,
-                  std::mt19937& rng)
+// Temperature -> softmax -> top-k -> top-p -> renormalise, IN PLACE. On return
+// `logits` holds the probability distribution that sample() draws from.
+// Returns false if the filtered mass collapsed to ~0 (callers then fall back
+// to argmax, exactly as sample() always has). Requires temperature > 0.
+inline bool filter_probs(Tensor& logits, float temperature, float top_p, int top_k)
 {
     int n = (int)logits.numel();
     float* p = logits.data_ptr();
-
-    if (temperature <= 0.f) return argmax(logits);
 
     // Temperature scaling
     for (int i = 0; i < n; ++i) p[i] /= temperature;
@@ -170,8 +169,21 @@ inline int sample(Tensor& logits, float temperature, float top_p, int top_k,
     // Renormalise
     float sum = 0.f;
     for (int i = 0; i < n; ++i) sum += p[i];
-    if (sum < 1e-9f) return argmax(logits);
+    if (sum < 1e-9f) return false;
     for (int i = 0; i < n; ++i) p[i] /= sum;
+    return true;
+}
+
+// Apply temperature, top-k, top-p filtering, then draw one sample.
+// logits tensor is modified in-place.
+inline int sample(Tensor& logits, float temperature, float top_p, int top_k,
+                  std::mt19937& rng)
+{
+    int n = (int)logits.numel();
+    float* p = logits.data_ptr();
+
+    if (temperature <= 0.f) return argmax(logits);
+    if (!filter_probs(logits, temperature, top_p, top_k)) return argmax(logits);
 
     // Categorical sample
     std::uniform_real_distribution<float> dist(0.f, 1.f);
@@ -181,6 +193,56 @@ inline int sample(Tensor& logits, float temperature, float top_p, int top_k,
         if (u <= cum) return i;
     }
     return n - 1;
+}
+
+// Speculative-decoding acceptance test for ONE position, for a drafter that
+// proposes a single concrete token (a point-mass proposal — which is what
+// prompt-lookup drafting is).
+//
+//   logits : the target model's logits for this position, with repetition
+//            penalties / n-gram blocking ALREADY applied. Modified in place.
+//   greedy : true -> accept iff the draft is the argmax (deterministic).
+//
+// Sampling mode is standard speculative rejection sampling specialised to a
+// point-mass proposal q = delta(draft): accept the draft with probability
+// p(draft) under the same filtered distribution sample() would use; on
+// rejection draw from p with the draft removed and renormalised. The token
+// returned is then distributed EXACTLY as a direct draw from p — drafting
+// changes speed, not the output distribution.
+//
+// Returns the token to commit; `accepted` says whether it is the draft.
+inline int speculative_verify(Tensor& logits, int draft_tok, bool greedy,
+                              float temperature, float top_p, int top_k,
+                              std::mt19937& rng, bool& accepted)
+{
+    int n = (int)logits.numel();
+
+    if (greedy || temperature <= 0.f || !filter_probs(logits, temperature, top_p, top_k)) {
+        // Deterministic path (also sample()'s degenerate-mass fallback).
+        int t = argmax(logits);
+        accepted = (t == draft_tok);
+        return t;
+    }
+
+    float* p = logits.data_ptr();
+    const bool in_range = draft_tok >= 0 && draft_tok < n;
+    std::uniform_real_distribution<float> dist(0.f, 1.f);
+
+    if (in_range && dist(rng) < p[draft_tok]) { accepted = true; return draft_tok; }
+    accepted = false;
+
+    // Residual distribution: p with the rejected draft token removed.
+    if (in_range) p[draft_tok] = 0.f;
+    float sum = 0.f;
+    for (int i = 0; i < n; ++i) sum += p[i];
+    if (sum < 1e-9f) return argmax(logits);   // draft held ~all the mass; float edge case
+    float u = dist(rng) * sum, cum = 0.f;
+    for (int i = 0; i < n; ++i) {
+        if (p[i] <= 0.f) continue;
+        cum += p[i];
+        if (u <= cum) return i;
+    }
+    return argmax(logits);
 }
 
 } // namespace sampler
@@ -334,7 +396,11 @@ public:
     //  use_cache = true  → append to KV cache (autoregressive decode mode)
     //  use_cache = false → full recompute, no cache update
     // -----------------------------------------------------------------------
-    Tensor forward(std::vector<int> const& token_ids, bool use_cache = true) {
+    // forward_normed() — everything up to and including the final norm:
+    // embedding, positional encoding, all layers (+ KV append). Returns the
+    // normalised hidden states [T, d_model]. forward() and forward_all() are
+    // the two LM-head front-ends over it (last row only vs. every row).
+    Tensor forward_normed(std::vector<int> const& token_ids, bool use_cache = true) {
         int T = (int)token_ids.size();
         if (T == 0) throw std::runtime_error("TransformerModel::forward: empty input");
 
@@ -403,6 +469,13 @@ public:
         else
             compute::layer_norm(x, *ln_final_w, *ln_final_b, normed, cfg.layer_norm_eps);
 
+        return normed;
+    }
+
+    Tensor forward(std::vector<int> const& token_ids, bool use_cache = true) {
+        Tensor normed = forward_normed(token_ids, use_cache);
+        int T = normed.dim(0);
+
         // 5. LM head: last token row  [1, d_model] × W^T → [1, vocab_size]
         // Single-row matmul run once per generated token — small enough that
         // the host<->device transfer cost of routing it to GPU (each
@@ -423,6 +496,20 @@ public:
             ops::scale_inplace(logits, 1.0f / cfg.logits_scaling);
 
         return logits.view({cfg.vocab_size});
+    }
+
+    // -----------------------------------------------------------------------
+    // forward_all() — like forward(), but returns logits for EVERY input
+    // position: [T, vocab_size] (row i = distribution of the token that
+    // follows input i). Speculative decoding verifies a whole draft with one
+    // call. Same KV-cache semantics as forward().
+    // -----------------------------------------------------------------------
+    Tensor forward_all(std::vector<int> const& token_ids, bool use_cache = true) {
+        Tensor normed = forward_normed(token_ids, use_cache);
+        Tensor logits = compute::linear(normed, *lm_head_w);     // [T, vocab]
+        if (cfg.logits_scaling != 1.0f)
+            ops::scale_inplace(logits, 1.0f / cfg.logits_scaling);
+        return logits;
     }
 
     // -----------------------------------------------------------------------
@@ -562,6 +649,12 @@ public:
         std::string      text;               // decoded (if tokenizer supplied)
         int              tokens_generated{0};
         bool             hit_eos{false};
+
+        // Speculative-decoding stats (all 0 unless gc.spec_draft_tokens > 0).
+        // tokens_generated / spec_passes = average tokens per decode pass.
+        int              spec_passes{0};    // decode forward passes executed
+        int              spec_proposed{0};  // draft tokens sent for verification
+        int              spec_accepted{0};  // draft tokens the model accepted
     };
 
     // Result of one request in generate_batch(). `error` is non-empty iff the
@@ -606,13 +699,20 @@ private:
                 max_stop_len = std::max(max_stop_len, st.size());
         }
 
-        // Penalties -> n-gram block -> sample/argmax. Modifies `logits`.
-        int pick(Tensor& logits, std::mt19937& rng) const {
+        // Repetition penalties + n-gram blocking, in place. First half of
+        // pick(); speculative verification calls it directly because it
+        // needs the processed logits but makes its own accept/reject draw.
+        void preprocess(Tensor& logits) const {
             sampler::apply_repetition_penalties(logits, token_counts,
                                                  gc->repetition_penalty,
                                                  gc->frequency_penalty,
                                                  gc->presence_penalty);
             sampler::block_repeated_ngrams(logits, generated_ids, gc->no_repeat_ngram_size);
+        }
+
+        // Penalties -> n-gram block -> sample/argmax. Modifies `logits`.
+        int pick(Tensor& logits, std::mt19937& rng) const {
+            preprocess(logits);
             return gc->do_sample
                  ? sampler::sample(logits, gc->temperature, gc->top_p, gc->top_k, rng)
                  : sampler::argmax(logits);
@@ -683,6 +783,12 @@ public:
                                GenerationConfig const& gc,
                                Tokenizer const*        tok = nullptr)
     {
+        // Speculative decoding (see GenerationConfig::spec_draft_tokens). The
+        // GPU fused-attention path is not validated for multi-token steps
+        // over an existing cache, so GPU backends keep the plain loop.
+        if (gc.spec_draft_tokens > 0 && !compute::gpu_active())
+            return generate_speculative(prompt_ids, gc, tok);
+
         GenerationResult result;
         reset_kv_cache();
 
@@ -713,6 +819,182 @@ public:
             int next_id = ds.pick(logits, rng);
             last_token = next_id;
             if (ds.commit(next_id, result, tok)) break;
+        }
+
+        ds.finalize(result, tok);
+        return result;
+    }
+
+    // -----------------------------------------------------------------------
+    // lookup_draft() — prompt-lookup drafting. Finds the most recent EARLIER
+    // occurrence of the longest suffix n-gram of `seq` (length ngram_max down
+    // to ngram_min) and proposes the tokens that followed it, up to
+    // max_draft. `draft` is left empty when nothing matches. Matches may
+    // overlap the suffix, so a repeating pattern keeps predicting itself.
+    // -----------------------------------------------------------------------
+    static void lookup_draft(std::vector<int> const& seq, int max_draft,
+                             int ngram_max, int ngram_min,
+                             std::vector<int>& draft)
+    {
+        draft.clear();
+        const int n = (int)seq.size();
+        if (max_draft <= 0 || ngram_min < 1) return;
+        ngram_max = std::min(ngram_max, n - 1);
+        for (int g = ngram_max; g >= ngram_min; --g) {
+            const int* suf = seq.data() + (n - g);
+            for (int st = n - g - 1; st >= 0; --st) {      // newest match first
+                if (seq[st] != suf[0]) continue;
+                bool eq = true;
+                for (int i = 1; i < g; ++i)
+                    if (seq[st + i] != suf[i]) { eq = false; break; }
+                if (!eq) continue;
+                const int cont = st + g;                   // first token after the match
+                const int k    = std::min(max_draft, n - cont);   // >= 1 since st < n-g
+                draft.assign(seq.begin() + cont, seq.begin() + cont + k);
+                return;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // generate_speculative() — generate() with prompt-lookup speculative
+    // decoding. Each decode pass feeds [pending, d1..dk] (the not-yet-cached
+    // last token plus k drafted tokens) through ONE forward_all() call, then
+    // walks the k+1 output rows in order:
+    //   * row j < k : accept draft d(j+1) if the model agrees (greedy: argmax
+    //                 match; sampling: rejection sampling, see
+    //                 sampler::speculative_verify), else commit the model's
+    //                 own token and stop — the rest of the draft is invalid;
+    //   * row k     : every draft accepted -> commit one bonus token.
+    // So a pass always commits >= 1 token and up to k+1. K/V rows of
+    // rejected drafts are rolled back with KVCache::truncate().
+    //
+    // Penalties, n-gram blocking, stop strings, EOS and the streaming
+    // callback all go through DecodeState::commit in token order, so they
+    // behave exactly as in generate(). The prefill/decode hand-off quirk
+    // (the last prompt token is fed a second time) is preserved on purpose
+    // so greedy output matches generate().
+    // -----------------------------------------------------------------------
+    //
+    // `drafter` replaces the built-in prompt-lookup drafter: called as
+    // drafter(tokens_so_far, max_draft, out) it must fill `out` with at most
+    // max_draft guessed continuation tokens (empty = no guess this pass).
+    // Correctness never depends on draft quality, only speed does — which is
+    // what lets tests inject deliberately wrong drafts, and what a future
+    // small-draft-model drafter would plug into.
+    using Drafter = std::function<void(std::vector<int> const& /*tokens so far*/,
+                                       int                      /*max_draft*/,
+                                       std::vector<int>&        /*out*/)>;
+
+    GenerationResult generate_speculative(std::vector<int> const& prompt_ids,
+                                          GenerationConfig const& gc,
+                                          Tokenizer const*        tok = nullptr,
+                                          Drafter const&          drafter = nullptr)
+    {
+        GenerationResult result;
+        reset_kv_cache();
+
+        if (!prompt_ids.empty())
+            forward(prompt_ids, true);
+
+        int pending = prompt_ids.empty() ? cfg.bos_token_id : prompt_ids.back();
+        result.token_ids = prompt_ids;
+
+        DecodeState ds(gc, cfg.vocab_size, cfg.eos_token_id);
+        const bool greedy = !gc.do_sample;
+        std::vector<int> draft, feed;
+        bool stop = false;
+
+        // Adaptive drafting. A verification pass over k drafts costs more than a
+        // plain pass, so unconditionally drafting loses when guesses are bad.
+        //   k_cur : current draft length — doubles (up to the configured max)
+        //           after a pass that accepted a full draft, shrinks to
+        //           accepted+2 after a partial one;
+        //   after a pass that accepted NOTHING, drafting pauses for 2, 4, then 8
+        //   plain passes (reset by the next accepted draft), bounding the loss
+        //   on text the drafter cannot predict to a few percent.
+        // Speed-only: output never depends on which drafts were tried.
+        const int k_max = gc.spec_draft_tokens;
+        int k_cur = k_max, cooldown = 0, miss_streak = 0;
+
+        while (!stop && result.tokens_generated < gc.max_new_tokens) {
+            const int base = context_used();
+            if (base >= cfg.max_seq_len) break;
+
+            if (wm.is_streaming() && wm.streamed_layer >= 0)
+                wm.free_layer(wm.streamed_layer);
+
+            // Drafts must fit in the context window and must not push the
+            // commit count past max_new_tokens (a pass commits <= k+1).
+            int k = std::min({k_cur,
+                              cfg.max_seq_len - base - 1,
+                              gc.max_new_tokens - result.tokens_generated - 1});
+            if (cooldown > 0) { --cooldown; k = 0; }
+            draft.clear();
+            if (k > 0) {
+                if (drafter) drafter(result.token_ids, k, draft);
+                else         lookup_draft(result.token_ids, k, gc.spec_ngram_max, gc.spec_ngram_min, draft);
+                if ((int)draft.size() > k) draft.resize((size_t)k);
+            }
+            const int kd = (int)draft.size();
+
+            Tensor logits;
+            if (kd == 0) {
+                logits = forward({pending}, true);              // [vocab] — plain decode step
+            } else {
+                feed.assign(1, pending);
+                feed.insert(feed.end(), draft.begin(), draft.end());
+                logits = forward_all(feed, true);               // [kd+1, vocab]
+            }
+            ++result.spec_passes;
+            result.spec_proposed += kd;
+
+            int  accepted = 0;
+            bool last_was_draft = false;     // was the final committed token an accepted draft?
+            for (int j = 0; j <= kd; ++j) {
+                Tensor row = (kd == 0) ? logits
+                                       : logits.row_slice(j, 1).view({cfg.vocab_size});
+                int  next;
+                bool ok = true;
+                if (j < kd) {
+                    ds.preprocess(row);
+                    next = sampler::speculative_verify(row, draft[j], greedy,
+                                                       gc.temperature, gc.top_p, gc.top_k,
+                                                       rng, ok);
+                    if (ok) ++accepted;
+                } else {
+                    next = ds.pick(row, rng);
+                }
+                pending = next;
+                last_was_draft = (j < kd) && ok;
+                if (ds.commit(next, result, tok)) { stop = true; break; }
+                if (j < kd && !ok) break;       // correction committed; discard rest of draft
+            }
+            result.spec_accepted += accepted;
+
+            if (kd > 0) {                               // adapt for the next pass
+                if (accepted == 0) {
+                    miss_streak = std::min(miss_streak + 1, 3);
+                    cooldown    = 1 << miss_streak;
+                    k_cur       = 1;
+                } else {
+                    miss_streak = 0;
+                    k_cur = (accepted == kd) ? std::min(k_max, std::max(k_cur, kd) * 2)
+                                             : std::max(1, std::min(k_max, accepted + 2));
+                }
+            }
+
+            // Keep K/V for [pending, accepted drafts] only. (Row for the newly
+            // committed token is not cached yet — it is next pass's `pending`.)
+            // If generation just stopped on an accepted draft (e.g. EOS), that
+            // token was fed as part of the pass but plain generate() never feeds
+            // its final token, so drop it too: the cache ends up exactly where
+            // generate() leaves it.
+            if (kd > 0) {
+                int keep = base + 1 + accepted;
+                if (stop && last_was_draft) --keep;
+                for (auto& c : kv_caches) c.truncate(keep);
+            }
         }
 
         ds.finalize(result, tok);

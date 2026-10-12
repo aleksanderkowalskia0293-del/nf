@@ -86,6 +86,8 @@ struct NfModel_t {
     // header doc — unaffected by nf_reset_context() since that only
     // touches the KV cache, not generation config.
     std::vector<std::string>              stop_strings;
+    // Speculative-decoding stats of the last nf_generate_text/_ids call.
+    NfSpecStats                           last_spec{};
 
     bool ready() const { return model != nullptr; }
 };
@@ -115,6 +117,9 @@ static NfModelParams config_to_params(nf::ModelConfig const& c) {
     p.frequency_penalty    = c.frequency_penalty;
     p.presence_penalty     = c.presence_penalty;
     p.no_repeat_ngram_size = c.no_repeat_ngram_size;
+    p.spec_draft_tokens    = c.spec_draft_tokens;
+    p.spec_ngram_max       = c.spec_ngram_max;
+    p.spec_ngram_min       = c.spec_ngram_min;
     return p;
 }
 
@@ -140,6 +145,9 @@ static nf::ModelConfig params_to_config(NfModelParams const& p) {
     c.frequency_penalty    = p.frequency_penalty;
     c.presence_penalty     = p.presence_penalty;
     c.no_repeat_ngram_size = p.no_repeat_ngram_size;
+    c.spec_draft_tokens    = p.spec_draft_tokens;
+    c.spec_ngram_max       = p.spec_ngram_max > 0 ? p.spec_ngram_max : 3;   // 0 (zero-init) -> default
+    c.spec_ngram_min       = p.spec_ngram_min > 0 ? p.spec_ngram_min : 2;
     return c;
 }
 
@@ -272,6 +280,9 @@ NF_API NfStatus nf_set_generation_params(NfModel h, NfModelParams const* p) {
         c.frequency_penalty      = p->frequency_penalty;
         c.presence_penalty       = p->presence_penalty;
         c.no_repeat_ngram_size   = p->no_repeat_ngram_size;
+        c.spec_draft_tokens      = p->spec_draft_tokens;
+        c.spec_ngram_max         = p->spec_ngram_max > 0 ? p->spec_ngram_max : 3;
+        c.spec_ngram_min         = p->spec_ngram_min > 0 ? p->spec_ngram_min : 2;
         return NF_OK;
     NF_CATCH
 }
@@ -390,6 +401,9 @@ NF_API NfStatus nf_generate_text(NfModel         h,
         gc.frequency_penalty    = h->model->cfg.frequency_penalty;
         gc.presence_penalty     = h->model->cfg.presence_penalty;
         gc.no_repeat_ngram_size = h->model->cfg.no_repeat_ngram_size;
+        gc.spec_draft_tokens    = h->model->cfg.spec_draft_tokens;
+        gc.spec_ngram_max       = h->model->cfg.spec_ngram_max;
+        gc.spec_ngram_min       = h->model->cfg.spec_ngram_min;
         gc.stop_strings         = h->stop_strings;
 
         if (callback) {
@@ -401,6 +415,8 @@ NF_API NfStatus nf_generate_text(NfModel         h,
         }
 
         auto result = h->model->generate(prompt_ids, gc, h->tokenizer.get());
+        h->last_spec = NfSpecStats{ (int32_t)result.spec_passes, (int32_t)result.spec_proposed,
+                                    (int32_t)result.spec_accepted, (int32_t)result.tokens_generated };
 
         // Write output (full text or decoded ids)
         std::string out_str = result.text.empty() && h->tokenizer
@@ -440,6 +456,9 @@ NF_API NfStatus nf_generate_ids(NfModel         h,
         gc.frequency_penalty    = h->model->cfg.frequency_penalty;
         gc.presence_penalty     = h->model->cfg.presence_penalty;
         gc.no_repeat_ngram_size = h->model->cfg.no_repeat_ngram_size;
+        gc.spec_draft_tokens    = h->model->cfg.spec_draft_tokens;
+        gc.spec_ngram_max       = h->model->cfg.spec_ngram_max;
+        gc.spec_ngram_min       = h->model->cfg.spec_ngram_min;
         gc.stop_strings         = h->stop_strings;
 
         if (callback) {
@@ -451,6 +470,8 @@ NF_API NfStatus nf_generate_ids(NfModel         h,
         }
 
         auto result = h->model->generate(pids, gc, h->tokenizer.get());
+        h->last_spec = NfSpecStats{ (int32_t)result.spec_passes, (int32_t)result.spec_proposed,
+                                    (int32_t)result.spec_accepted, (int32_t)result.tokens_generated };
 
         int32_t cap = *in_out_len;
         int32_t n   = std::min((int32_t)result.token_ids.size(), cap);
@@ -654,6 +675,13 @@ NF_API const char* nf_model_summary(NfModel h) {
 NF_API NfStatus nf_set_seed(NfModel h, uint32_t seed) {
     NF_GUARD(h); NF_READY(h);
     h->model->rng.seed(seed);
+    return NF_OK;
+}
+
+NF_API NfStatus nf_get_spec_stats(NfModel h, NfSpecStats* out) {
+    NF_GUARD(h); NF_GUARD(out);
+    std::lock_guard<std::mutex> lk(h->mtx);
+    *out = h->last_spec;
     return NF_OK;
 }
 

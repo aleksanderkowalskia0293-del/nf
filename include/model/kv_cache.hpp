@@ -193,6 +193,20 @@ struct KVCache {
         }
     }
 
+    // ---------------------------------------------------------------------
+    // truncate() — roll the cache back to its first `n` tokens (no-op if it
+    // already holds <= n). Used by speculative decoding to discard the K/V
+    // rows of rejected draft tokens.
+    //
+    // O(1) and storage-agnostic: attention only ever reads rows [0, used),
+    // and append() overwrites from `used` onward (including the per-row Q8_0
+    // scales), so the stale rows past `used` never need clearing.
+    // ---------------------------------------------------------------------
+    void truncate(int n) {
+        if (n < 0) n = 0;
+        if (n < used) used = n;
+    }
+
     // Approximate resident bytes for this cache (all layers combined is
     // this times n_layers — see TransformerModel::kv_cache_bytes()).
     int64_t bytes() const {

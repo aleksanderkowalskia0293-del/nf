@@ -76,7 +76,18 @@ typedef struct NfModelParams {
     float   frequency_penalty;    // 0.0 = off (default).
     float   presence_penalty;     // 0.0 = off (default).
     int32_t no_repeat_ngram_size; // 0 = off (default).
-    int32_t _reserved[11];
+    // ---- Speculative decoding (carved out of _reserved; struct size and all
+    // earlier offsets unchanged, zero-init = off). Lossless decode speedup:
+    // up to spec_draft_tokens tokens guessed from the context itself (the
+    // longest suffix n-gram that occurred earlier is assumed to repeat) are
+    // verified in ONE forward pass. See GenerationConfig for full semantics.
+    // Applies to nf_generate_text / nf_generate_ids; nf_generate_batch ignores
+    // it. Ignored when a GPU backend is active. Read results with
+    // nf_get_spec_stats().
+    int32_t spec_draft_tokens;    // 0 = off (default). Typical 4-8.
+    int32_t spec_ngram_max;       // longest suffix n-gram to match; <= 0 -> 3
+    int32_t spec_ngram_min;       // shortest suffix n-gram to match; <= 0 -> 2
+    int32_t _reserved[8];
 } NfModelParams;
 
 // ---------------------------------------------------------------------------
@@ -367,6 +378,25 @@ NF_API NfStatus nf_set_stop_strings(NfModel            model,
 
 // Set RNG seed for sampling reproducibility.
 NF_API NfStatus nf_set_seed(NfModel model, uint32_t seed);
+
+// ---------------------------------------------------------------------------
+// Speculative-decoding statistics for the MOST RECENT nf_generate_text /
+// nf_generate_ids call.
+//   passes    : decode forward passes executed   (0 if speculation was off)
+//   proposed  : draft tokens sent for verification (0 if off)
+//   accepted  : draft tokens the model agreed with (0 if off)
+//   generated : tokens generated (always set)
+// generated / passes = average tokens per pass (1.0 = no speedup);
+// accepted / proposed = draft acceptance rate.
+// ---------------------------------------------------------------------------
+typedef struct NfSpecStats {
+    int32_t passes;
+    int32_t proposed;
+    int32_t accepted;
+    int32_t generated;
+} NfSpecStats;
+
+NF_API NfStatus nf_get_spec_stats(NfModel model, NfSpecStats* out);
 
 #ifdef __cplusplus
 } // extern "C"

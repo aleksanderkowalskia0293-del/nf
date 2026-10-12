@@ -52,6 +52,7 @@ struct Args {
     float freq_penalty = 0.0f;      // 0.0 = off.
     float presence_penalty = 0.0f;  // 0.0 = off.
     int no_repeat_ngram = 0;        // 0 = off.
+    int spec = 0;                   // --spec N: speculative decoding, up to N drafted tokens/pass (0 = off)
     std::vector<std::string> stop_strings; // repeatable --stop "..."
 
     // chat command
@@ -131,6 +132,7 @@ static Args parse_args(int argc, char** argv) {
         if (s == "--freq-penalty" && i + 1 < argc) a.freq_penalty = std::stof(argv[++i]);
         if (s == "--presence-penalty" && i + 1 < argc) a.presence_penalty = std::stof(argv[++i]);
         if (s == "--no-repeat-ngram" && i + 1 < argc) a.no_repeat_ngram = std::stoi(argv[++i]);
+        if (s == "--spec" && i + 1 < argc) a.spec = std::stoi(argv[++i]);
         if (s == "--stop" && i + 1 < argc) a.stop_strings.push_back(argv[++i]);
         if (s == "--greedy")               a.greedy = true;
         if (s == "--system" && i + 1 < argc) a.system = argv[++i];
@@ -157,7 +159,12 @@ static void print_usage() {
         "         [--backend auto|cpu|opencl|sycl] [--kv-cache f32|f16|q8_0]\n"
         "         [--repeat-penalty F] [--freq-penalty F] [--presence-penalty F]\n"
         "         [--no-repeat-ngram N] [--stop \"...\"]  (--stop is repeatable)\n"
-        "         Run inference on a prompt.\n\n"
+        "         [--spec N]\n"
+        "         Run inference on a prompt. --spec N turns on speculative decoding: up to\n"
+        "         N tokens guessed from the text so far (prompt-lookup) are verified in ONE\n"
+        "         forward pass, so output that copies/repeats the context (code edits,\n"
+        "         quotes, tool output) decodes faster. Lossless: same text with --greedy,\n"
+        "         same distribution when sampling. Typical N = 4-8. (run and chat only.)\n\n"
         "  batch  --model <file.nfw> [--tok <file.nft>]\n"
         "         (--prompt \"...\" [--prompt \"...\" ...] | --prompts-file <file>)\n"
         "         [--tokens N] [--batch-size N] [--prefill-chunk N] [--ctx N] [--temp F]\n"
@@ -279,6 +286,7 @@ static bool setup_loaded_model(NfModel h, Args const& a) {
         p.frequency_penalty = a.freq_penalty;
         p.presence_penalty = a.presence_penalty;
         p.no_repeat_ngram_size = a.no_repeat_ngram;
+        p.spec_draft_tokens = a.spec;
         if (a.greedy) p.use_sampling = 0;
         NfStatus gs = nf_set_generation_params(h, &p);
         if (gs != NF_OK) {
@@ -374,6 +382,16 @@ static int cmd_run(Args const& a) {
     int ctx = nf_context_length(h);
     std::cout << "\n[" << ctx << " tokens in context, "
         << std::fixed << elapsed << "s]\n";
+
+    if (a.spec > 0) {
+        NfSpecStats ss{};
+        if (nf_get_spec_stats(h, &ss) == NF_OK && ss.passes > 0) {
+            std::cout << "[speculative: " << ss.accepted << "/" << ss.proposed
+                      << " drafted tokens accepted, " << ss.generated << " tokens in "
+                      << ss.passes << " passes = " << std::setprecision(2)
+                      << ((double)ss.generated / ss.passes) << " tok/pass]\n";
+        }
+    }
 
     nf_free_model(h);
     return st == NF_OK ? 0 : 1;
