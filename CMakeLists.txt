@@ -439,8 +439,18 @@ if(NF_BUILD_TESTS)
         add_executable(newvm_probe tests/newvm_probe.cpp)
     endif()
 
-    foreach(tgt
+    set(NF_TEST_TARGETS
         test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer test_kv_cache_quant test_flash_attention test_batch test_speculative test_chat)
+
+    # OpenCL kernel/dispatch numerics (gemm, GEMV, fused attention). Only
+    # built when the OpenCL backend is enabled; reports SKIPPED (exit 77)
+    # instead of failing on machines with no usable OpenCL device.
+    if(NF_USE_OPENCL)
+        add_executable(test_opencl_backend tests/test_opencl_backend.cpp)
+        list(APPEND NF_TEST_TARGETS test_opencl_backend)
+    endif()
+
+    foreach(tgt ${NF_TEST_TARGETS})
         target_include_directories(${tgt} PRIVATE ${NF_INCLUDE_DIRS})
         if(NF_USE_OPENCL)
             target_compile_definitions(${tgt} PRIVATE NF_USE_OPENCL)
@@ -452,6 +462,12 @@ if(NF_BUILD_TESTS)
         add_test(NAME ${tgt} COMMAND ${tgt})
         nf_copy_sycl_runtime_dlls(${tgt})
     endforeach()
+
+    if(NF_USE_OPENCL)
+        set_tests_properties(test_opencl_backend PROPERTIES
+            SKIP_RETURN_CODE 77
+            LABELS "gpu;opencl")
+    endif()
 endif()
 
 # =============================================================================
