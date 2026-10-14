@@ -1,7 +1,7 @@
 // =============================================================================
 // NanoForge — Coding Agent Loop implementation  (agent_loop.cpp)
 // =============================================================================
-#include "../../include/agent/agent_loop.hpp"
+#include "agent_loop.hpp"
 #include <sstream>
 #include <vector>
 #include <cstring>

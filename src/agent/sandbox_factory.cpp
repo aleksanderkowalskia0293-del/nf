@@ -1,13 +1,13 @@
 // =============================================================================
 // NanoForge — Sandbox Factory implementation  (sandbox_factory.cpp)
 // =============================================================================
-#include "../../include/agent/sandbox_factory.hpp"
+#include "sandbox_factory.hpp"
 
 #ifdef NF_AGENT_USE_PODMAN
-#include "../../include/agent/sandbox_podman.hpp"
+#include "sandbox_podman.hpp"
 #endif
 #ifdef NF_AGENT_USE_HYPERV
-#include "../../include/agent/sandbox_hyperv.hpp"
+#include "sandbox_hyperv.hpp"
 #endif
 
 namespace nf {

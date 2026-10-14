@@ -12,7 +12,11 @@
 //
 // Kernel inventory (mirrors ops.hpp's CPU surface — see backend.hpp's
 // dispatch_* methods for what actually wires each of these up):
+//   gemv_t                 — M == 1 decode GEMV for transB weights; 4 rows per
+//                            work-group, float4 loads, 3-deep register
+//                            load pipeline (see GEMV_SOURCE_PLAIN).
 //   gemm                   — tiled + register-blocked (4x4/thread) GEMM,
+//                            triple-buffered local-memory K-loop,
 //                            C = alpha*op(A)*op(B) + beta*C, with optional
 //                            transposed A/B selected via compile-time
 //                            defines (-DTRANSPOSE_A=1 / -DTRANSPOSE_B=1) so
@@ -28,6 +32,10 @@
 //                            the actual dispatch path.
 //   flash_attention        — fused QK^T + online-softmax + weighted-V
 //                            kernel, one work-group per (head, query row);
+//                            Q cached in local memory, softmax state and
+//                            output accumulator in registers, fully masked
+//                            causal KV tiles skipped, next K/V tiles
+//                            prefetched 1-2 tiles ahead;
 //                            avoids materialising the full [T, ctx_len]
 //                            score matrix in global memory the way
 //                            sdp_attention's gemm->softmax->gemm CPU path
@@ -74,14 +82,27 @@ inline std::string decrypt_kernel(const std::array<unsigned char, N>& data) {
 
 // -----------------------------------------------------------------------
 // GEMM — 32x32 output tile per work-group, 8x8 threads, each thread
-// computes a 4x4 register-blocked sub-tile. Local memory tiles are
-// padded ([TS][TS+1]) to avoid local-memory bank conflicts. TRANSPOSE_A /
-// TRANSPOSE_B are set via build options rather than kernel args, so the
-// inner product loop has no per-iteration branch.
+// computes a 4x4 register-blocked sub-tile. TRANSPOSE_A / TRANSPOSE_B are
+// set via build options rather than kernel args, so the inner product loop
+// has no per-iteration branch.
 //
+// TRIPLE-BUFFERED K-loop (GEMM_NBUF, default 3; KernelManager drops to 2
+// when the device has too little local memory):
+//   * `GEMM_NBUF` ring slots of tile_a / tile_b live in local memory.
+//   * While tile t is being multiplied (slot t % NBUF), tile t+NBUF-1 is
+//     already in flight: its global loads are issued into registers BEFORE
+//     the FMAs of tile t and only written into the ring slot AFTER them,
+//     so global latency is hidden behind compute for NBUF-1 tiles.
+//   * One barrier per K-tile instead of two. The slot being refilled is the
+//     one consumed in iteration t-1, which every thread finished before the
+//     previous barrier, so no second barrier is needed.
+//   * Tile loads use a flat thread->element mapping chosen per transpose
+//     variant so consecutive threads read consecutive global addresses
+//     (coalesced), and local stores are bank-conflict free (row stride 33).
 // Semantics match ops::gemm: C = alpha * op(A) * op(B) + beta * C, where
 // op(A) is A^T when TRANSPOSE_A is defined (A stored [K, M], row-major),
 // and likewise op(B) is B^T when TRANSPOSE_B is defined (B stored [N, K]).
+// beta == 0 never reads C (so uninitialised/NaN C is safe).
 // -----------------------------------------------------------------------
 static constexpr char GEMM_SOURCE_PLAIN[] =
     "#ifndef TRANSPOSE_A\n"
@@ -90,63 +111,108 @@ static constexpr char GEMM_SOURCE_PLAIN[] =
     "#ifndef TRANSPOSE_B\n"
     "#define TRANSPOSE_B 0\n"
     "#endif\n"
-    "#define TS 32\n"          // output tile size (both dims)
-    "#define WPT 4\n"          // work per thread, per dim (4x4 register block)
-    "#define RTS (TS / WPT)\n" // threads per work-group dim (8)
+    "#ifndef GEMM_NBUF\n"
+    "#define GEMM_NBUF 3\n"
+    "#endif\n"
+    "#define TS 32\n"
+    "#define WPT 4\n"
+    "#define RTS (TS / WPT)\n"
+    "#define NTHR (RTS * RTS)\n"
+    "#define LPT ((TS * TS) / NTHR)\n"
+    "#define LDS (TS + 1)\n"
+    "#define PD (GEMM_NBUF - 1)\n"
+    "#if TRANSPOSE_A\n"
+    "#define A_R(i) ((i) & (TS - 1))\n"
+    "#define A_C(i) ((i) >> 5)\n"
+    "#else\n"
+    "#define A_R(i) ((i) >> 5)\n"
+    "#define A_C(i) ((i) & (TS - 1))\n"
+    "#endif\n"
+    "#if TRANSPOSE_B\n"
+    "#define B_K(i) ((i) & (TS - 1))\n"
+    "#define B_N(i) ((i) >> 5)\n"
+    "#else\n"
+    "#define B_K(i) ((i) >> 5)\n"
+    "#define B_N(i) ((i) & (TS - 1))\n"
+    "#endif\n"
+    "inline void gemm_load_regs(const int tile_off, const int M, const int N, const int K,\n"
+    "                           const int group_row, const int group_col, const int tid,\n"
+    "                           __global const float* A, __global const float* B,\n"
+    "                           float* ra, float* rb) {\n"
+    "    for (int e = 0; e < LPT; ++e) {\n"
+    "        const int idx = tid + e * NTHR;\n"
+    "        const int gr = group_row + A_R(idx);\n"
+    "        const int ak = tile_off + A_C(idx);\n"
+    "#if TRANSPOSE_A\n"
+    "        ra[e] = (gr < M && ak < K) ? A[ak * M + gr] : 0.0f;\n"
+    "#else\n"
+    "        ra[e] = (gr < M && ak < K) ? A[gr * K + ak] : 0.0f;\n"
+    "#endif\n"
+    "        const int bk = tile_off + B_K(idx);\n"
+    "        const int gc = group_col + B_N(idx);\n"
+    "#if TRANSPOSE_B\n"
+    "        rb[e] = (gc < N && bk < K) ? B[gc * K + bk] : 0.0f;\n"
+    "#else\n"
+    "        rb[e] = (gc < N && bk < K) ? B[bk * N + gc] : 0.0f;\n"
+    "#endif\n"
+    "    }\n"
+    "}\n"
     "__kernel __attribute__((reqd_work_group_size(RTS, RTS, 1))) void gemm(\n"
-    "    const int M,\n"
-    "    const int N,\n"
-    "    const int K,\n"
-    "    const float alpha,\n"
-    "    const float beta,\n"
-    "    __global const float* A,\n"
-    "    __global const float* B,\n"
-    "    __global float* C) {\n"
-    "    __local float tile_a[TS][TS + 1];\n"
-    "    __local float tile_b[TS][TS + 1];\n"
-    "    const int lrow = get_local_id(0);\n"
-    "    const int lcol = get_local_id(1);\n"
+    "    const int M, const int N, const int K,\n"
+    "    const float alpha, const float beta,\n"
+    "    __global const float* A, __global const float* B, __global float* C) {\n"
+    "    __local float tile_a[GEMM_NBUF][TS][LDS];\n"
+    "    __local float tile_b[GEMM_NBUF][TS][LDS];\n"
+    "    const int lcol = get_local_id(0);\n"
+    "    const int lrow = get_local_id(1);\n"
+    "    const int tid = lrow * RTS + lcol;\n"
     "    const int group_row = get_group_id(0) * TS;\n"
     "    const int group_col = get_group_id(1) * TS;\n"
     "    float acc[WPT][WPT];\n"
     "    for (int i = 0; i < WPT; ++i)\n"
     "        for (int j = 0; j < WPT; ++j)\n"
     "            acc[i][j] = 0.0f;\n"
+    "    float ra[LPT];\n"
+    "    float rb[LPT];\n"
     "    const int tiles = (K + TS - 1) / TS;\n"
-    "    for (int t = 0; t < tiles; ++t) {\n"
-    "        const int tile_off = t * TS;\n"
-    "        for (int i = 0; i < WPT; ++i) {\n"
-    "            const int dst_row = lrow + i * RTS;\n"
-    "            for (int j = 0; j < WPT; ++j) {\n"
-    "                const int dst_col = lcol + j * RTS;\n"
-    "                const int g_row = group_row + dst_row;\n"
-    "                const int a_k = tile_off + dst_col;\n"
-    "#if TRANSPOSE_A\n"
-    "                tile_a[dst_row][dst_col] = (g_row < M && a_k < K) ? A[a_k * M + g_row] : 0.0f;\n"
-    "#else\n"
-    "                tile_a[dst_row][dst_col] = (g_row < M && a_k < K) ? A[g_row * K + a_k] : 0.0f;\n"
-    "#endif\n"
-    "                const int g_col = group_col + dst_col;\n"
-    "                const int b_k = tile_off + dst_row;\n"
-    "#if TRANSPOSE_B\n"
-    "                tile_b[dst_row][dst_col] = (g_col < N && b_k < K) ? B[g_col * K + b_k] : 0.0f;\n"
-    "#else\n"
-    "                tile_b[dst_row][dst_col] = (g_col < N && b_k < K) ? B[b_k * N + g_col] : 0.0f;\n"
-    "#endif\n"
+    "    for (int p = 0; p < PD; ++p) {\n"
+    "        if (p < tiles) {\n"
+    "            gemm_load_regs(p * TS, M, N, K, group_row, group_col, tid, A, B, ra, rb);\n"
+    "            for (int e = 0; e < LPT; ++e) {\n"
+    "                const int idx = tid + e * NTHR;\n"
+    "                tile_a[p][A_R(idx)][A_C(idx)] = ra[e];\n"
+    "                tile_b[p][B_K(idx)][B_N(idx)] = rb[e];\n"
     "            }\n"
     "        }\n"
-    "        barrier(CLK_LOCAL_MEM_FENCE);\n"
+    "    }\n"
+    "    barrier(CLK_LOCAL_MEM_FENCE);\n"
+    "    int cur = 0;\n"
+    "    int nxt = PD;\n"
+    "    for (int t = 0; t < tiles; ++t) {\n"
+    "        const int tile_off = t * TS;\n"
+    "        const bool have_next = (t + PD) < tiles;\n"
+    "        if (have_next)\n"
+    "            gemm_load_regs((t + PD) * TS, M, N, K, group_row, group_col, tid, A, B, ra, rb);\n"
     "        const int limit = min(TS, K - tile_off);\n"
     "        for (int kk = 0; kk < limit; ++kk) {\n"
     "            float a_reg[WPT];\n"
     "            float b_reg[WPT];\n"
-    "            for (int i = 0; i < WPT; ++i) a_reg[i] = tile_a[lrow + i * RTS][kk];\n"
-    "            for (int j = 0; j < WPT; ++j) b_reg[j] = tile_b[kk][lcol + j * RTS];\n"
+    "            for (int i = 0; i < WPT; ++i) a_reg[i] = tile_a[cur][lrow + i * RTS][kk];\n"
+    "            for (int j = 0; j < WPT; ++j) b_reg[j] = tile_b[cur][kk][lcol + j * RTS];\n"
     "            for (int i = 0; i < WPT; ++i)\n"
     "                for (int j = 0; j < WPT; ++j)\n"
     "                    acc[i][j] += a_reg[i] * b_reg[j];\n"
     "        }\n"
+    "        if (have_next) {\n"
+    "            for (int e = 0; e < LPT; ++e) {\n"
+    "                const int idx = tid + e * NTHR;\n"
+    "                tile_a[nxt][A_R(idx)][A_C(idx)] = ra[e];\n"
+    "                tile_b[nxt][B_K(idx)][B_N(idx)] = rb[e];\n"
+    "            }\n"
+    "        }\n"
     "        barrier(CLK_LOCAL_MEM_FENCE);\n"
+    "        cur = (cur + 1 == GEMM_NBUF) ? 0 : cur + 1;\n"
+    "        nxt = (nxt + 1 == GEMM_NBUF) ? 0 : nxt + 1;\n"
     "    }\n"
     "    for (int i = 0; i < WPT; ++i) {\n"
     "        const int row = group_row + lrow + i * RTS;\n"
@@ -155,7 +221,7 @@ static constexpr char GEMM_SOURCE_PLAIN[] =
     "            const int col = group_col + lcol + j * RTS;\n"
     "            if (col >= N) continue;\n"
     "            const int idx = row * N + col;\n"
-    "            C[idx] = alpha * acc[i][j] + beta * C[idx];\n"
+    "            C[idx] = (beta == 0.0f) ? alpha * acc[i][j] : alpha * acc[i][j] + beta * C[idx];\n"
     "        }\n"
     "    }\n"
     "}\n";
@@ -280,95 +346,85 @@ static constexpr char ATTENTION_SOURCE_PLAIN[] =
 static constexpr char FLASH_ATTENTION_SOURCE_PLAIN[] =
     "#define KV_TILE 64\n"
     "#define MAX_DH 256\n"
+    "#define DH_PER_THR (MAX_DH / KV_TILE)\n"
     "__kernel __attribute__((reqd_work_group_size(KV_TILE, 1, 1))) void flash_attention(\n"
-    "    const int n_h,\n"
-    "    const int T,\n"
-    "    const int ctx_len,\n"
-    "    const int d_h,\n"
-    "    const float scale,\n"
-    "    const int causal,\n"
-    "    __global const float* Q,\n"
-    "    __global const float* K,\n"
-    "    __global const float* V,\n"
+    "    const int n_h, const int T, const int ctx_len, const int d_h,\n"
+    "    const float scale, const int causal,\n"
+    "    __global const float* Q, __global const float* K, __global const float* V,\n"
     "    __global float* out) {\n"
     "    const int h  = get_group_id(0);\n"
     "    const int qi = get_group_id(1);\n"
     "    const int lid = get_local_id(0);\n"
     "    if (h >= n_h || qi >= T) return;\n"
+    "    __local float q_s[MAX_DH];\n"
     "    __local float scores_tile[KV_TILE];\n"
-    "    __local float red_buf[KV_TILE];\n"
-    "    __local float run_max;\n"
-    "    __local float run_sum;\n"
-    "    __local float acc_out[MAX_DH];\n"
     "    const int qbase = h * T * d_h + qi * d_h;\n"
     "    const int kvbase = h * ctx_len * d_h;\n"
-    "    for (int d = lid; d < d_h; d += KV_TILE) acc_out[d] = 0.0f;\n"
-    "    if (lid == 0) { run_max = -INFINITY; run_sum = 0.0f; }\n"
+    "    for (int d = lid; d < d_h; d += KV_TILE) q_s[d] = Q[qbase + d];\n"
+    "    int last_k = ctx_len - 1;\n"
+    "    if (causal) last_k = min(last_k, qi + ctx_len - T);\n"
+    "    const int n_tiles = (last_k < 0) ? 0 : (last_k / KV_TILE + 1);\n"
+    "    if (n_tiles > 1 && kvbase + (KV_TILE + lid) * d_h + d_h <= (h + 1) * ctx_len * d_h)\n"
+    "        prefetch(&K[kvbase + (KV_TILE + lid) * d_h], d_h);\n"
     "    barrier(CLK_LOCAL_MEM_FENCE);\n"
-    "    const int n_tiles = (ctx_len + KV_TILE - 1) / KV_TILE;\n"
+    "    float acc[DH_PER_THR];\n"
+    "    for (int e = 0; e < DH_PER_THR; ++e) acc[e] = 0.0f;\n"
+    "    float run_max = -INFINITY;\n"
+    "    float run_sum = 0.0f;\n"
     "    for (int t = 0; t < n_tiles; ++t) {\n"
     "        const int kv_off = t * KV_TILE;\n"
     "        const int ki = kv_off + lid;\n"
+    "        if (t + 2 < n_tiles) {\n"
+    "            const int pk = kv_off + 2 * KV_TILE + lid;\n"
+    "            if (pk < ctx_len) prefetch(&K[kvbase + pk * d_h], d_h);\n"
+    "        }\n"
+    "        if (t + 1 < n_tiles) {\n"
+    "            const int pv = kv_off + KV_TILE + lid;\n"
+    "            if (pv < ctx_len) prefetch(&V[kvbase + pv * d_h], d_h);\n"
+    "        }\n"
     "        float score = -INFINITY;\n"
-    "        if (ki < ctx_len) {\n"
-    "            const bool masked = causal && (ki > qi + ctx_len - T);\n"
-    "            if (!masked) {\n"
-    "                float acc = 0.0f;\n"
-    "                const int kval = kvbase + ki * d_h;\n"
-    "                int d = 0;\n"
-    "                for (; d + 3 < d_h; d += 4) {\n"
-    "                    const float4 qv = vload4(0, &Q[qbase + d]);\n"
-    "                    const float4 kvv = vload4(0, &K[kval + d]);\n"
-    "                    acc += dot(qv, kvv);\n"
-    "                }\n"
-    "                for (; d < d_h; ++d) acc += Q[qbase + d] * K[kval + d];\n"
-    "                score = acc * scale;\n"
-    "            }\n"
+    "        if (ki <= last_k) {\n"
+    "            float s = 0.0f;\n"
+    "            const int kval = kvbase + ki * d_h;\n"
+    "            int d = 0;\n"
+    "            for (; d + 3 < d_h; d += 4)\n"
+    "                s += dot(vload4(0, &q_s[d]), vload4(0, &K[kval + d]));\n"
+    "            for (; d < d_h; ++d) s += q_s[d] * K[kval + d];\n"
+    "            score = s * scale;\n"
     "        }\n"
     "        scores_tile[lid] = score;\n"
     "        barrier(CLK_LOCAL_MEM_FENCE);\n"
-    "        red_buf[lid] = score;\n"
+    "        float tile_max = -INFINITY;\n"
+    "        for (int j = 0; j < KV_TILE; ++j) tile_max = fmax(tile_max, scores_tile[j]);\n"
+    "        const float new_max = fmax(run_max, tile_max);\n"
+    "        const float corr = (run_max == -INFINITY) ? 0.0f : exp(run_max - new_max);\n"
+    "        const float p = (score == -INFINITY) ? 0.0f : exp(score - new_max);\n"
     "        barrier(CLK_LOCAL_MEM_FENCE);\n"
-    "        for (int stride = KV_TILE / 2; stride > 0; stride >>= 1) {\n"
-    "            if (lid < stride) {\n"
-    "                float other = red_buf[lid + stride];\n"
-    "                if (other > red_buf[lid]) red_buf[lid] = other;\n"
+    "        scores_tile[lid] = p;\n"
+    "        barrier(CLK_LOCAL_MEM_FENCE);\n"
+    "        float tile_sum = 0.0f;\n"
+    "        for (int j = 0; j < KV_TILE; ++j) tile_sum += scores_tile[j];\n"
+    "        const int jn = min(KV_TILE, ctx_len - kv_off);\n"
+    "        float pv[DH_PER_THR];\n"
+    "        for (int e = 0; e < DH_PER_THR; ++e) pv[e] = 0.0f;\n"
+    "        for (int j = 0; j < jn; ++j) {\n"
+    "            const float pj = scores_tile[j];\n"
+    "            __global const float* vrow = &V[kvbase + (kv_off + j) * d_h];\n"
+    "            #pragma unroll\n"
+    "            for (int e = 0; e < DH_PER_THR; ++e) {\n"
+    "                const int d = lid + e * KV_TILE;\n"
+    "                if (d < d_h) pv[e] += pj * vrow[d];\n"
     "            }\n"
-    "            barrier(CLK_LOCAL_MEM_FENCE);\n"
     "        }\n"
-    "        const float tile_max = red_buf[0];\n"
-    "        barrier(CLK_LOCAL_MEM_FENCE);\n"
-    "        const float new_max = max(run_max, tile_max);\n"
-    "        const float correction = (run_max == -INFINITY) ? 0.0f : exp(run_max - new_max);\n"
-    "        float p = (scores_tile[lid] == -INFINITY) ? 0.0f : exp(scores_tile[lid] - new_max);\n"
-    "        red_buf[lid] = p;\n"
-    "        barrier(CLK_LOCAL_MEM_FENCE);\n"
-    "        for (int stride = KV_TILE / 2; stride > 0; stride >>= 1) {\n"
-    "            if (lid < stride) red_buf[lid] += red_buf[lid + stride];\n"
-    "            barrier(CLK_LOCAL_MEM_FENCE);\n"
-    "        }\n"
-    "        const float tile_sum = red_buf[0];\n"
-    "        barrier(CLK_LOCAL_MEM_FENCE);\n"
-    "        for (int d = lid; d < d_h; d += KV_TILE) {\n"
-    "            float pv = 0.0f;\n"
-    "            for (int j = 0; j < KV_TILE; ++j) {\n"
-    "                const int kj = kv_off + j;\n"
-    "                if (kj >= ctx_len) break;\n"
-    "                const float pj = (scores_tile[j] == -INFINITY) ? 0.0f : exp(scores_tile[j] - new_max);\n"
-    "                pv += pj * V[kvbase + kj * d_h + d];\n"
-    "            }\n"
-    "            acc_out[d] = acc_out[d] * correction + pv;\n"
-    "        }\n"
-    "        barrier(CLK_LOCAL_MEM_FENCE);\n"
-    "        if (lid == 0) {\n"
-    "            run_sum = run_sum * correction + tile_sum;\n"
-    "            run_max = new_max;\n"
-    "        }\n"
+    "        for (int e = 0; e < DH_PER_THR; ++e) acc[e] = acc[e] * corr + pv[e];\n"
+    "        run_sum = run_sum * corr + tile_sum;\n"
+    "        run_max = new_max;\n"
     "        barrier(CLK_LOCAL_MEM_FENCE);\n"
     "    }\n"
     "    const float inv_sum = 1.0f / (run_sum + 1e-9f);\n"
-    "    for (int d = lid; d < d_h; d += KV_TILE) {\n"
-    "        out[qbase + d] = acc_out[d] * inv_sum;\n"
+    "    for (int e = 0; e < DH_PER_THR; ++e) {\n"
+    "        const int d = lid + e * KV_TILE;\n"
+    "        if (d < d_h) out[qbase + d] = acc[e] * inv_sum;\n"
     "    }\n"
     "}\n";
 
@@ -444,7 +500,75 @@ static constexpr char ADD_INPLACE_SOURCE_PLAIN[] =
     "    dst[i] += src[i];\n"
     "}\n";
 
+// -----------------------------------------------------------------------
+// gemv_t — decode-shape (M == 1) matrix-vector product with the weight
+// matrix in model layout (B stored [N, K], i.e. transB):
+//     y[n] = alpha * dot(x, W[n, :]) + beta * y[n]
+// The tiled gemm kernel wastes 31/32 of every output tile when M == 1, and
+// decode is memory-bound anyway, so this kernel is built around keeping
+// loads in flight: one 64-thread work-group owns GV_ROWS (4) output rows,
+// x is loaded once per float4 and reused for all 4 rows, and each thread
+// issues GV_DEPTH (3) float4 load groups back-to-back into registers
+// BEFORE consuming any of them (triple-buffered in registers), so three
+// memory transactions per row are always outstanding.
+// -----------------------------------------------------------------------
+static constexpr char GEMV_SOURCE_PLAIN[] =
+    "#define GV_WG 64\n"
+    "#define GV_ROWS 4\n"
+    "#define GV_DEPTH 3\n"
+    "__kernel __attribute__((reqd_work_group_size(GV_WG, 1, 1))) void gemv_t(\n"
+    "    const int N, const int K, const float alpha, const float beta,\n"
+    "    __global const float* x, __global const float* W, __global float* y) {\n"
+    "    __local float red[GV_ROWS][GV_WG];\n"
+    "    const int lid = get_local_id(0);\n"
+    "    const int n0 = get_group_id(0) * GV_ROWS;\n"
+    "    size_t rbase[GV_ROWS];\n"
+    "    float acc[GV_ROWS];\n"
+    "    for (int r = 0; r < GV_ROWS; ++r) {\n"
+    "        rbase[r] = (size_t)min(n0 + r, N - 1) * (size_t)K;\n"
+    "        acc[r] = 0.0f;\n"
+    "    }\n"
+    "    const int n4 = K >> 2;\n"
+    "    for (int bi = lid; bi < n4; bi += GV_DEPTH * GV_WG) {\n"
+    "        float4 xv[GV_DEPTH];\n"
+    "        float4 wv[GV_DEPTH][GV_ROWS];\n"
+    "        #pragma unroll\n"
+    "        for (int s = 0; s < GV_DEPTH; ++s) {\n"
+    "            const int i = bi + s * GV_WG;\n"
+    "            if (i < n4) {\n"
+    "                xv[s] = vload4(0, x + 4 * i);\n"
+    "                #pragma unroll\n"
+    "                for (int r = 0; r < GV_ROWS; ++r) wv[s][r] = vload4(0, W + rbase[r] + 4 * i);\n"
+    "            } else {\n"
+    "                xv[s] = (float4)(0.0f);\n"
+    "                #pragma unroll\n"
+    "                for (int r = 0; r < GV_ROWS; ++r) wv[s][r] = (float4)(0.0f);\n"
+    "            }\n"
+    "        }\n"
+    "        #pragma unroll\n"
+    "        for (int s = 0; s < GV_DEPTH; ++s)\n"
+    "            #pragma unroll\n"
+    "            for (int r = 0; r < GV_ROWS; ++r) acc[r] += dot(wv[s][r], xv[s]);\n"
+    "    }\n"
+    "    for (int k = (n4 << 2) + lid; k < K; k += GV_WG) {\n"
+    "        const float xk = x[k];\n"
+    "        for (int r = 0; r < GV_ROWS; ++r) acc[r] += xk * W[rbase[r] + k];\n"
+    "    }\n"
+    "    for (int r = 0; r < GV_ROWS; ++r) red[r][lid] = acc[r];\n"
+    "    barrier(CLK_LOCAL_MEM_FENCE);\n"
+    "    for (int stride = GV_WG / 2; stride > 0; stride >>= 1) {\n"
+    "        if (lid < stride)\n"
+    "            for (int r = 0; r < GV_ROWS; ++r) red[r][lid] += red[r][lid + stride];\n"
+    "        barrier(CLK_LOCAL_MEM_FENCE);\n"
+    "    }\n"
+    "    if (lid < GV_ROWS) {\n"
+    "        const int n = n0 + lid;\n"
+    "        if (n < N) y[n] = (beta == 0.0f) ? alpha * red[lid][0] : alpha * red[lid][0] + beta * y[n];\n"
+    "    }\n"
+    "}\n";
+
 static const auto GEMM_SOURCE_ENC             = xor_encrypt(GEMM_SOURCE_PLAIN);
+static const auto GEMV_SOURCE_ENC             = xor_encrypt(GEMV_SOURCE_PLAIN);
 static const auto SOFTMAX_SOURCE_ENC          = xor_encrypt(SOFTMAX_SOURCE_PLAIN);
 static const auto ATTENTION_SOURCE_ENC        = xor_encrypt(ATTENTION_SOURCE_PLAIN);
 static const auto FLASH_ATTENTION_SOURCE_ENC  = xor_encrypt(FLASH_ATTENTION_SOURCE_PLAIN);
@@ -454,6 +578,10 @@ static const auto ADD_INPLACE_SOURCE_ENC      = xor_encrypt(ADD_INPLACE_SOURCE_P
 
 inline std::string gemm_kernel_source() {
     return decrypt_kernel(GEMM_SOURCE_ENC);
+}
+
+inline std::string gemv_kernel_source() {
+    return decrypt_kernel(GEMV_SOURCE_ENC);
 }
 
 inline std::string softmax_kernel_source() {
@@ -482,6 +610,8 @@ inline std::string add_inplace_kernel_source() {
 
 inline std::string combined_kernel_source() {
     return gemm_kernel_source()
+        + "\n"
+        + gemv_kernel_source()
         + "\n"
         + softmax_kernel_source()
         + "\n"

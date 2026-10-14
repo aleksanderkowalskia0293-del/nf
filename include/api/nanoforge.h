@@ -76,7 +76,18 @@ typedef struct NfModelParams {
     float   frequency_penalty;    // 0.0 = off (default).
     float   presence_penalty;     // 0.0 = off (default).
     int32_t no_repeat_ngram_size; // 0 = off (default).
-    int32_t _reserved[11];
+    // ---- Speculative decoding (carved out of _reserved; struct size and all
+    // earlier offsets unchanged, zero-init = off). Lossless decode speedup:
+    // up to spec_draft_tokens tokens guessed from the context itself (the
+    // longest suffix n-gram that occurred earlier is assumed to repeat) are
+    // verified in ONE forward pass. See GenerationConfig for full semantics.
+    // Applies to nf_generate_text / nf_generate_ids; nf_generate_batch ignores
+    // it. Ignored when a GPU backend is active. Read results with
+    // nf_get_spec_stats().
+    int32_t spec_draft_tokens;    // 0 = off (default). Typical 4-8.
+    int32_t spec_ngram_max;       // longest suffix n-gram to match; <= 0 -> 3
+    int32_t spec_ngram_min;       // shortest suffix n-gram to match; <= 0 -> 2
+    int32_t _reserved[8];
 } NfModelParams;
 
 // ---------------------------------------------------------------------------
@@ -201,6 +212,82 @@ NF_API NfStatus nf_get_logits(NfModel        model,
                                 float*         out_logits);
 
 // ---------------------------------------------------------------------------
+// Batched inference
+//
+// Generate for MANY prompts in one call. The prompts are decoded TOGETHER:
+// each step feeds one token per running sequence through the model as a
+// single batch, so the model weights (the dominant memory traffic of
+// autoregressive decoding) are read once per step for ALL sequences instead of
+// once per sequence. Throughput therefore scales with batch size until
+// compute, rather than memory bandwidth, becomes the limit.
+//
+// Continuous batching: at most `max_batch_size` items run at once; the rest
+// wait and are started as soon as a running item finishes. Items may have
+// different prompt lengths and different max_tokens.
+//
+// Each item has its own private KV cache sized to its own prompt+max_tokens,
+// so this call does NOT read, modify or reset the model's built-in
+// conversation (nf_context_length / nf_reset_context are unaffected), and
+// memory use is proportional to the lengths actually requested.
+//
+// Sampling parameters (temperature, top_p, top_k, repetition controls,
+// use_sampling) and stop strings are taken from the model, exactly as for
+// nf_generate_text. Each item draws from its OWN random stream, seeded from
+// nf_set_seed(), so results are reproducible and do not depend on
+// max_batch_size or on which other items are in the batch.
+// ---------------------------------------------------------------------------
+typedef struct NfBatchItem {
+    // ---- Inputs ----------------------------------------------------------
+    // Provide EITHER prompt_ids/n_prompt OR prompt (text). If prompt_ids is
+    // non-NULL it wins. Text prompts need a tokenizer and are encoded with a
+    // BOS token, exactly like nf_generate_text.
+    const char*    prompt;
+    const int32_t* prompt_ids;
+    int32_t        n_prompt;        // length of prompt_ids
+    int32_t        max_tokens;      // max new tokens for this item (0 = model default)
+
+    // ---- Output buffers (caller-allocated; either may be NULL) ----------
+    int32_t*       out_ids;         // receives prompt ids followed by generated ids
+    int32_t        out_ids_cap;     // capacity of out_ids, in elements
+    char*          out_text;        // receives the decoded text (NUL-terminated, truncated to fit)
+    int32_t        out_text_cap;    // capacity of out_text, in bytes
+
+    // ---- Results (written by nf_generate_batch) -------------------------
+    int32_t        out_len;         // ids actually written to out_ids (<= out_ids_cap)
+    int32_t        n_total;         // prompt + generated tokens (may exceed out_ids_cap)
+    int32_t        n_generated;     // tokens generated
+    int32_t        hit_eos;         // 1 if generation ended on the EOS token
+    NfStatus       status;          // per-item status; NF_OK if this item ran
+    int32_t        _reserved[7];
+} NfBatchItem;
+
+// Per-token streaming callback for batches. `item_index` is the index into the
+// items array. Return 1 to continue, 0 to stop THAT item only (others keep
+// running). Invoked from the calling thread, serialised.
+typedef int (*NfBatchTokenCallback)(void* user_data,
+                                     int32_t item_index,
+                                     int32_t token_id,
+                                     const char* token_str);
+
+// Run all items. Returns NF_OK if the batch was executed — individual items can
+// still have a non-OK `status` (e.g. NF_ERR_CTX_FULL when a prompt is longer
+// than the context window; such items are skipped, the rest are unaffected).
+// Returns an error code (and runs nothing) only for invalid top-level
+// arguments or an uninitialised model.
+//   max_batch_size : items run concurrently. <= 0 selects the default (8).
+//   prefill_chunk  : max prompt tokens of one item processed per step, so a
+//                    long prompt cannot stall the decoding of the others.
+//                    0 selects the default (512); < 0 disables chunking.
+//   callback       : optional, may be NULL.
+NF_API NfStatus nf_generate_batch(NfModel              model,
+                                    NfBatchItem*         items,
+                                    int32_t              n_items,
+                                    int32_t              max_batch_size,
+                                    int32_t              prefill_chunk,
+                                    NfBatchTokenCallback callback,
+                                    void*                user_data);
+
+// ---------------------------------------------------------------------------
 // Context management
 // ---------------------------------------------------------------------------
 
@@ -291,6 +378,25 @@ NF_API NfStatus nf_set_stop_strings(NfModel            model,
 
 // Set RNG seed for sampling reproducibility.
 NF_API NfStatus nf_set_seed(NfModel model, uint32_t seed);
+
+// ---------------------------------------------------------------------------
+// Speculative-decoding statistics for the MOST RECENT nf_generate_text /
+// nf_generate_ids call.
+//   passes    : decode forward passes executed   (0 if speculation was off)
+//   proposed  : draft tokens sent for verification (0 if off)
+//   accepted  : draft tokens the model agreed with (0 if off)
+//   generated : tokens generated (always set)
+// generated / passes = average tokens per pass (1.0 = no speedup);
+// accepted / proposed = draft acceptance rate.
+// ---------------------------------------------------------------------------
+typedef struct NfSpecStats {
+    int32_t passes;
+    int32_t proposed;
+    int32_t accepted;
+    int32_t generated;
+} NfSpecStats;
+
+NF_API NfStatus nf_get_spec_stats(NfModel model, NfSpecStats* out);
 
 #ifdef __cplusplus
 } // extern "C"

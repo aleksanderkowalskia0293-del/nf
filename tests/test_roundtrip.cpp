@@ -7,7 +7,7 @@
 //
 // Usage:
 //   test_roundtrip.exe <tokenizer.nft> ["text to test"]
-#include "model/tokenizer.hpp"
+#include "tokenizer.hpp"
 #include <cstdio>
 #include <string>
 

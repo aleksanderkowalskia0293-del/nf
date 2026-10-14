@@ -1,11 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-if(MSVC)
-    string(REPLACE "/Ob2" "/Ob3" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
-    string(REPLACE "/Ob2" "/Ob3" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
-endif()
-
-project(NanoForge VERSION 1.1.2 LANGUAGES CXX)
+project(NanoForge VERSION 1.2.0 LANGUAGES CXX)
 
 # =============================================================================
 # C++ standard
@@ -86,7 +81,7 @@ if(MSVC)
     # AVX2 support (anything older than ~2013 Intel Haswell / AMD Excavator).
     # If you need to support pre-AVX2 CPUs, build a second binary with
     # /arch:AVX (or no /arch flag) and ship both, selecting at install time.
-    add_compile_options(/W3 /openmp) # /fp:fast
+    add_compile_options(/W3) # /fp:fast   (no /openmp: nothing in the code uses OpenMP; threading is the built-in pool)
     add_compile_definitions(_USE_MATH_DEFINES)
     if(NOT NF_USE_ONEMKL)
         if(NF_TARGET_ARCH STREQUAL "AVX2")
@@ -106,8 +101,13 @@ if(MSVC)
         endif()
     endif()
 
-    # /O2 tylko w Release (żeby nie gryźć się z /RTC1)
     add_compile_options($<$<CONFIG:Release>:/O2>)
+    
+    if(MSVC)
+        string(REPLACE "/Ob2" "/Ob3" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+        string(REPLACE "/Ob2" "/Ob3" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
+    endif()
+
     add_compile_options($<$<CONFIG:Release>:/Ob3>)      # aggressive inlining
     add_compile_options($<$<CONFIG:Release>:/GL>)       # whole-program optimisation
     add_link_options($<$<CONFIG:Release>:/LTCG>)        # link-time code generation
@@ -147,27 +147,18 @@ else()
     # or AVX1 for portable binaries, or set -march=native manually via
     # CMAKE_CXX_FLAGS if you know build and run machines always match.
 
+    # (A link-only -flto did nothing without -flto at compile time; LTO is now
+    # enabled properly per target via NF_ENABLE_LTO at the end of this file.)
     if(APPLE)
-        add_link_options($<$<CONFIG:Release>:-flto>)
         add_link_options($<$<CONFIG:Release>:-Wl,-dead_strip>)
     else()
-        add_link_options($<$<CONFIG:Release>:-flto>)
         add_link_options($<$<CONFIG:Release>:-Wl,--gc-sections>)
     endif()
-
-    find_package(OpenMP QUIET)
-    if(OpenMP_CXX_FOUND)
-        link_libraries(OpenMP::OpenMP_CXX)
-    endif()
+    # OpenMP intentionally NOT linked: no #pragma omp anywhere, it only added a
+    # second (spin-waiting) thread runtime next to the built-in pool.
 endif()
 
 
-if(NF_ENABLE_LTO AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
-    cmake_policy(SET CMP0069 NEW)
-    foreach(tgt nanoforge nanoforge_static nf_cli)
-        set_property(TARGET ${tgt} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
-    endforeach()
-endif()
 
 # =============================================================================
 # Optional backends
@@ -268,6 +259,7 @@ set(NF_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/model
     ${CMAKE_CURRENT_SOURCE_DIR}/include/backend
     ${CMAKE_CURRENT_SOURCE_DIR}/include/api
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/agent
 )
 
 # =============================================================================
@@ -358,6 +350,7 @@ add_library(nanoforge_agent STATIC
 )
 target_include_directories(nanoforge_agent PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/agent
 )
 target_link_libraries(nanoforge_agent PRIVATE Threads::Threads)
 
@@ -420,6 +413,10 @@ if(NF_BUILD_TESTS)
     add_executable(test_gpt2_pretokenizer tests/test_gpt2_pretokenizer.cpp)
     add_executable(test_kv_cache_quant tests/test_kv_cache_quant.cpp)
     add_executable(test_flash_attention tests/test_flash_attention.cpp)
+    add_executable(test_batch tests/test_batch.cpp)
+    add_executable(test_speculative tests/test_speculative.cpp)
+    add_executable(test_chat tests/test_chat.cpp)
+    add_executable(test_fast_paths tests/test_fast_paths.cpp)
     if(NF_AGENT_USE_HYPERV)
         add_executable(hcs_probe tests/hcs_probe.cpp)
         # newvm_probe supersedes hcs_probe's approach: it exercises the
@@ -436,8 +433,18 @@ if(NF_BUILD_TESTS)
         add_executable(newvm_probe tests/newvm_probe.cpp)
     endif()
 
-    foreach(tgt
-        test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer test_kv_cache_quant test_flash_attention)
+    set(NF_TEST_TARGETS
+        test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer test_kv_cache_quant test_flash_attention test_batch test_speculative test_chat test_fast_paths)
+
+    # OpenCL kernel/dispatch numerics (gemm, GEMV, fused attention). Only
+    # built when the OpenCL backend is enabled; reports SKIPPED (exit 77)
+    # instead of failing on machines with no usable OpenCL device.
+    if(NF_USE_OPENCL)
+        add_executable(test_opencl_backend tests/test_opencl_backend.cpp)
+        list(APPEND NF_TEST_TARGETS test_opencl_backend)
+    endif()
+
+    foreach(tgt ${NF_TEST_TARGETS})
         target_include_directories(${tgt} PRIVATE ${NF_INCLUDE_DIRS})
         if(NF_USE_OPENCL)
             target_compile_definitions(${tgt} PRIVATE NF_USE_OPENCL)
@@ -449,6 +456,12 @@ if(NF_BUILD_TESTS)
         add_test(NAME ${tgt} COMMAND ${tgt})
         nf_copy_sycl_runtime_dlls(${tgt})
     endforeach()
+
+    if(NF_USE_OPENCL)
+        set_tests_properties(test_opencl_backend PROPERTIES
+            SKIP_RETURN_CODE 77
+            LABELS "gpu;opencl")
+    endif()
 endif()
 
 # =============================================================================
@@ -476,3 +489,16 @@ message(STATUS "  Build tools    : ${NF_BUILD_TOOLS}")
 message(STATUS "  Agent (Podman) : ${NF_AGENT_USE_PODMAN}")
 message(STATUS "  Agent (Hyper-V): ${NF_AGENT_USE_HYPERV}")
 message(STATUS "======================================")
+
+# =============================================================================
+# Optional LTO — must run AFTER the targets exist (it used to run before them,
+# which made NF_ENABLE_LTO=ON fail at configure time).
+# =============================================================================
+if(NF_ENABLE_LTO AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    cmake_policy(SET CMP0069 NEW)
+    foreach(tgt nanoforge nanoforge_static nf_cli)
+        if(TARGET ${tgt})
+            set_property(TARGET ${tgt} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+        endif()
+    endforeach()
+endif()

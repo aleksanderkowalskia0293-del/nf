@@ -72,7 +72,7 @@
 // newvm_probe.exe there before assuming Copy-VMFile's Guest direction is
 // still unavailable; it may differ by version.
 // =============================================================================
-#include "../../include/agent/sandbox.hpp"
+#include "sandbox.hpp"
 #include <string>
 
 namespace nf {

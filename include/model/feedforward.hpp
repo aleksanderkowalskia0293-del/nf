@@ -56,8 +56,7 @@ public:
             // gate path for SwiGLU — silu_inplace/multiply_inplace have no
             // IBackend equivalent, always CPU.
             Tensor g = compute::linear(x, *Wg);
-            ops::silu_inplace(g);        // sigmoid-gated linear unit
-            ops::multiply_inplace(h, g); // element-wise gate
+            compute::silu_mul_inplace(h, g);   // h *= silu(g): one fused pass / dispatch
         } else {
             // Standard activation. Only GELU has an IBackend method;
             // SiLU/ReLU stay CPU regardless of active backend.

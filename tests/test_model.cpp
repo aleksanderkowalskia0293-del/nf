@@ -2,8 +2,8 @@
 // NanoForge Tests — TransformerModel forward pass
 // Tests shape correctness, KV-cache consistency, and generation loop.
 // =============================================================================
-#include "../../include/model/transformer.hpp"
-#include "../../include/model/tokenizer.hpp"
+#include "transformer.hpp"
+#include "tokenizer.hpp"
 #include <iostream>
 #include <cmath>
 #include <cassert>

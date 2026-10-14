@@ -1,7 +1,7 @@
 // =============================================================================
 // NanoForge Tests — Tensor core
 // =============================================================================
-#include "../../include/model/tensor.hpp"
+#include "tensor.hpp"
 #include <iostream>
 #include <cassert>
 #include <cmath>

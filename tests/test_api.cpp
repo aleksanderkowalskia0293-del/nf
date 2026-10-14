@@ -5,8 +5,8 @@
 #ifndef NF_BUILD_DLL
 #  define NF_BUILD_DLL
 #endif
-#include "../../include/api/nanoforge.h"
-#include "../../include/model/tokenizer.hpp"
+#include "nanoforge.h"
+#include "tokenizer.hpp"
 #include <iostream>
 #include <cstring>
 #include <cmath>
@@ -337,10 +337,12 @@ void test_set_stop_strings_truncates_text() {
     nf_set_seed(h2, 5);
 
     char baseline[1024] = {0};
-    CHECK_STATUS(nf_generate_text(h2, "A", baseline, sizeof(baseline), 30, nullptr, nullptr));
+    CHECK_STATUS(nf_generate_text(h2, "Hello", baseline, sizeof(baseline), 30, nullptr, nullptr));
     std::string baseline_str(baseline);
 
-    if (baseline_str.size() < 2) {
+    // The returned text includes the 1-char prompt "Hello"; stop strings are matched
+    // against GENERATED text only, so require >= 2 generated characters.
+    if (baseline_str.size() < 7) {
         std::cout << "  (baseline text too short to test stop-string truncation)\n";
         nf_free_model(h1); nf_free_model(h2);
         return;
@@ -352,7 +354,7 @@ void test_set_stop_strings_truncates_text() {
     nf_set_seed(h2, 5); // reset RNG so the run is directly comparable
 
     char stopped[1024] = {0};
-    CHECK_STATUS(nf_generate_text(h2, "A", stopped, sizeof(stopped), 30, nullptr, nullptr));
+    CHECK_STATUS(nf_generate_text(h2, "Hello", stopped, sizeof(stopped), 30, nullptr, nullptr));
     std::string stopped_str(stopped);
 
     CHECK(stopped_str.find(stop) == std::string::npos);
@@ -363,7 +365,7 @@ void test_set_stop_strings_truncates_text() {
     CHECK_STATUS(nf_set_stop_strings(h2, nullptr, 0));
     nf_set_seed(h2, 5);
     char cleared[1024] = {0};
-    CHECK_STATUS(nf_generate_text(h2, "A", cleared, sizeof(cleared), 30, nullptr, nullptr));
+    CHECK_STATUS(nf_generate_text(h2, "Hello", cleared, sizeof(cleared), 30, nullptr, nullptr));
     CHECK(std::string(cleared) == baseline_str);
 
     nf_free_model(h1);

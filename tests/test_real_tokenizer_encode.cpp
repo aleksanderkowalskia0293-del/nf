@@ -9,7 +9,7 @@
 //
 // Usage:
 //   test_real_tokenizer_encode.exe <tokenizer.nft> ["prompt text"]
-#include "model/tokenizer.hpp"
+#include "tokenizer.hpp"
 #include <cstdio>
 #include <string>
 

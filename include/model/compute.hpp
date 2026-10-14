@@ -24,7 +24,10 @@
 // =============================================================================
 #include "tensor.hpp"
 #include "ops.hpp"
-#include "../backend/backend.hpp"
+#include "backend.hpp"
+#include <unordered_map>
+#include <memory>
+#include <mutex>
 
 namespace nf {
 namespace compute {
@@ -59,10 +62,56 @@ inline Tensor matmul(Tensor const& A, Tensor const& B) {
 // pattern, matmul(x, ops::transpose_last2(W)), materialised a full
 // transposed copy of W (single-threaded, strided writes, fresh zeroed
 // allocation) on EVERY call — i.e. every weight matrix, every token.
+namespace detail {
+// GPU backends only understand f32. Half weights are expanded ONCE and the f32
+// copy is kept (keyed by the weight's storage object, validated through a
+// weak_ptr so a recycled address can never alias a dead tensor).
+inline Tensor const& gpu_f32_weight(Tensor const& W) {
+    struct Entry { std::weak_ptr<TensorStorage> owner; Tensor f32; };
+    static std::mutex mtx;
+    static std::unordered_map<TensorStorage const*, Entry> cache;
+    std::lock_guard<std::mutex> lk(mtx);
+    auto it = cache.find(W.storage.get());
+    if (it != cache.end() && !it->second.owner.expired() && it->second.f32.numel() == W.numel())
+        return it->second.f32;
+    for (auto i = cache.begin(); i != cache.end();)          // drop dead entries
+        i = i->second.owner.expired() ? cache.erase(i) : std::next(i);
+    Entry e{W.storage, W.to_f32()};
+    return (cache[W.storage.get()] = std::move(e)).f32;
+}
+} // namespace detail
+
+inline void add_inplace(Tensor& dst, Tensor const& src) {
+    if (gpu_active()) {
+        nf::backend::active_backend().add_inplace(dst, src);
+    } else {
+        ops::add_inplace(dst, src);
+    }
+}
+
 inline Tensor linear(Tensor const& x, Tensor const& W) {
-    Tensor C({x.dim(0), W.dim(0)});
-    gemm(x, W, C, 1.f, 0.f, false, true);
+    // Every kernel zero-fills C (beta == 0) before accumulating, so the
+    // allocation itself does not need to be zeroed.
+    Tensor C = Tensor::uninit(Shape{x.dim(0), W.dim(0)});
+    if (gpu_active()) {
+        Tensor const& Wf = W.is_half() ? detail::gpu_f32_weight(W) : W;
+        nf::backend::active_backend().gemm_weight(x, Wf, C);
+    } else if (W.is_half()) {
+        ops::gemm_half_t(x, W, C);
+    } else {
+        ops::gemm(x, W, C, 1.f, 0.f, false, true);
+    }
     return C;
+}
+
+// h *= silu(g) in one pass (SwiGLU).
+// (IBackend has no SiLU, so this always runs on CPU like ops::silu_inplace did.)
+inline void silu_mul_inplace(Tensor& h, Tensor const& g) { ops::silu_mul_inplace(h, g); }
+
+// dst = dst * scale + src (residual with multiplier), CPU.
+inline void scale_add_inplace(Tensor& dst, float scale, Tensor const& src) {
+    if (scale == 1.f) { add_inplace(dst, src); return; }
+    ops::scale_add_inplace(dst, scale, src);
 }
 
 inline void layer_norm(Tensor const& x, Tensor const& w, Tensor const& b,
@@ -87,14 +136,6 @@ inline void gelu_inplace(Tensor& t) {
         nf::backend::active_backend().gelu_inplace(t);
     } else {
         ops::gelu_inplace(t);
-    }
-}
-
-inline void add_inplace(Tensor& dst, Tensor const& src) {
-    if (gpu_active()) {
-        nf::backend::active_backend().add_inplace(dst, src);
-    } else {
-        ops::add_inplace(dst, src);
     }
 }
 

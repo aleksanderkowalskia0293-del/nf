@@ -8,8 +8,8 @@
 // implementations where the compiler exposure is available.
 // =============================================================================
 
-#include "../model/tensor.hpp"
-#include "../model/ops.hpp"
+#include "tensor.hpp"
+#include "ops.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -157,7 +157,7 @@ public:
         // hardcoded to "GPU".
         const std::string dev = queue_ ? selected_device_type(queue_->get_device()) : std::string("cpu");
         const std::string dev_upper = dev.empty() ? dev : (std::string(1, static_cast<char>(std::toupper(dev[0]))) + dev.substr(1));
-        oss << "\n  gemm            : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
+        oss << "\n  gemm            : " << (queue_ ? (dev_upper + " (SYCL kernels: triple-buffered tiled GEMM; M==1 decode uses a dedicated GEMV)") : "CPU (fallback — no active queue)")
             << "\n  layer_norm      : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
             << "\n  softmax_inplace : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
             << "\n  gelu_inplace    : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
@@ -298,19 +298,16 @@ public:
         int ldb = B.dim(1);
         int ldc = C.dim(1);
 
-        auto e = queue_->submit([&](sycl::handler& h) {
-            h.parallel_for(sycl::range<2>(static_cast<std::size_t>(M), static_cast<std::size_t>(N)), [=](sycl::id<2> it) {
-                int row = it[0];
-                int col = it[1];
-                float acc = 0.f;
-                for (int k = 0; k < K; ++k) {
-                    float a_val = transA ? pA[k * lda + row] : pA[row * lda + k];
-                    float b_val = transB ? pB[col * ldb + k] : pB[k * ldb + col];
-                    acc += a_val * b_val;
-                }
-                pC[row * ldc + col] = beta * pC[row * ldc + col] + alpha * acc;
-            });
-        });
+        // Decode shape (1 row of activations x model-layout weights): the
+        // tiled kernel would waste 31/32 of every tile and decode is purely
+        // memory-bound, so use the dedicated GEMV kernel (see
+        // submit_gemv_t). Needs tightly packed rows: x = A[1,K], W = B[N,K].
+        sycl::event e;
+        if (M == 1 && !transA && transB && lda == K && ldb == K && ldc == N) {
+            e = submit_gemv_t(pA, pB, pC, N, K, alpha, beta);
+        } else {
+            e = submit_gemm_tiled(pA, pB, pC, M, N, K, alpha, beta, transA, transB);
+        }
         pending_events_.push_back(e);
         synchronize();
         copy_to_host(C, c_alloc);
@@ -508,6 +505,197 @@ private:
     std::string info_{"SYCL: not initialised"};
     mutable CpuBackend fallback_;
 
+    // ---------------------------------------------------------------------
+    // Triple-buffered tiled GEMM (mirrors the OpenCL `gemm` kernel in
+    // opencl_kernels.hpp). 32x32 output tile per work-group, 8x8 work-items,
+    // 4x4 register block per item. The K loop runs over a ring of
+    // `nbuf` local-memory tile slots (3 = triple buffered, 2 = double when
+    // local memory is tight): while tile t is multiplied, tile t+nbuf-1 is
+    // already in flight (global loads issued into registers before the FMAs,
+    // written to its ring slot after them), and a single barrier per K-tile
+    // is enough because the slot being refilled was last read in iteration
+    // t-1. Row-major, tightly packed A/B/C, C = alpha*op(A)*op(B) + beta*C;
+    // beta == 0 never reads C.
+    // ---------------------------------------------------------------------
+    template <bool TA, bool TB>
+    sycl::event submit_gemm_tiled_t(float const* pA, float const* pB, float* pC,
+                                    int M, int N, int K, float alpha, float beta,
+                                    int nbuf) const {
+        constexpr int TS = 32, WPT = 4, RTS = TS / WPT, NTHR = RTS * RTS;
+        constexpr int LPT = (TS * TS) / NTHR, LDS = TS + 1;
+        const int PD = nbuf - 1;
+        return queue_->submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> tile_a(sycl::range<1>(static_cast<std::size_t>(nbuf) * TS * LDS), h);
+            sycl::local_accessor<float, 1> tile_b(sycl::range<1>(static_cast<std::size_t>(nbuf) * TS * LDS), h);
+            sycl::range<2> local{RTS, RTS};
+            sycl::range<2> global{
+                static_cast<std::size_t>((M + TS - 1) / TS) * RTS,
+                static_cast<std::size_t>((N + TS - 1) / TS) * RTS};
+            h.parallel_for(sycl::nd_range<2>(global, local), [=](sycl::nd_item<2> it) {
+                // dim 1 is the fastest-varying work-item index in SYCL.
+                const int lcol = static_cast<int>(it.get_local_id(1));
+                const int lrow = static_cast<int>(it.get_local_id(0));
+                const int tid = lrow * RTS + lcol;
+                const int group_row = static_cast<int>(it.get_group(0)) * TS;
+                const int group_col = static_cast<int>(it.get_group(1)) * TS;
+                float acc[WPT][WPT];
+                for (int i = 0; i < WPT; ++i)
+                    for (int j = 0; j < WPT; ++j) acc[i][j] = 0.0f;
+                float ra[LPT];
+                float rb[LPT];
+
+                // Flat thread->element mapping chosen per transpose variant
+                // so consecutive work-items touch consecutive global
+                // addresses.
+                auto a_r = [](int i) { return TA ? (i & (TS - 1)) : (i >> 5); };
+                auto a_c = [](int i) { return TA ? (i >> 5) : (i & (TS - 1)); };
+                auto b_k = [](int i) { return TB ? (i & (TS - 1)) : (i >> 5); };
+                auto b_n = [](int i) { return TB ? (i >> 5) : (i & (TS - 1)); };
+
+                auto load_regs = [&](int tile_off) {
+                    for (int e = 0; e < LPT; ++e) {
+                        const int idx = tid + e * NTHR;
+                        const int gr = group_row + a_r(idx);
+                        const int ak = tile_off + a_c(idx);
+                        ra[e] = (gr < M && ak < K) ? (TA ? pA[ak * M + gr] : pA[gr * K + ak]) : 0.0f;
+                        const int bk = tile_off + b_k(idx);
+                        const int gc = group_col + b_n(idx);
+                        rb[e] = (gc < N && bk < K) ? (TB ? pB[gc * K + bk] : pB[bk * N + gc]) : 0.0f;
+                    }
+                };
+                auto store_regs = [&](int slot) {
+                    for (int e = 0; e < LPT; ++e) {
+                        const int idx = tid + e * NTHR;
+                        tile_a[slot * TS * LDS + a_r(idx) * LDS + a_c(idx)] = ra[e];
+                        tile_b[slot * TS * LDS + b_k(idx) * LDS + b_n(idx)] = rb[e];
+                    }
+                };
+
+                const int tiles = (K + TS - 1) / TS;
+                for (int p = 0; p < PD; ++p) {
+                    if (p < tiles) { load_regs(p * TS); store_regs(p); }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+
+                int cur = 0;
+                int nxt = PD;
+                for (int t = 0; t < tiles; ++t) {
+                    const int tile_off = t * TS;
+                    const bool have_next = (t + PD) < tiles;
+                    if (have_next) load_regs((t + PD) * TS);
+                    const int rem = K - tile_off;
+                    const int limit = rem < TS ? rem : TS;
+                    for (int kk = 0; kk < limit; ++kk) {
+                        float a_reg[WPT];
+                        float b_reg[WPT];
+                        for (int i = 0; i < WPT; ++i) a_reg[i] = tile_a[cur * TS * LDS + (lrow + i * RTS) * LDS + kk];
+                        for (int j = 0; j < WPT; ++j) b_reg[j] = tile_b[cur * TS * LDS + kk * LDS + (lcol + j * RTS)];
+                        for (int i = 0; i < WPT; ++i)
+                            for (int j = 0; j < WPT; ++j) acc[i][j] += a_reg[i] * b_reg[j];
+                    }
+                    if (have_next) store_regs(nxt);
+                    it.barrier(sycl::access::fence_space::local_space);
+                    cur = (cur + 1 == nbuf) ? 0 : cur + 1;
+                    nxt = (nxt + 1 == nbuf) ? 0 : nxt + 1;
+                }
+
+                for (int i = 0; i < WPT; ++i) {
+                    const int row = group_row + lrow + i * RTS;
+                    if (row >= M) continue;
+                    for (int j = 0; j < WPT; ++j) {
+                        const int col = group_col + lcol + j * RTS;
+                        if (col >= N) continue;
+                        const int idx = row * N + col;
+                        pC[idx] = (beta == 0.0f) ? alpha * acc[i][j] : alpha * acc[i][j] + beta * pC[idx];
+                    }
+                }
+            });
+        });
+    }
+
+    sycl::event submit_gemm_tiled(float const* pA, float const* pB, float* pC,
+                                  int M, int N, int K, float alpha, float beta,
+                                  bool transA, bool transB) const {
+        // Ring depth: 3 slots of (A tile + B tile) = 3 * 2 * 32 * 33 * 4 B
+        // = 25344 B of local memory; drop to double buffering if the device
+        // can't spare that (plus a little headroom).
+        constexpr std::size_t kSlotBytes = 2ull * 32 * 33 * sizeof(float);
+        std::size_t local_mem = 0;
+        try { local_mem = queue_->get_device().get_info<sycl::info::device::local_mem_size>(); }
+        catch (std::exception const&) { local_mem = 0; }
+        const int nbuf = (local_mem >= 3 * kSlotBytes + 2048) ? 3 : 2;
+        if (transA) return transB ? submit_gemm_tiled_t<true,  true >(pA, pB, pC, M, N, K, alpha, beta, nbuf)
+                                  : submit_gemm_tiled_t<true,  false>(pA, pB, pC, M, N, K, alpha, beta, nbuf);
+        return transB ? submit_gemm_tiled_t<false, true >(pA, pB, pC, M, N, K, alpha, beta, nbuf)
+                      : submit_gemm_tiled_t<false, false>(pA, pB, pC, M, N, K, alpha, beta, nbuf);
+    }
+
+    // ---------------------------------------------------------------------
+    // Decode GEMV (mirrors the OpenCL `gemv_t` kernel): y[n] = alpha *
+    // dot(x, W[n,:]) + beta * y[n], W stored [N, K]. One 64-item work-group
+    // owns 4 output rows; x is read once per 4-float chunk and reused for all
+    // 4 rows, and each item issues kDepth (3) chunk groups back-to-back into
+    // registers BEFORE consuming any of them, so three memory transactions
+    // per row stay in flight (register-level triple buffering).
+    // ---------------------------------------------------------------------
+    sycl::event submit_gemv_t(float const* x, float const* W, float* y,
+                              int N, int K, float alpha, float beta) const {
+        constexpr int kWg = 64, kRows = 4, kDepth = 3;
+        return queue_->submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> red(sycl::range<1>(kRows * kWg), h);
+            sycl::range<1> local{kWg};
+            sycl::range<1> global{static_cast<std::size_t>((N + kRows - 1) / kRows) * kWg};
+            h.parallel_for(sycl::nd_range<1>(global, local), [=](sycl::nd_item<1> it) {
+                const int lid = static_cast<int>(it.get_local_id(0));
+                const int n0 = static_cast<int>(it.get_group(0)) * kRows;
+                std::size_t rbase[kRows];
+                float acc[kRows];
+                for (int r = 0; r < kRows; ++r) {
+                    const int rr = (n0 + r < N) ? (n0 + r) : (N - 1);
+                    rbase[r] = static_cast<std::size_t>(rr) * static_cast<std::size_t>(K);
+                    acc[r] = 0.0f;
+                }
+                const int n4 = K >> 2;
+                for (int bi = lid; bi < n4; bi += kDepth * kWg) {
+                    float xv[kDepth][4];
+                    float wv[kDepth][kRows][4];
+                    for (int s = 0; s < kDepth; ++s) {
+                        const int i = bi + s * kWg;
+                        if (i < n4) {
+                            for (int c = 0; c < 4; ++c) xv[s][c] = x[4 * i + c];
+                            for (int r = 0; r < kRows; ++r)
+                                for (int c = 0; c < 4; ++c) wv[s][r][c] = W[rbase[r] + 4 * i + c];
+                        } else {
+                            for (int c = 0; c < 4; ++c) xv[s][c] = 0.0f;
+                            for (int r = 0; r < kRows; ++r)
+                                for (int c = 0; c < 4; ++c) wv[s][r][c] = 0.0f;
+                        }
+                    }
+                    for (int s = 0; s < kDepth; ++s)
+                        for (int r = 0; r < kRows; ++r)
+                            acc[r] += wv[s][r][0] * xv[s][0] + wv[s][r][1] * xv[s][1]
+                                    + wv[s][r][2] * xv[s][2] + wv[s][r][3] * xv[s][3];
+                }
+                for (int k = (n4 << 2) + lid; k < K; k += kWg) {
+                    const float xk = x[k];
+                    for (int r = 0; r < kRows; ++r) acc[r] += xk * W[rbase[r] + k];
+                }
+                for (int r = 0; r < kRows; ++r) red[r * kWg + lid] = acc[r];
+                it.barrier(sycl::access::fence_space::local_space);
+                for (int stride = kWg / 2; stride > 0; stride >>= 1) {
+                    if (lid < stride)
+                        for (int r = 0; r < kRows; ++r) red[r * kWg + lid] += red[r * kWg + lid + stride];
+                    it.barrier(sycl::access::fence_space::local_space);
+                }
+                if (lid < kRows) {
+                    const int n = n0 + lid;
+                    if (n < N) y[n] = (beta == 0.0f) ? alpha * red[lid * kWg]
+                                                     : alpha * red[lid * kWg] + beta * y[n];
+                }
+            });
+        });
+    }
+
     // Real dispatch through a fused SYCL flash-attention kernel. Returns
     // false (falls back to CPU via the public sdp_attention() wrapper) on
     // any shape the kernel doesn't support, matching the pattern used by
@@ -562,21 +750,24 @@ private:
 
         try {
             auto e = queue_->submit([&](sycl::handler& h) {
-                // Local (work-group-shared) scratch: kKvTile-wide score/
-                // reduction buffers, plus a d_h-wide running output
-                // accumulator — same roles as the OpenCL kernel's
-                // __local scores_tile/red_buf/acc_out.
+                // Local (work-group-shared) scratch: the query row (cached
+                // once, read by every score dot-product) and one tile of
+                // scores / probabilities. The running softmax max/sum and the
+                // d_h-wide output accumulator live in registers (they are
+                // uniform across the group / strided per item), which removes
+                // the old red_buf/acc_out/run_* local arrays and ~10 of the
+                // ~13 barriers per KV tile. Mirrors the OpenCL flash_attention
+                // kernel.
+                sycl::local_accessor<float, 1> q_s(sycl::range<1>(kMaxDh), h);
                 sycl::local_accessor<float, 1> scores_tile(sycl::range<1>(kKvTile), h);
-                sycl::local_accessor<float, 1> red_buf(sycl::range<1>(kKvTile), h);
-                sycl::local_accessor<float, 1> acc_out(sycl::range<1>(kMaxDh), h);
-                sycl::local_accessor<float, 1> run_max(sycl::range<1>(1), h);
-                sycl::local_accessor<float, 1> run_sum(sycl::range<1>(1), h);
 
                 sycl::range<2> local{static_cast<std::size_t>(kKvTile), 1};
                 sycl::range<2> global{static_cast<std::size_t>(n_h) * kKvTile,
                                        static_cast<std::size_t>(T)};
 
                 h.parallel_for(sycl::nd_range<2>(global, local), [=](sycl::nd_item<2> it) {
+                    constexpr int kDhPerThr = kMaxDh / kKvTile;
+                    const float kNegInf = -std::numeric_limits<float>::infinity();
                     int hgroup = static_cast<int>(it.get_group(0));
                     int qi     = static_cast<int>(it.get_group(1));
                     int lid    = static_cast<int>(it.get_local_id(0));
@@ -585,83 +776,69 @@ private:
                     int qbase  = hgroup * T * d_h + qi * d_h;
                     int kvbase = hgroup * ctx_len * d_h;
 
-                    for (int d = lid; d < d_h; d += kKvTile) acc_out[d] = 0.0f;
-                    if (lid == 0) { run_max[0] = -std::numeric_limits<float>::infinity(); run_sum[0] = 0.0f; }
+                    for (int d = lid; d < d_h; d += kKvTile) q_s[d] = pQ[qbase + d];
+
+                    // Last visible key for this query row; KV tiles that lie
+                    // entirely beyond it are fully masked and skipped (about
+                    // half of all tiles during causal prefill).
+                    int last_k = ctx_len - 1;
+                    if (causal_i) { int lim = qi + ctx_len - T; if (lim < last_k) last_k = lim; }
+                    const int n_tiles = (last_k < 0) ? 0 : (last_k / kKvTile + 1);
                     it.barrier(sycl::access::fence_space::local_space);
 
-                    int n_tiles = (ctx_len + kKvTile - 1) / kKvTile;
-                    for (int t = 0; t < n_tiles; ++t) {
-                        int kv_off = t * kKvTile;
-                        int ki = kv_off + lid;
+                    float acc[kDhPerThr];
+                    for (int e = 0; e < kDhPerThr; ++e) acc[e] = 0.0f;
+                    float run_max = kNegInf;
+                    float run_sum = 0.0f;
 
-                        float score = -std::numeric_limits<float>::infinity();
-                        if (ki < ctx_len) {
-                            bool masked = causal_i && (ki > qi + ctx_len - T);
-                            if (!masked) {
-                                float acc = 0.0f;
-                                int kval = kvbase + ki * d_h;
-                                for (int d = 0; d < d_h; ++d) acc += pQ[qbase + d] * pK[kval + d];
-                                score = acc * scale;
-                            }
+                    for (int t = 0; t < n_tiles; ++t) {
+                        const int kv_off = t * kKvTile;
+                        const int ki = kv_off + lid;
+
+                        float score = kNegInf;
+                        if (ki <= last_k) {
+                            float sacc = 0.0f;
+                            const int kval = kvbase + ki * d_h;
+                            for (int d = 0; d < d_h; ++d) sacc += q_s[d] * pK[kval + d];
+                            score = sacc * scale;
                         }
                         scores_tile[lid] = score;
                         it.barrier(sycl::access::fence_space::local_space);
 
-                        // Block-max reduction across the tile.
-                        red_buf[lid] = score;
+                        float tile_max = kNegInf;
+                        for (int j = 0; j < kKvTile; ++j) tile_max = sycl::fmax(tile_max, scores_tile[j]);
+                        const float new_max = sycl::fmax(run_max, tile_max);
+                        const float correction = (run_max == kNegInf) ? 0.0f : sycl::exp(run_max - new_max);
+                        const float p = (score == kNegInf) ? 0.0f : sycl::exp(score - new_max);
                         it.barrier(sycl::access::fence_space::local_space);
-                        for (int stride = kKvTile / 2; stride > 0; stride >>= 1) {
-                            if (lid < stride) {
-                                float other = red_buf[lid + stride];
-                                if (other > red_buf[lid]) red_buf[lid] = other;
+                        scores_tile[lid] = p;     // probabilities, computed ONCE per key
+                        it.barrier(sycl::access::fence_space::local_space);
+
+                        float tile_sum = 0.0f;
+                        for (int j = 0; j < kKvTile; ++j) tile_sum += scores_tile[j];
+
+                        const int rem = ctx_len - kv_off;
+                        const int jn = rem < kKvTile ? rem : kKvTile;
+                        float pv[kDhPerThr];
+                        for (int e = 0; e < kDhPerThr; ++e) pv[e] = 0.0f;
+                        for (int j = 0; j < jn; ++j) {
+                            const float pj = scores_tile[j];
+                            const int vrow = kvbase + (kv_off + j) * d_h;
+                            for (int e = 0; e < kDhPerThr; ++e) {
+                                const int d = lid + e * kKvTile;
+                                if (d < d_h) pv[e] += pj * pV[vrow + d];
                             }
-                            it.barrier(sycl::access::fence_space::local_space);
                         }
-                        float tile_max = red_buf[0];
-                        it.barrier(sycl::access::fence_space::local_space);
-
-                        float new_max = sycl::max(run_max[0], tile_max);
-                        float correction = (run_max[0] == -std::numeric_limits<float>::infinity())
-                                            ? 0.0f : sycl::exp(run_max[0] - new_max);
-                        float p = (scores_tile[lid] == -std::numeric_limits<float>::infinity())
-                                  ? 0.0f : sycl::exp(scores_tile[lid] - new_max);
-
-                        // Block-sum reduction of the exp'd scores (softmax
-                        // denominator contribution from this tile).
-                        red_buf[lid] = p;
-                        it.barrier(sycl::access::fence_space::local_space);
-                        for (int stride = kKvTile / 2; stride > 0; stride >>= 1) {
-                            if (lid < stride) red_buf[lid] += red_buf[lid + stride];
-                            it.barrier(sycl::access::fence_space::local_space);
-                        }
-                        float tile_sum = red_buf[0];
-                        it.barrier(sycl::access::fence_space::local_space);
-
-                        // Rescale the running output accumulator and add
-                        // this tile's weighted-V contribution.
-                        for (int d = lid; d < d_h; d += kKvTile) {
-                            float pv = 0.0f;
-                            for (int j = 0; j < kKvTile; ++j) {
-                                int kj = kv_off + j;
-                                if (kj >= ctx_len) break;
-                                float pj = (scores_tile[j] == -std::numeric_limits<float>::infinity())
-                                           ? 0.0f : sycl::exp(scores_tile[j] - new_max);
-                                pv += pj * pV[kvbase + kj * d_h + d];
-                            }
-                            acc_out[d] = acc_out[d] * correction + pv;
-                        }
-                        it.barrier(sycl::access::fence_space::local_space);
-
-                        if (lid == 0) {
-                            run_sum[0] = run_sum[0] * correction + tile_sum;
-                            run_max[0] = new_max;
-                        }
+                        for (int e = 0; e < kDhPerThr; ++e) acc[e] = acc[e] * correction + pv[e];
+                        run_sum = run_sum * correction + tile_sum;
+                        run_max = new_max;
                         it.barrier(sycl::access::fence_space::local_space);
                     }
 
-                    float inv_sum = 1.0f / (run_sum[0] + 1e-9f);
-                    for (int d = lid; d < d_h; d += kKvTile) {
-                        pO[qbase + d] = acc_out[d] * inv_sum;
+                    const float inv_sum = 1.0f / (run_sum + 1e-9f);
+                    for (int e = 0; e < kDhPerThr; ++e) {
+                        const int d = lid + e * kKvTile;
+                        if (d < d_h) pO[qbase + d] = acc[e] * inv_sum;
                     }
                 });
             });

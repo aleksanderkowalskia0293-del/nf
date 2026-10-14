@@ -13,8 +13,8 @@
 // implementations. Keeping this split means every backend header's own
 // #include block runs at true global scope.
 // =============================================================================
-#include "../model/tensor.hpp"
-#include "../model/ops.hpp"
+#include "tensor.hpp"
+#include "ops.hpp"
 #include <cstdio>
 #include <string>
 #include <memory>
@@ -59,6 +59,13 @@ struct IBackend {
     virtual void gemm(Tensor const& A, Tensor const& B, Tensor& C,
                       float alpha, float beta,
                       bool transA, bool transB) const = 0;
+
+    // C[M,N] = x[M,K] * W[N,K]^T where W is an immutable model weight. Backends
+    // may keep a device-resident copy of W across calls (it is only ever called
+    // with persistent parameters, never with temporaries).
+    virtual void gemm_weight(Tensor const& x, Tensor const& W, Tensor& C) const {
+        gemm(x, W, C, 1.f, 0.f, false, true);
+    }
 
     virtual void layer_norm(Tensor const& x, Tensor const& w, Tensor const& b,
                             Tensor& out, float eps) const = 0;

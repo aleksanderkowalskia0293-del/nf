@@ -25,6 +25,8 @@
 // =============================================================================
 #include "tensor.hpp"
 #include "mmap_file.hpp"
+#include "f16c.hpp"
+#include <cstdlib>
 #include <unordered_map>
 #include <string>
 #include <fstream>
@@ -56,6 +58,10 @@ namespace nf {
 static constexpr uint32_t NFW_MAGIC     = 0x4E465746;
 static constexpr uint32_t NFW_VERSION1  = 1;
 static constexpr uint32_t NFW_VERSION2  = 2;
+// v3 = v2 + a per-tensor pad (u8 count + bytes) after the dtype byte so every
+// tensor's data starts on a 64-byte boundary. Aligned weights keep 32-byte AVX
+// loads inside one cache line (unaligned mmap'd weights split ~half of them).
+static constexpr uint32_t NFW_VERSION3  = 3;
 static constexpr uint8_t  NFW_DTYPE_F32 = 0;
 static constexpr uint8_t  NFW_DTYPE_F16 = 1;
 
@@ -94,7 +100,7 @@ inline float f16_to_f32(uint16_t h) noexcept {
 }
 
 inline void convert_f16_block(const uint16_t* src, float* dst, int64_t n) noexcept {
-    for (int64_t i = 0; i < n; ++i) dst[i] = f16_to_f32(src[i]);
+    nf::simd::convert_f16_to_f32(src, dst, n);     // F16C when available
 }
 
 } // namespace detail
@@ -109,6 +115,19 @@ inline int64_t available_ram_bytes() {
         return static_cast<int64_t>(ms.ullAvailPhys);
     return 4LL * 1024 * 1024 * 1024;
 #elif defined(__linux__)
+    // MemAvailable includes reclaimable page cache; freeram+bufferram does not,
+    // which made a warm model file look "too big" and forced slow STREAM mode.
+    if (FILE* mf = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), mf)) {
+            long long kb = 0;
+            if (std::sscanf(line, "MemAvailable: %lld kB", &kb) == 1) {
+                std::fclose(mf);
+                return static_cast<int64_t>(kb) * 1024;
+            }
+        }
+        std::fclose(mf);
+    }
     struct sysinfo si;
     if (sysinfo(&si) == 0)
         return static_cast<int64_t>(si.freeram + si.bufferram) *
@@ -171,11 +190,9 @@ public:
     bool has(std::string const& name) const {
         // Check resident tensors first
         if (tensors.count(name)) return true;
-        // In stream mode, check descriptors
-        if (active_mode_ == LoadMode::STREAM) {
-            for (auto const& d : descriptors_)
-                if (d.name == name) return true;
-        }
+        // In stream mode, check descriptors (hash lookup, was a linear scan)
+        if (active_mode_ == LoadMode::STREAM)
+            return desc_index_.count(name) != 0;
         return false;
     }
 
@@ -230,7 +247,13 @@ public:
             }
             int64_t ne = t.numel();
             f.write((char const*)&ne, 8);
-            f.write((char const*)t.data_ptr(), ne * 4);
+            if (t.is_half()) {                       // save() always writes f32
+                std::vector<float> tmp((size_t)ne);
+                nf::simd::convert_f16_to_f32(t.half, tmp.data(), ne);
+                f.write((char const*)tmp.data(), ne * 4);
+            } else {
+                f.write((char const*)t.data_ptr(), ne * 4);
+            }
         }
     }
 
@@ -239,6 +262,7 @@ public:
         file_path_ = path;
         tensors.clear();
         descriptors_.clear();
+        desc_index_.clear();
         mmap_.reset();
         streamed_layer = -1;
 
@@ -279,6 +303,7 @@ public:
 private:
     std::string                     file_path_;
     std::vector<TensorDescriptor>   descriptors_;
+    std::unordered_map<std::string, size_t> desc_index_;
     std::unique_ptr<MmapFile>       mmap_;
     uint32_t                        file_version_ {NFW_VERSION1};
     LoadMode                        active_mode_  {LoadMode::FULL};
@@ -289,7 +314,11 @@ private:
         if (!f) throw std::runtime_error(
             "WeightMap: cannot open '" + path + "'");
 
-        uint32_t magic, version, n, reserved;
+        f.seekg(0, std::ios::end);
+        const int64_t file_size = (int64_t)f.tellg();
+        f.seekg(0, std::ios::beg);
+
+        uint32_t magic = 0, version = 0, n = 0, reserved = 0;
         f.read((char*)&magic,    4);
         f.read((char*)&version,  4);
         f.read((char*)&n,        4);
@@ -301,7 +330,7 @@ private:
                 std::string("WeightMap: bad magic ") + buf +
                 " (expected 0x4E465746) in '" + path + "'");
         }
-        if (version != NFW_VERSION1 && version != NFW_VERSION2)
+        if (version != NFW_VERSION1 && version != NFW_VERSION2 && version != NFW_VERSION3)
             throw std::runtime_error(
                 "WeightMap: unsupported version " + std::to_string(version) +
                 " in '" + path + "'");
@@ -311,27 +340,40 @@ private:
 
         for (uint32_t i = 0; i < n; ++i) {
             TensorDescriptor desc;
-            uint16_t nl; f.read((char*)&nl, 2);
+            uint16_t nl = 0; f.read((char*)&nl, 2);
             desc.name.resize(nl); f.read(desc.name.data(), nl);
 
-            uint8_t nd; f.read((char*)&nd, 1);
+            uint8_t nd = 0; f.read((char*)&nd, 1);
+            if (!f || nd > Shape::MAX_DIMS)
+                throw std::runtime_error("WeightMap: corrupt header (bad rank) in '" + path + "'");
             desc.shape.ndim = nd;
             for (int d = 0; d < nd; ++d) {
-                int32_t dim; f.read((char*)&dim, 4);
+                int32_t dim = 0; f.read((char*)&dim, 4);
                 desc.shape[d] = dim;
             }
 
-            int64_t ne; f.read((char*)&ne, 8);
+            int64_t ne = 0; f.read((char*)&ne, 8);
             desc.numel = ne;
             desc.dtype = NFW_DTYPE_F32;
-            if (version == NFW_VERSION2)
+            if (version >= NFW_VERSION2)
                 f.read((char*)&desc.dtype, 1);
+            if (version == NFW_VERSION3) {            // alignment padding
+                uint8_t pad = 0; f.read((char*)&pad, 1);
+                f.seekg((std::streamoff)pad, std::ios::cur);
+            }
+            if (!f) throw std::runtime_error("WeightMap: truncated header in '" + path + "'");
 
             desc.data_offset = (int64_t)f.tellg();
             desc.layer_idx   = layer_from_name(desc.name);
 
+            // Validate untrusted sizes BEFORE anything allocates or maps from them.
             int64_t bytes = ne * (desc.dtype == NFW_DTYPE_F16 ? 2 : 4);
+            if (ne < 0 || desc.shape.numel() != ne || desc.data_offset < 0 ||
+                bytes > file_size || desc.data_offset > file_size - bytes)
+                throw std::runtime_error("WeightMap: tensor '" + desc.name +
+                                         "' has inconsistent size/offset in '" + path + "'");
             f.seekg(bytes, std::ios::cur);
+            desc_index_[desc.name] = descriptors_.size();
             descriptors_.push_back(std::move(desc));
         }
     }
@@ -339,6 +381,7 @@ private:
     // ---- MMAP strategy ------------------------------------------------------
     void load_mmap(std::string const& path) {
         mmap_ = std::make_unique<MmapFile>(path);
+        mmap_->prefetch();          // async read-ahead (WILLNEED / PrefetchVirtualMemory)
         for (auto const& desc : descriptors_)
             tensors[desc.name] = make_tensor_mmap(desc);
     }
@@ -350,9 +393,10 @@ private:
                 mmap_->ptr_at<float>((size_t)desc.data_offset));
             return Tensor::from_ptr(ptr, desc.shape);
         } else {
-            // f16 → allocate f32 buffer and convert
-            Tensor t(desc.shape);
             const uint16_t* src = mmap_->ptr_at<uint16_t>((size_t)desc.data_offset);
+            if (keep_half(desc))      // zero-copy f16: stays half in RAM, streamed by the f16 kernels
+                return Tensor::from_half_ptr(src, desc.shape, nullptr);
+            Tensor t = Tensor::uninit(desc.shape);
             detail::convert_f16_block(src, t.data_ptr(), desc.numel);
             return t;
         }
@@ -370,9 +414,11 @@ private:
     // ---- STREAM strategy ----------------------------------------------------
     void load_globals_streaming(std::string const& path) {
         // Load only tensors with layer_idx == -1 (embed, ln_final, lm_head, etc.)
+        std::ifstream f(path, std::ios::binary);
+        if (!f) throw std::runtime_error("WeightMap: cannot open '" + path + "'");
         for (auto const& desc : descriptors_) {
             if (desc.layer_idx < 0)
-                tensors[desc.name] = read_tensor_from_file(desc);
+                tensors[desc.name] = read_tensor(f, desc);
         }
         printf("[WeightMap] streaming: %zu global tensors resident, "
                "layers loaded on demand\n", tensors.size());
@@ -382,20 +428,29 @@ private:
         if (streamed_layer >= 0 && streamed_layer != l)
             free_layer(streamed_layer);
 
+        // ONE file handle per layer (was one open/close per tensor, per token).
+        std::ifstream f(file_path_, std::ios::binary);
+        if (!f) throw std::runtime_error("WeightMap: cannot open '" + file_path_ + "'");
         for (auto const& desc : descriptors_) {
             if (desc.layer_idx == l)
-                tensors[desc.name] = read_tensor_from_file(desc);
+                tensors[desc.name] = read_tensor(f, desc);
         }
         streamed_layer = l;
     }
 
-    // ---- Read one tensor from file ------------------------------------------
-    Tensor read_tensor_from_file(TensorDescriptor const& desc) const {
-        std::ifstream f(file_path_, std::ios::binary);
-        if (!f) throw std::runtime_error(
-            "WeightMap: cannot open '" + file_path_ + "'");
-        f.seekg(desc.data_offset);
-        return read_tensor(f, desc);
+    // Which f16 tensors stay in half precision (weight matrices consumed via
+    // compute::linear / embedding_lookup). Norms, biases and position tables
+    // are tiny and read through data_ptr(), so they are expanded to f32.
+    // Set NF_EXPAND_F16=1 to expand everything (old behaviour).
+    static bool keep_half(TensorDescriptor const& d) {
+        static const bool off = [] { const char* e = std::getenv("NF_EXPAND_F16"); return e && *e && *e != '0'; }();
+        if (off || d.dtype != NFW_DTYPE_F16 || d.shape.ndim != 2) return false;
+        auto ends = [&](const char* suf) {
+            size_t n = std::strlen(suf);
+            return d.name.size() >= n && d.name.compare(d.name.size() - n, n, suf) == 0;
+        };
+        if (d.name == "embed.weight" || d.name == "lm_head.weight") return true;
+        return ends("_proj.weight") || ends(".fc1.weight") || ends(".fc2.weight") || ends(".gate.weight");
     }
 
     static Tensor read_tensor(std::ifstream& f,
@@ -406,19 +461,22 @@ private:
         if (!f) throw std::runtime_error(
             "WeightMap: seekg failed for '" + desc.name + "'");
 
-        Tensor t(desc.shape);
-        float* dst = t.data_ptr();
         if (desc.dtype == NFW_DTYPE_F16) {
-            std::vector<uint16_t> buf((size_t)desc.numel);
-            f.read((char*)buf.data(), desc.numel * 2);
+            std::shared_ptr<uint16_t> buf(new uint16_t[(size_t)desc.numel],
+                                          std::default_delete<uint16_t[]>());
+            f.read((char*)buf.get(), desc.numel * 2);
             if (!f) throw std::runtime_error(
                 "WeightMap: read error on '" + desc.name + "'");
-            detail::convert_f16_block(buf.data(), dst, desc.numel);
-        } else {
-            f.read((char*)dst, desc.numel * 4);
-            if (!f) throw std::runtime_error(
-                "WeightMap: read error on '" + desc.name + "'");
+            if (keep_half(desc))
+                return Tensor::from_half_ptr(buf.get(), desc.shape, buf);
+            Tensor t = Tensor::uninit(desc.shape);
+            detail::convert_f16_block(buf.get(), t.data_ptr(), desc.numel);
+            return t;
         }
+        Tensor t = Tensor::uninit(desc.shape);      // fully overwritten below
+        f.read((char*)t.data_ptr(), desc.numel * 4);
+        if (!f) throw std::runtime_error(
+            "WeightMap: read error on '" + desc.name + "'");
         return t;
     }
 

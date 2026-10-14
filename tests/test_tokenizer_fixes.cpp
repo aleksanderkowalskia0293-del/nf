@@ -1,7 +1,7 @@
 // Comprehensive verification of the tokenizer byte-escaping fix and the
 // O(1) merge-rank performance fix, built fresh after this session's
 // source tree was lost -- reconstructs every check performed earlier.
-#include "model/tokenizer.hpp"
+#include "tokenizer.hpp"
 #include <cstdio>
 #include <cstring>
 #include <chrono>
