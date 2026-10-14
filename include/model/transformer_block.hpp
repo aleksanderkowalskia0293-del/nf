@@ -148,23 +148,19 @@ public:
         if (pre_norm) {
             Tensor h1 = normalise1(x);
             Tensor a  = attn.forward(h1, kv_cache);
-            if (residual_multiplier != 1.0f) ops::scale_inplace(a, residual_multiplier);
-            compute::add_inplace(a, x);
+            compute::scale_add_inplace(a, residual_multiplier, x);
 
             Tensor h2 = normalise2(a);
             Tensor f  = ffn.forward(h2);
-            if (residual_multiplier != 1.0f) ops::scale_inplace(f, residual_multiplier);
-            compute::add_inplace(f, a);
+            compute::scale_add_inplace(f, residual_multiplier, a);
             return f;
         } else {
             Tensor a = attn.forward(x, kv_cache);
-            if (residual_multiplier != 1.0f) ops::scale_inplace(a, residual_multiplier);
-            compute::add_inplace(a, x);
+            compute::scale_add_inplace(a, residual_multiplier, x);
             Tensor h1 = normalise1(a);
 
             Tensor f  = ffn.forward(h1);
-            if (residual_multiplier != 1.0f) ops::scale_inplace(f, residual_multiplier);
-            compute::add_inplace(f, h1);
+            compute::scale_add_inplace(f, residual_multiplier, h1);
             return normalise2(f);
         }
     }
@@ -181,23 +177,19 @@ public:
         if (pre_norm) {
             Tensor h1 = normalise1(x);
             Tensor a  = attn.forward_batch(h1, seqs);
-            if (residual_multiplier != 1.0f) ops::scale_inplace(a, residual_multiplier);
-            compute::add_inplace(a, x);
+            compute::scale_add_inplace(a, residual_multiplier, x);
 
             Tensor h2 = normalise2(a);
             Tensor f  = ffn.forward(h2);
-            if (residual_multiplier != 1.0f) ops::scale_inplace(f, residual_multiplier);
-            compute::add_inplace(f, a);
+            compute::scale_add_inplace(f, residual_multiplier, a);
             return f;
         } else {
             Tensor a = attn.forward_batch(x, seqs);
-            if (residual_multiplier != 1.0f) ops::scale_inplace(a, residual_multiplier);
-            compute::add_inplace(a, x);
+            compute::scale_add_inplace(a, residual_multiplier, x);
             Tensor h1 = normalise1(a);
 
             Tensor f  = ffn.forward(h1);
-            if (residual_multiplier != 1.0f) ops::scale_inplace(f, residual_multiplier);
-            compute::add_inplace(f, h1);
+            compute::scale_add_inplace(f, residual_multiplier, h1);
             return normalise2(f);
         }
     }

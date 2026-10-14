@@ -23,6 +23,10 @@
 // =============================================================================
 #include "tensor.hpp"
 #include "weights.hpp"   // reuses detail::f16_to_f32 / f32_to_f16
+#include "../backend/f16c.hpp"
+#include <memory>
+#include <new>
+#include <utility>
 #include <vector>
 #include <cstdint>
 #include <cmath>
@@ -58,12 +62,30 @@ inline double kv_cache_bytes_per_element(KVCacheDType t) {
     return 4.0;
 }
 
+// Allocator whose default construction leaves trivially-constructible elements
+// UNINITIALISED. std::vector<T>::resize() with it does not touch the memory, so
+// a multi-GB cache costs address space only until rows are actually written
+// (the cache only ever reads rows [0, used)).
+template <class T>
+struct DefaultInitAlloc : std::allocator<T> {
+    template <class U> struct rebind { using other = DefaultInitAlloc<U>; };
+    using std::allocator<T>::allocator;
+    template <class U>
+    void construct(U* p) noexcept(std::is_nothrow_default_constructible<U>::value) { ::new (static_cast<void*>(p)) U; }
+    template <class U, class... A>
+    void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
+};
+template <class T> using UninitVec = std::vector<T, DefaultInitAlloc<T>>;
+
 namespace detail {
 
 // f32 -> f16, software round-to-nearest-even-ish (round-to-nearest is enough
 // for KV cache values; this mirrors the precision f16_to_f32 in weights.hpp
 // already assumes elsewhere in the codebase).
 inline uint16_t f32_to_f16(float f) noexcept {
+    return nf::simd::float_to_half_sw(f);    // correct RNE incl. denormals
+}
+inline uint16_t f32_to_f16_legacy(float f) noexcept {
     uint32_t x;
     std::memcpy(&x, &f, 4);
     uint32_t sign = (x >> 16) & 0x8000u;
@@ -139,11 +161,11 @@ struct KVCache {
     Tensor K, V;
 
     // --- F16 storage ----------------------------------------------------
-    std::vector<uint16_t> K_f16, V_f16;
+    UninitVec<uint16_t> K_f16, V_f16;
 
     // --- Q8_0 storage -----------------------------------------------------
-    std::vector<int8_t> K_q8, V_q8;
-    std::vector<float>  K_scale, V_scale;  // one scale per token row
+    UninitVec<int8_t> K_q8, V_q8;
+    UninitVec<float>  K_scale, V_scale;  // one scale per token row
 
     KVCache() = default;
 
@@ -157,41 +179,28 @@ struct KVCache {
 
         switch (dtype) {
             case KVCacheDType::F32:
-                K = Tensor({max_seq_len, row_dim});
-                V = Tensor({max_seq_len, row_dim});
-                K.zero(); V.zero();
+                // Not zero-filled: attention reads only rows [0, used), all of
+                // which append() has written. Untouched pages cost no RAM.
+                K = Tensor::uninit(Shape{max_seq_len, row_dim});
+                V = Tensor::uninit(Shape{max_seq_len, row_dim});
                 break;
             case KVCacheDType::F16:
-                K_f16.assign((size_t)max_seq_len * row_dim, 0);
-                V_f16.assign((size_t)max_seq_len * row_dim, 0);
+                K_f16.resize((size_t)max_seq_len * row_dim);
+                V_f16.resize((size_t)max_seq_len * row_dim);
                 break;
             case KVCacheDType::Q8_0:
-                K_q8.assign((size_t)max_seq_len * row_dim, 0);
-                V_q8.assign((size_t)max_seq_len * row_dim, 0);
-                K_scale.assign(max_seq_len, 0.f);
-                V_scale.assign(max_seq_len, 0.f);
+                K_q8.resize((size_t)max_seq_len * row_dim);
+                V_q8.resize((size_t)max_seq_len * row_dim);
+                K_scale.resize(max_seq_len);
+                V_scale.resize(max_seq_len);
                 break;
         }
     }
 
-    void reset() {
-        used = 0;
-        switch (dtype) {
-            case KVCacheDType::F32:
-                K.zero(); V.zero();
-                break;
-            case KVCacheDType::F16:
-                std::fill(K_f16.begin(), K_f16.end(), (uint16_t)0);
-                std::fill(V_f16.begin(), V_f16.end(), (uint16_t)0);
-                break;
-            case KVCacheDType::Q8_0:
-                std::fill(K_q8.begin(), K_q8.end(), (int8_t)0);
-                std::fill(V_q8.begin(), V_q8.end(), (int8_t)0);
-                std::fill(K_scale.begin(), K_scale.end(), 0.f);
-                std::fill(V_scale.begin(), V_scale.end(), 0.f);
-                break;
-        }
-    }
+    // O(1): rows past `used` are never read and are overwritten by append(),
+    // so there is nothing to clear (the old version memset the whole
+    // max_seq_len-sized cache on every reset).
+    void reset() { used = 0; }
 
     // ---------------------------------------------------------------------
     // truncate() — roll the cache back to its first `n` tokens (no-op if it
@@ -240,10 +249,8 @@ struct KVCache {
                 uint16_t* Kd = K_f16.data() + (int64_t)used * row_dim;
                 uint16_t* Vd = V_f16.data() + (int64_t)used * row_dim;
                 int64_t n = (int64_t)T * row_dim;
-                for (int64_t i = 0; i < n; ++i) {
-                    Kd[i] = detail::f32_to_f16(k_src[i]);
-                    Vd[i] = detail::f32_to_f16(v_src[i]);
-                }
+                nf::simd::convert_f32_to_f16(k_src, Kd, n);
+                nf::simd::convert_f32_to_f16(v_src, Vd, n);
                 break;
             }
             case KVCacheDType::Q8_0: {
@@ -269,22 +276,28 @@ struct KVCache {
     // via raw_f32() below); for F16/Q8_0 it always copies+converts.
     // ---------------------------------------------------------------------
     void dequant_into(int ctx_len, float* K_out, float* V_out) const {
-        int64_t n = (int64_t)ctx_len * row_dim;
+        dequant_rows(0, ctx_len, K_out, V_out);
+    }
+
+    // Rows [r0, r1) only. K_out / V_out are the base of the FULL [ctx, row_dim]
+    // buffers (row r lands at K_out + r*row_dim), so disjoint row ranges can be
+    // converted concurrently (attention does this with parallel_for).
+    void dequant_rows(int r0, int r1, float* K_out, float* V_out) const {
+        int64_t off = (int64_t)r0 * row_dim;
+        int64_t n   = (int64_t)(r1 - r0) * row_dim;
         switch (dtype) {
             case KVCacheDType::F32: {
-                std::copy(K.data_ptr(), K.data_ptr() + n, K_out);
-                std::copy(V.data_ptr(), V.data_ptr() + n, V_out);
+                std::copy(K.data_ptr() + off, K.data_ptr() + off + n, K_out + off);
+                std::copy(V.data_ptr() + off, V.data_ptr() + off + n, V_out + off);
                 break;
             }
             case KVCacheDType::F16: {
-                for (int64_t i = 0; i < n; ++i) {
-                    K_out[i] = detail::f16_to_f32(K_f16[i]);
-                    V_out[i] = detail::f16_to_f32(V_f16[i]);
-                }
+                nf::simd::convert_f16_to_f32(K_f16.data() + off, K_out + off, n);
+                nf::simd::convert_f16_to_f32(V_f16.data() + off, V_out + off, n);
                 break;
             }
             case KVCacheDType::Q8_0: {
-                for (int row = 0; row < ctx_len; ++row) {
+                for (int row = r0; row < r1; ++row) {
                     detail::dequantize_row_q8_0(
                         K_q8.data() + (int64_t)row * row_dim, K_scale[row],
                         K_out + (int64_t)row * row_dim, row_dim);

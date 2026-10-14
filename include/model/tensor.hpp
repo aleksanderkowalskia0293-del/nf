@@ -15,6 +15,7 @@
 #include <initializer_list>
 #include <algorithm>
 #include <numeric>
+#include "../backend/f16c.hpp"
 
 namespace nf {
 
@@ -77,6 +78,11 @@ struct TensorStorage {
     explicit TensorStorage(int64_t n) : numel(n), owned(true) {
         data = new float[n]();   // zero-initialised
     }
+    // Uninitialised allocation (no memset, pages are not touched until used).
+    // Use for buffers that are fully overwritten before being read.
+    TensorStorage(int64_t n, bool zero) : numel(n), owned(true) {
+        data = zero ? new float[n]() : new float[n];
+    }
     // Wrap external pointer (no ownership)
     TensorStorage(float* ptr, int64_t n) : data(ptr), numel(n), owned(false) {}
 
@@ -99,6 +105,14 @@ public:
     Shape    shape;
     int64_t  offset{0};   // element offset into storage
 
+    // Optional float16 weight view. When `half` is non-null this tensor holds
+    // IEEE-754 half data (row-major, same shape semantics) INSTEAD of f32:
+    // `storage->data` is null and data_ptr() must not be used. Only weight
+    // matrices consumed through compute::linear / ops::embedding_lookup are
+    // kept in this form (halves RAM and DRAM traffic during decode).
+    const uint16_t*       half{nullptr};
+    std::shared_ptr<void> half_owner;   // keeps the buffer alive (null for mmap)
+
     Tensor() = default;
 
     // Allocate new tensor
@@ -109,6 +123,36 @@ public:
     // Allocate via initializer list
     Tensor(std::initializer_list<int32_t> dims)
         : Tensor(Shape(dims)) {}
+
+    // Allocate WITHOUT zero-filling (caller must overwrite before reading).
+    static Tensor uninit(Shape s) {
+        Tensor t;
+        t.storage = std::make_shared<TensorStorage>(s.numel(), false);
+        t.shape   = s;
+        return t;
+    }
+
+    // Wrap an external float16 buffer (no copy). `owner` may be null when the
+    // memory outlives the tensor (e.g. an mmap region owned by the WeightMap).
+    static Tensor from_half_ptr(const uint16_t* ptr, Shape s,
+                                std::shared_ptr<void> owner = nullptr) {
+        Tensor t;
+        t.storage    = std::make_shared<TensorStorage>(static_cast<float*>(nullptr), s.numel());
+        t.shape      = s;
+        t.half       = ptr;
+        t.half_owner = std::move(owner);
+        return t;
+    }
+
+    bool is_half() const { return half != nullptr; }
+
+    // Materialise an f32 copy of a half tensor (or a shallow copy otherwise).
+    Tensor to_f32() const {
+        if (!half) return *this;
+        Tensor t = Tensor::uninit(shape);
+        nf::simd::convert_f16_to_f32(half, t.data_ptr(), numel());
+        return t;
+    }
 
     // Wrap external float buffer (no copy, no ownership)
     static Tensor from_ptr(float* ptr, Shape s) {
@@ -160,6 +204,8 @@ public:
         t.storage = storage;
         t.shape   = s;
         t.offset  = offset;
+        t.half    = half;
+        t.half_owner = half_owner;
         return t;
     }
 
@@ -173,6 +219,7 @@ public:
         t.offset  = offset + (int64_t)start * row_stride;
         t.shape   = shape;
         t.shape[0]= len;
+        if (half) { t.half = half + (int64_t)start * row_stride; t.half_owner = half_owner; }
         return t;
     }
 

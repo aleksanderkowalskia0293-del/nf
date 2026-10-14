@@ -126,8 +126,9 @@ static void test_kvcache_reset() {
     CHECK(cache.used == 1);
     cache.reset();
     CHECK(cache.used == 0);
-    for (int8_t x : cache.K_q8) CHECK(x == 0);
-    for (float s : cache.K_scale) CHECK(s == 0.f);
+    // reset() is O(1) now: rows past `used` are never read and append() overwrites them.
+    cache.append(k.data(), v.data(), 1);
+    CHECK(cache.used == 1);
 }
 
 static void test_kvcache_overflow_throws() {

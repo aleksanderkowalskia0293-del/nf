@@ -138,7 +138,7 @@ public:
         // paths materialize a contiguous f32 buffer for the GEMMs below;
         // F32 caches skip this copy entirely via has_raw_f32()). Declared
         // here so its lifetime covers the Tensor::from_ptr views into it.
-        std::vector<float> K_dequant, V_dequant;
+        static thread_local UninitVec<float> K_dequant, V_dequant;
 
         if (kv_cache) {
             kv_cache->append(K.data_ptr(), V.data_ptr(), T);
@@ -153,11 +153,21 @@ public:
                 // buffers. Cost is O(ctx_len * d_kv) per forward call —
                 // small next to the GEMMs it feeds, and the point of
                 // quantizing is to shrink resident memory, not compute.
+                // Scratch is reused across layers/calls (no zero-fill) and the
+                // conversion (F16C / int8 scale) runs on the pool.
                 K_dequant.resize((size_t)ctx_len * d_kv);
                 V_dequant.resize((size_t)ctx_len * d_kv);
-                kv_cache->dequant_into(ctx_len, K_dequant.data(), V_dequant.data());
-                K_ctx = Tensor::from_ptr(K_dequant.data(), {ctx_len, d_kv});
-                V_ctx = Tensor::from_ptr(V_dequant.data(), {ctx_len, d_kv});
+                float* kp = K_dequant.data();
+                float* vp = V_dequant.data();
+                KVCache const* kc = kv_cache;
+                if ((int64_t)ctx_len * d_kv >= 65536)
+                    ops::parallel_for(ctx_len, [&](int64_t r0, int64_t r1) {
+                        kc->dequant_rows((int)r0, (int)r1, kp, vp);
+                    });
+                else
+                    kc->dequant_into(ctx_len, kp, vp);
+                K_ctx = Tensor::from_ptr(kp, {ctx_len, d_kv});
+                V_ctx = Tensor::from_ptr(vp, {ctx_len, d_kv});
             }
         } else {
             K_ctx = K;
@@ -175,7 +185,14 @@ public:
             else causal = false;
         }
 
-        Tensor merged = attend_dense(Q, K_ctx, V_ctx, T, ctx_len, causal);
+        // CPU: attend straight out of the cache layout. The old path copied
+        // the WHOLE context into [n_kv, ctx, d_h] (reshape_heads) and then
+        // again into [n_heads, ctx, d_h] (expand_kv_heads) for every layer of
+        // every token — memory traffic that grows with context and rivals the
+        // weights themselves. GPU keeps the dense path (needs those layouts).
+        Tensor merged = compute::gpu_active()
+            ? attend_dense(Q, K_ctx, V_ctx, T, ctx_len, causal)
+            : attend_cpu_strided(Q, K_ctx.data_ptr(), V_ctx.data_ptr(), T, ctx_len, causal);
 
         // --- Output projection ---------------------------------------------
         Tensor out = compute::linear(merged, *Wo);
@@ -308,6 +325,33 @@ public:
     // it can attend per (sequence, head) without any per-sequence copies.
     //   Q : T rows,       row stride ldq     O : T rows,       row stride ldo
     //   K : ctx_len rows, row stride ldk     V : ctx_len rows, row stride ldv
+    // Copy-free CPU attention. Q:[T, n_heads*d_head]; Kc/Vc:[ctx_len, d_kv]
+    // (cache layout, GQA handled by indexing kv head h / rep). Writes the merged
+    // [T, n_heads*d_head] result directly (no reshape / expand / merge passes).
+    Tensor attend_cpu_strided(Tensor const& Q, float const* Kc, float const* Vc,
+                              int T, int ctx_len, bool causal) const {
+        const bool has_custom_scale = (attention_multiplier != 0.0f);
+        const float scale = has_custom_scale ? attention_multiplier
+                                             : 1.f / std::sqrt((float)d_head);
+        const int D   = n_heads * d_head;
+        const int rep = std::max(1, n_heads / std::max(1, n_kv_heads));
+        Tensor merged = Tensor::uninit(Shape{T, D});
+        float*       po = merged.data_ptr();
+        float const* pq = Q.data_ptr();
+        const int ldq = Q.dim(1);
+        ops::parallel_for(n_heads, [&](int64_t h0, int64_t h1) {
+            for (int64_t h = h0; h < h1; ++h) {
+                const int g = (int)(h / rep);
+                flash_attn_head_strided(pq + h * d_head, ldq,
+                                        Kc + (size_t)g * d_head, d_kv,
+                                        Vc + (size_t)g * d_head, d_kv,
+                                        po + h * d_head, D,
+                                        T, ctx_len, d_head, scale, causal);
+            }
+        }, n_heads);
+        return merged;
+    }
+
     static void flash_attn_head_strided(float const* Q, int ldq,
                                          float const* K, int ldk,
                                          float const* V, int ldv,
@@ -317,16 +361,22 @@ public:
         constexpr int kBr = 64;   // query rows per tile
         constexpr int kBc = 64;   // key/value rows per tile
 
-        std::vector<float> m(kBr), l(kBr);
-        std::vector<float> acc((size_t)kBr * d_h);
-        std::vector<float> s_tile((size_t)kBr * kBc);
+        // Per-thread scratch: no heap allocation / zero-fill per head call.
+        static thread_local std::vector<float> m_s, l_s, acc_s, s_s;
+        if (m_s.size() < (size_t)kBr) { m_s.resize(kBr); l_s.resize(kBr); }
+        if (acc_s.size() < (size_t)kBr * d_h) acc_s.resize((size_t)kBr * d_h);
+        if (s_s.size() < (size_t)kBr * kBc) s_s.resize((size_t)kBr * kBc);
+        float* const m = m_s.data();
+        float* const l = l_s.data();
+        float* const acc = acc_s.data();
+        float* const s_tile = s_s.data();
 
         for (int q0 = 0; q0 < T; q0 += kBr) {
             int br = std::min(kBr, T - q0);
 
-            std::fill(m.begin(), m.begin() + br, -std::numeric_limits<float>::infinity());
-            std::fill(l.begin(), l.begin() + br, 0.f);
-            std::fill(acc.begin(), acc.begin() + (size_t)br * d_h, 0.f);
+            std::fill(m, m + br, -std::numeric_limits<float>::infinity());
+            std::fill(l, l + br, 0.f);
+            std::fill(acc, acc + (size_t)br * d_h, 0.f);
 
             // With a causal mask, query row q0+qi can only see keys up to
             // (ctx_len - T) + q0 + qi (the "past" offset accounts for
@@ -347,9 +397,7 @@ public:
                     float const* qrow = Q + (size_t)(q0 + qi) * ldq;
                     for (int kj = 0; kj < bc; ++kj) {
                         float const* krow = K + (size_t)(k0 + kj) * ldk;
-                        float dot = 0.f;
-                        for (int d = 0; d < d_h; ++d) dot += qrow[d] * krow[d];
-                        s_tile[(size_t)qi * kBc + kj] = dot * scale;
+                        s_tile[(size_t)qi * kBc + kj] = simd::dot_f32(qrow, krow, d_h) * scale;
                     }
                 }
 
@@ -379,12 +427,8 @@ public:
                     float m_prev = m[qi];
                     float m_new  = std::max(m_prev, blk_max);
 
-                    float blk_sum = 0.f;
-                    for (int kj = 0; kj < bc; ++kj) {
-                        float p = std::exp(srow[kj] - m_new);
-                        srow[kj] = p;               // reuse s_tile as the exp'd weights
-                        blk_sum += p;
-                    }
+                    // srow <- exp(srow - m_new) in place (vector exp), returns the sum
+                    float blk_sum = simd::exp_sub_sum_f32(srow, bc, m_new);
 
                     // Rescale previous accumulators to the new max.
                     float correction = (m_prev == -std::numeric_limits<float>::infinity())
@@ -395,11 +439,8 @@ public:
                     if (correction != 1.f)
                         for (int d = 0; d < d_h; ++d) arow[d] *= correction;
 
-                    for (int kj = 0; kj < bc; ++kj) {
-                        float w = srow[kj];
-                        float const* vrow = V + (size_t)(k0 + kj) * ldv;
-                        for (int d = 0; d < d_h; ++d) arow[d] += w * vrow[d];
-                    }
+                    for (int kj = 0; kj < bc; ++kj)
+                        simd::axpy_f32(arow, srow[kj], V + (size_t)(k0 + kj) * ldv, d_h);
 
                     m[qi] = m_new;
                 }

@@ -188,15 +188,43 @@ inline FitResult fit_history(TemplateKind k, std::string const& system,
                              int budget, CountFn const& count)
 {
     FitResult r;
-    for (;;) {
-        r.prompt = render(k, system, history, user);
-        r.tokens = count(r.prompt);
-        if (r.tokens < 0) { r.count_error = true; return r; }
-        if (r.tokens <= budget) { r.ok = true; return r; }
-        if (history.empty()) return r;
-        history.erase(history.begin());
-        ++r.trimmed;
+    // Drop the fewest OLDEST turns that make the prompt fit. Token count is
+    // monotonic in the number of dropped turns, so binary search it:
+    // O(log turns) render+tokenize passes instead of one per dropped turn.
+    auto eval = [&](size_t drop, std::string& prompt, int& tokens) {
+        std::vector<Turn> h(history.begin() + (std::ptrdiff_t)drop, history.end());
+        prompt = render(k, system, h, user);
+        tokens = count(prompt);
+    };
+
+    r.prompt = render(k, system, history, user);
+    r.tokens = count(r.prompt);
+    if (r.tokens < 0) { r.count_error = true; return r; }
+    if (r.tokens <= budget) { r.ok = true; return r; }
+    if (history.empty()) return r;
+
+    const size_t H = history.size();
+    std::string p_hi; int t_hi = 0;
+    eval(H, p_hi, t_hi);                               // everything dropped
+    if (t_hi < 0) { r.count_error = true; return r; }
+    if (t_hi > budget) {                               // even the bare prompt does not fit
+        history.clear();
+        r.trimmed = (int)H; r.prompt = std::move(p_hi); r.tokens = t_hi;
+        return r;
     }
+    size_t lo = 1, hi = H;                             // smallest drop in [lo, hi] that fits
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        std::string p; int t = 0;
+        eval(mid, p, t);
+        if (t < 0) { r.count_error = true; return r; }
+        if (t <= budget) { hi = mid; p_hi = std::move(p); t_hi = t; }
+        else             { lo = mid + 1; }
+    }
+    if (hi == H) { /* p_hi / t_hi already describe dropping everything */ }
+    history.erase(history.begin(), history.begin() + (std::ptrdiff_t)hi);
+    r.trimmed = (int)hi; r.prompt = std::move(p_hi); r.tokens = t_hi; r.ok = true;
+    return r;
 }
 
 // ---------------------------------------------------------------------------

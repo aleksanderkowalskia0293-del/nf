@@ -7,6 +7,9 @@
 // =============================================================================
 #include "ibackend.hpp"
 #include <sstream>
+#include <unordered_map>
+#include <memory>
+#include <mutex>
 #include <cmath>
 
 #ifndef NF_BACKEND_HPP
@@ -45,9 +48,57 @@ class OpenCLBackend : public IBackend {
     // methods (mirrors the same lazy-cache-from-const-method pattern used by
     // SYCLBackend::allocations_).
     mutable KernelManager kernel_manager_;
+
+    // Device-resident copies of model weights, keyed by the weight tensor's
+    // storage object. A weak_ptr validates every hit, so a freed weight whose
+    // address gets reused can never alias a stale device buffer. (Before this,
+    // EVERY gemm re-uploaded the whole weight matrix over PCIe.)
+    struct WeightBuf { std::weak_ptr<TensorStorage> owner; cl_mem buf{nullptr}; int64_t numel{0}; const float* host{nullptr}; };
+    mutable std::unordered_map<const TensorStorage*, WeightBuf> weight_cache_;
+    mutable std::mutex weight_mtx_;
+
+    void release_weights() const {
+        std::lock_guard<std::mutex> lk(weight_mtx_);
+        for (auto& kv : weight_cache_) if (kv.second.buf) clReleaseMemObject(kv.second.buf);
+        weight_cache_.clear();
+    }
+
+    cl_mem weight_buffer(Tensor const& W, cl_context ctx) const {
+        std::lock_guard<std::mutex> lk(weight_mtx_);
+        auto it = weight_cache_.find(W.storage.get());
+        if (it != weight_cache_.end()) {
+            WeightBuf& e = it->second;
+            if (!e.owner.expired() && e.numel == W.numel() && e.host == W.data_ptr()) return e.buf;
+            if (e.buf) clReleaseMemObject(e.buf);
+            weight_cache_.erase(it);
+        }
+        for (auto i = weight_cache_.begin(); i != weight_cache_.end();) {   // drop dead entries
+            if (i->second.owner.expired()) {
+                if (i->second.buf) clReleaseMemObject(i->second.buf);
+                i = weight_cache_.erase(i);
+            } else ++i;
+        }
+        cl_int err = CL_SUCCESS;
+        cl_mem b = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                  W.numel() * sizeof(float), const_cast<float*>(W.data_ptr()), &err);
+        if (!b || err != CL_SUCCESS) return nullptr;
+        weight_cache_[W.storage.get()] = WeightBuf{ W.storage, b, W.numel(), W.data_ptr() };
+        return b;
+    }
 #endif
 
 public:
+#if defined(NF_USE_OPENCL)
+    ~OpenCLBackend() override { release_weights(); }
+#endif
+
+    void gemm_weight(Tensor const& x, Tensor const& W, Tensor& C) const override {
+#if defined(NF_USE_OPENCL)
+        if (available_ && dispatch_gemm(x, W, C, 1.f, 0.f, false, true, /*b_is_weight=*/true)) return;
+#endif
+        fallback_.gemm(x, W, C, 1.f, 0.f, false, true);
+    }
+
     BackendType type()  const override { return BackendType::OPENCL; }
     bool is_available() const override { return available_; }
     std::string device_info() const override { return info_; }
@@ -187,7 +238,8 @@ private:
     // (views) still fall back to CPU rather than silently computing the
     // wrong thing, since the kernel assumes tightly-packed rows.
     bool dispatch_gemm(Tensor const& A, Tensor const& B, Tensor& C,
-                        float alpha, float beta, bool tA, bool tB) const {
+                        float alpha, float beta, bool tA, bool tB,
+                        bool b_is_weight = false) const {
         if (A.ndim() != 2 || B.ndim() != 2 || C.ndim() != 2) return false;
 
         int M = tA ? A.dim(1) : A.dim(0);
@@ -200,7 +252,7 @@ private:
         // tiled gemm would waste 31/32 of every tile, so use the dedicated
         // memory-bound GEMV kernel. Falls through to the tiled kernel if the
         // GEMV kernel can't be built or dispatched.
-        if (M == 1 && !tA && tB && dispatch_gemv(A, B, C, alpha, beta)) return true;
+        if (M == 1 && !tA && tB && dispatch_gemv(A, B, C, alpha, beta, b_is_weight)) return true;
 
         cl_kernel k = kernel_manager_.gemm_kernel(tA, tB);
         cl_context ctx = kernel_manager_.context();
@@ -210,13 +262,17 @@ private:
         cl_int err = CL_SUCCESS;
         cl_mem bufA = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                                       A.numel() * sizeof(float), const_cast<float*>(A.data_ptr()), &err);
-        cl_mem bufB = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                                      B.numel() * sizeof(float), const_cast<float*>(B.data_ptr()), &err);
+        // Model weights stay resident on the device (uploaded once); everything
+        // else is uploaded per call as before.
+        cl_mem bufB = b_is_weight
+            ? weight_buffer(B, ctx)
+            : clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                             B.numel() * sizeof(float), const_cast<float*>(B.data_ptr()), &err);
         cl_mem bufC = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
                                       C.numel() * sizeof(float), C.data_ptr(), &err);
         if (!bufA || !bufB || !bufC) {
             if (bufA) clReleaseMemObject(bufA);
-            if (bufB) clReleaseMemObject(bufB);
+            if (bufB && !b_is_weight) clReleaseMemObject(bufB);
             if (bufC) clReleaseMemObject(bufC);
             return false;
         }
@@ -250,7 +306,7 @@ private:
         }
 
         clReleaseMemObject(bufA);
-        clReleaseMemObject(bufB);
+        if (!b_is_weight) clReleaseMemObject(bufB);
         clReleaseMemObject(bufC);
         return ok;
     }
@@ -259,7 +315,7 @@ private:
     // [N, K], C = y). Precondition (checked by dispatch_gemm): M == 1,
     // !transA, transB, tightly-packed 2D tensors.
     bool dispatch_gemv(Tensor const& A, Tensor const& B, Tensor& C,
-                       float alpha, float beta) const {
+                       float alpha, float beta, bool b_is_weight = false) const {
         const int N = B.dim(0);
         const int K = B.dim(1);
         if (N <= 0 || K <= 0 || A.numel() != K || C.numel() != N) return false;
@@ -272,13 +328,15 @@ private:
         cl_int err = CL_SUCCESS;
         cl_mem bufX = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                                       A.numel() * sizeof(float), const_cast<float*>(A.data_ptr()), &err);
-        cl_mem bufW = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                                      B.numel() * sizeof(float), const_cast<float*>(B.data_ptr()), &err);
+        cl_mem bufW = b_is_weight
+            ? weight_buffer(B, ctx)
+            : clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                             B.numel() * sizeof(float), const_cast<float*>(B.data_ptr()), &err);
         cl_mem bufY = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
                                       C.numel() * sizeof(float), C.data_ptr(), &err);
         if (!bufX || !bufW || !bufY) {
             if (bufX) clReleaseMemObject(bufX);
-            if (bufW) clReleaseMemObject(bufW);
+            if (bufW && !b_is_weight) clReleaseMemObject(bufW);
             if (bufY) clReleaseMemObject(bufY);
             return false;
         }
@@ -305,7 +363,7 @@ private:
             ok = (err == CL_SUCCESS);
         }
         clReleaseMemObject(bufX);
-        clReleaseMemObject(bufW);
+        if (!b_is_weight) clReleaseMemObject(bufW);
         clReleaseMemObject(bufY);
         return ok;
     }

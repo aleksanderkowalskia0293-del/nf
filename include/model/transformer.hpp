@@ -25,6 +25,7 @@
 #include "batch.hpp"
 #include "tokenizer.hpp"
 #include <vector>
+#include <numeric>
 #include <string>
 #include <random>
 #include <stdexcept>
@@ -140,29 +141,44 @@ inline bool filter_probs(Tensor& logits, float temperature, float top_p, int top
     // back would add transfer overhead with no parallelism win at this size.
     ops::softmax_inplace(logits);
 
-    // Top-k: zero out everything outside the k highest-probability tokens
-    if (top_k > 0 && top_k < n) {
-        std::vector<std::pair<float,int>> sv(n);
-        for (int i = 0; i < n; ++i) sv[i] = {p[i], i};
-        std::partial_sort(sv.begin(), sv.begin() + top_k, sv.end(),
-                          [](auto const& a, auto const& b){ return a.first > b.first; });
-        for (int i = top_k; i < n; ++i) p[sv[i].second] = 0.f;
-    }
+    // Top-k / top-p WITHOUT sorting the whole vocabulary (150k entries * 2 sorts
+    // per token before). One reusable index buffer; top-k uses nth_element
+    // (O(n)); top-p only sorts the prefix of the ranking it actually needs,
+    // growing the sorted window geometrically. Selection semantics are unchanged.
+    if ((top_k > 0 && top_k < n) || top_p < 1.f) {
+        static thread_local std::vector<int> idx;
+        idx.resize((size_t)n);
+        std::iota(idx.begin(), idx.end(), 0);
+        auto cmp = [p](int a, int b) { return p[a] > p[b]; };
 
-    // Top-p (nucleus): keep the smallest set of tokens whose cumulative
-    // probability exceeds top_p.
-    if (top_p < 1.f) {
-        std::vector<std::pair<float,int>> sv(n);
-        for (int i = 0; i < n; ++i) sv[i] = {p[i], i};
-        std::sort(sv.begin(), sv.end(),
-                  [](auto const& a, auto const& b){ return a.first > b.first; });
-        float cum = 0.f;
-        for (int i = 0; i < n; ++i) {
-            cum += sv[i].first;
-            if (cum > top_p && i > 0) {
-                for (int j = i; j < n; ++j) p[sv[j].second] = 0.f;
-                break;
+        // Top-k: zero out everything outside the k highest-probability tokens
+        if (top_k > 0 && top_k < n) {
+            std::nth_element(idx.begin(), idx.begin() + top_k, idx.end(), cmp);
+            for (int i = top_k; i < n; ++i) p[idx[i]] = 0.f;
+            idx.resize((size_t)top_k);          // survivors; everything else is already 0
+        }
+
+        // Top-p (nucleus): keep the smallest set of tokens whose cumulative
+        // probability exceeds top_p.
+        if (top_p < 1.f) {
+            const size_t m = idx.size();
+            size_t sorted = 0, chunk = 64, cut = m;
+            float cum = 0.f;
+            bool found = false;
+            while (sorted < m && !found) {
+                size_t upto = std::min(m, sorted + chunk);
+                if (upto < m)
+                    std::nth_element(idx.begin() + sorted, idx.begin() + upto, idx.end(), cmp);
+                std::sort(idx.begin() + sorted, idx.begin() + upto, cmp);
+                for (size_t i = sorted; i < upto; ++i) {
+                    cum += p[idx[i]];
+                    if (cum > top_p && i > 0) { cut = i; found = true; break; }
+                }
+                sorted = upto;
+                chunk *= 4;
             }
+            if (found)
+                for (size_t j = cut; j < m; ++j) p[idx[j]] = 0.f;
         }
     }
 
@@ -255,6 +271,10 @@ public:
     ModelConfig                   cfg;
     std::vector<TransformerBlock> layers;
     std::vector<KVCache>          kv_caches;
+    // Token ids whose K/V rows currently sit in kv_caches (row i <-> token i).
+    // Lets generate() keep the longest common prefix of consecutive prompts
+    // (multi-turn chat / agent loops) instead of re-prefilling everything.
+    std::vector<int>              cached_tokens_;
 
     // Raw pointers into wm — valid as long as wm is alive
     Tensor* embed_w    {nullptr};
@@ -372,10 +392,56 @@ public:
     // -----------------------------------------------------------------------
     // KV-cache helpers
     // -----------------------------------------------------------------------
+    // Empty the cache. Reuses the existing buffers when the geometry is unchanged
+    // (O(1)); a full (re)allocation only happens on first use or after the
+    // context length / KV dtype / head layout changed. The old version
+    // re-allocated AND zero-filled max_seq_len * row_dim * 2 * n_layers floats on
+    // every call — tens of GB for long-context models.
     void reset_kv_cache() {
         auto dtype = static_cast<KVCacheDType>(cfg.kv_cache_dtype);
-        for (int l = 0; l < cfg.n_layers; ++l)
-            kv_caches[l] = KVCache(cfg.max_seq_len, cfg.n_kv_heads, cfg.d_head(), dtype);
+        bool same = (int)kv_caches.size() == cfg.n_layers;
+        for (int l = 0; same && l < cfg.n_layers; ++l) {
+            auto const& c = kv_caches[l];
+            same = c.max_seq_len == cfg.max_seq_len && c.n_kv_heads == cfg.n_kv_heads &&
+                   c.d_head == cfg.d_head() && c.dtype == dtype;
+        }
+        if (same) {
+            for (auto& c : kv_caches) c.reset();
+        } else {
+            kv_caches.resize(cfg.n_layers);
+            for (int l = 0; l < cfg.n_layers; ++l)
+                kv_caches[l] = KVCache(cfg.max_seq_len, cfg.n_kv_heads, cfg.d_head(), dtype);
+        }
+        cached_tokens_.clear();
+    }
+
+    // Roll every layer's cache back to its first `n` tokens (O(1)).
+    void truncate_cache(int n) {
+        for (auto& c : kv_caches) c.truncate(n);
+        if ((int)cached_tokens_.size() > n) cached_tokens_.resize((size_t)std::max(n, 0));
+    }
+
+    // Prepare the cache for generating from `prompt_ids` and return the token
+    // that must be fed first (the "pending" token). Keeps the longest cached
+    // prefix, prefills prompt[keep .. n-1) WITHOUT computing logits (no LM head),
+    // and leaves the LAST prompt token to be fed by the decode loop — so each
+    // prompt token enters the context exactly once (the old code prefilled the
+    // whole prompt and then fed prompt.back() a second time).
+    int prepare_prompt(std::vector<int> const& prompt_ids) {
+        if (prompt_ids.empty()) { reset_kv_cache(); return cfg.bos_token_id; }
+        const int n = (int)prompt_ids.size();
+        int keep = 0;
+        if (!cached_tokens_.empty() && (int)kv_caches.size() == cfg.n_layers &&
+            kv_caches[0].max_seq_len == cfg.max_seq_len) {
+            const int lim = std::min<int>(n - 1, (int)cached_tokens_.size());
+            while (keep < lim && cached_tokens_[keep] == prompt_ids[keep]) ++keep;
+        }
+        if (keep == 0) reset_kv_cache(); else truncate_cache(keep);
+        if (n - 1 > keep) {
+            std::vector<int> chunk(prompt_ids.begin() + keep, prompt_ids.end() - 1);
+            forward_normed(chunk, true);          // fills K/V only; logits are not needed
+        }
+        return prompt_ids.back();
     }
 
     // Total resident bytes across all layers' KV caches at the current dtype.
@@ -403,6 +469,15 @@ public:
     Tensor forward_normed(std::vector<int> const& token_ids, bool use_cache = true) {
         int T = (int)token_ids.size();
         if (T == 0) throw std::runtime_error("TransformerModel::forward: empty input");
+
+        // Keep cached_tokens_ in lock-step with the caches; if anything throws
+        // half way through the layers the caches are inconsistent -> drop them.
+        struct CacheGuard {
+            TransformerModel* m; bool active; bool ok{false};
+            ~CacheGuard() {
+                if (active && !ok) { for (auto& c : m->kv_caches) c.reset(); m->cached_tokens_.clear(); }
+            }
+        } guard{this, use_cache};
 
         // 1. Token embedding  [T, d_model]
         Tensor x = ops::embedding_lookup(*embed_w, token_ids);
@@ -461,6 +536,9 @@ public:
             if (wm.is_streaming() && !use_cache)
                 wm.free_layer(l);       // free immediately if no KV cache needed
         }
+
+        if (use_cache) cached_tokens_.insert(cached_tokens_.end(), token_ids.begin(), token_ids.end());
+        guard.ok = true;
 
         // 4. Final layer normalisation
         Tensor normed = like(x);
@@ -790,15 +868,10 @@ public:
             return generate_speculative(prompt_ids, gc, tok);
 
         GenerationResult result;
-        reset_kv_cache();
 
-        // ---- Prefill: run full prompt to populate the KV cache
-        if (!prompt_ids.empty())
-            forward(prompt_ids, true);
-
-        int last_token = prompt_ids.empty()
-                       ? cfg.bos_token_id
-                       : prompt_ids.back();
+        // ---- Prefill prompt[0..n-1) (reusing any cached prefix); the last
+        // prompt token is fed by the first decode step below.
+        int last_token = prepare_prompt(prompt_ids);
         result.token_ids = prompt_ids;
 
         DecodeState ds(gc, cfg.vocab_size, cfg.eos_token_id);
@@ -892,12 +965,7 @@ public:
                                           Drafter const&          drafter = nullptr)
     {
         GenerationResult result;
-        reset_kv_cache();
-
-        if (!prompt_ids.empty())
-            forward(prompt_ids, true);
-
-        int pending = prompt_ids.empty() ? cfg.bos_token_id : prompt_ids.back();
+        int pending = prepare_prompt(prompt_ids);
         result.token_ids = prompt_ids;
 
         DecodeState ds(gc, cfg.vocab_size, cfg.eos_token_id);
@@ -993,7 +1061,7 @@ public:
             if (kd > 0) {
                 int keep = base + 1 + accepted;
                 if (stop && last_was_draft) --keep;
-                for (auto& c : kv_caches) c.truncate(keep);
+                truncate_cache(keep);
             }
         }
 
@@ -1115,9 +1183,11 @@ public:
                 s->seq = SequenceState(cfg, (int)std::min<int64_t>(need, cfg.max_seq_len));
                 s->ds  = DecodeState(r.gc, cfg.vocab_size, cfg.eos_token_id);
                 s->rng.seed(seeds[i]);
-                if (r.prompt_ids.empty()) {
+                // The LAST prompt token is fed by the first decode step (so each
+                // prompt token enters the context once); prefill covers [0, n-1).
+                if (r.prompt_ids.size() <= 1) {
                     s->decoding = true;
-                    s->pending  = cfg.bos_token_id;
+                    s->pending  = r.prompt_ids.empty() ? cfg.bos_token_id : r.prompt_ids[0];
                 }
                 active.push_back(std::move(s));
             }
@@ -1135,7 +1205,7 @@ public:
                 Slot& s = *up;
                 auto const& r = reqs[s.req];
                 if (!s.decoding) {
-                    size_t remaining = r.prompt_ids.size() - s.prompt_pos;
+                    size_t remaining = (r.prompt_ids.size() - 1) - s.prompt_pos;
                     size_t len = opt.prefill_chunk > 0
                                ? std::min<size_t>(remaining, (size_t)opt.prefill_chunk)
                                : remaining;
@@ -1166,7 +1236,7 @@ public:
                         if (s.done) continue;
                         if (!s.decoding) {
                             s.prompt_pos += (size_t)spans[si].len;
-                            if (s.prompt_pos >= reqs[s.req].prompt_ids.size()) {
+                            if (s.prompt_pos >= reqs[s.req].prompt_ids.size() - 1) {
                                 s.decoding = true;
                                 s.pending  = reqs[s.req].prompt_ids.back();
                             }
