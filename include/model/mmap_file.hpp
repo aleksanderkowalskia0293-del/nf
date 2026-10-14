@@ -99,7 +99,7 @@ public:
         size = static_cast<size_t>(st.st_size);
 
         void* ptr = ::mmap(nullptr, size, PROT_READ,
-                           MAP_SHARED | MAP_POPULATE, fd_, 0);
+                           MAP_SHARED, fd_, 0);   // no MAP_POPULATE: it blocks load until the whole file is faulted in
         if (ptr == MAP_FAILED) {
             ::close(fd_); fd_ = -1;
             throw std::runtime_error("MmapFile: mmap failed");
@@ -136,6 +136,27 @@ public:
         T v;
         __builtin_memcpy(&v, data + byte_offset, sizeof(T));
         return v;
+    }
+
+    // Start asynchronous read-ahead of the whole mapping (best-effort).
+    //   Linux  : madvise(WILLNEED) — returns immediately, kernel reads in background
+    //   Windows: PrefetchVirtualMemory (Win8+, resolved dynamically)
+    // Replaces MAP_POPULATE, which made load() block until every page was resident
+    // (and, for models near the RAM limit, populated pages that were then evicted).
+    void prefetch() const {
+        if (!data || !size) return;
+#ifdef _WIN32
+        struct Range { PVOID VirtualAddress; SIZE_T NumberOfBytes; };
+        using Fn = BOOL (WINAPI*)(HANDLE, ULONG_PTR, Range*, ULONG);
+        if (HMODULE k = GetModuleHandleA("kernel32.dll")) {
+            if (auto fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(k, "PrefetchVirtualMemory")))) {
+                Range r{const_cast<uint8_t*>(data), size};
+                fn(GetCurrentProcess(), 1, &r, 0);
+            }
+        }
+#else
+        advise_willneed(0, size);
+#endif
     }
 
     // Advise the OS about access patterns (best-effort, no-op if unsupported)

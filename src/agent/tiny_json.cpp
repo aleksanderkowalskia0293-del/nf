@@ -2,7 +2,7 @@
 // NanoForge — Tiny JSON implementation  (tiny_json.cpp)
 // See include/agent/tiny_json.hpp for scope/limitations.
 // =============================================================================
-#include "../../include/agent/tiny_json.hpp"
+#include "tiny_json.hpp"
 #include <cctype>
 #include <sstream>
 

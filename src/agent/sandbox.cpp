@@ -1,7 +1,7 @@
 // =============================================================================
 // NanoForge — Sandbox support types implementation  (sandbox.cpp)
 // =============================================================================
-#include "../../include/agent/sandbox.hpp"
+#include "sandbox.hpp"
 
 namespace nf {
 namespace agent {

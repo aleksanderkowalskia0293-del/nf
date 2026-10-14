@@ -45,6 +45,7 @@
 #include <sstream>
 #include <functional>
 #include <array>
+#include <queue>
 #include <cstring>
 
 namespace nf {
@@ -520,12 +521,31 @@ namespace nf {
         // chunk, same as before.
         bool uses_gpt2_pretokenizer{ false };
 
+        // byte value -> token id of that single (possibly escaped) byte, built once so
+        // encode() does not build a std::string + hash lookup per input byte.
+        // Validated against vocab_index.size() in encode() so a vocab edited after
+        // detect_byte_escaping() silently falls back to the slow lookup.
+        std::array<int, 256> byte_tok{};
+        size_t               byte_tok_vocab_size{ (size_t)-1 };
+
+        void rebuild_byte_table() {
+            for (int c = 0; c < 256; ++c) {
+                std::string s = uses_byte_escaping
+                    ? bpe_byte_escape::byte_to_escaped_utf8((unsigned char)c)
+                    : std::string(1, (char)c);
+                auto it = vocab_index.find(s);
+                byte_tok[c] = (it != vocab_index.end()) ? it->second : unk_id;
+            }
+            byte_tok_vocab_size = vocab_index.size();
+        }
+
         void detect_byte_escaping() {
             bool has_literal_space = vocab_index.count(" ") > 0;
             std::string escaped_space = bpe_byte_escape::byte_to_escaped_utf8(' ');
             bool has_escaped_space = vocab_index.count(escaped_space) > 0;
             uses_byte_escaping = has_escaped_space && !has_literal_space;
             uses_gpt2_pretokenizer = uses_byte_escaping;
+            rebuild_byte_table();
         }
 
         // ---- Init from scratch (for testing / bootstrap) ---------------------
@@ -589,16 +609,20 @@ namespace nf {
                 // fire.
                 std::vector<int> tokens;
                 tokens.reserve(chunk.size());
-                for (unsigned char c : chunk) {
-                    std::string s = uses_byte_escaping
-                        ? bpe_byte_escape::byte_to_escaped_utf8(c)
-                        : std::string(1, (char)c);
-                    auto it = vocab_index.find(s);
-                    tokens.push_back(it != vocab_index.end() ? it->second : unk_id);
+                if (byte_tok_vocab_size == vocab_index.size()) {
+                    for (unsigned char c : chunk) tokens.push_back(byte_tok[c]);
+                } else {
+                    for (unsigned char c : chunk) {
+                        std::string s = uses_byte_escaping
+                            ? bpe_byte_escape::byte_to_escaped_utf8(c)
+                            : std::string(1, (char)c);
+                        auto it = vocab_index.find(s);
+                        tokens.push_back(it != vocab_index.end() ? it->second : unk_id);
+                    }
                 }
 
                 // Apply BPE merges within this chunk only.
-                tokens = apply_merges(tokens);
+                apply_merges_inplace(tokens);
 
                 ids.insert(ids.end(), tokens.begin(), tokens.end());
             }
@@ -757,38 +781,64 @@ namespace nf {
         }
 
     private:
-        std::vector<int> apply_merges(std::vector<int> tokens) const {
-            if (merges.empty()) return tokens;
+        // BPE merge application in O(n log n): a doubly linked list of symbols plus a
+        // min-heap of candidate pairs ordered by (rank, position). The old
+        // implementation rescanned the whole chunk and did an O(n) vector::erase for
+        // EVERY merge — O(n^2) per chunk, which blows up on long chunks (a plain-byte
+        // vocab treats the entire input as one chunk; long digit / punctuation /
+        // base64 / minified-JSON runs do the same on GPT-2-style vocabs).
+        // Result is identical: always merge the lowest-rank pair, leftmost first.
+        void apply_merges_inplace(std::vector<int>& tokens) const {
+            const int n = (int)tokens.size();
+            if (merges.empty() || n < 2) return;
 
-            bool changed = true;
-            while (changed && tokens.size() > 1) {
-                changed = false;
-                // Find the highest-priority (lowest rank) applicable merge.
-                // O(1) rank lookup via merge_rank -- see the field comment
-                // above for why this matters at real vocabulary scale.
-                int best_pos = -1;
-                int best_rank = (int)merges.size();
-                int best_id = -1;
-
-                for (int i = 0; i + 1 < (int)tokens.size(); ++i) {
-                    auto rit = merge_rank.find({ tokens[i], tokens[i + 1] });
-                    if (rit == merge_rank.end()) continue;
-                    int rank = rit->second;
-                    if (rank < best_rank) {
-                        auto mit = merge_map.find({ tokens[i], tokens[i + 1] });
-                        if (mit == merge_map.end()) continue;  // rank known but no target id
-                        best_rank = rank;
-                        best_pos = i;
-                        best_id = mit->second;
-                    }
+            struct Cand { int rank, left, right, lid, rid, merged; };
+            struct Cmp {
+                bool operator()(Cand const& a, Cand const& b) const {   // min-heap
+                    return a.rank != b.rank ? a.rank > b.rank : a.left > b.left;
                 }
+            };
+            std::vector<int> next(n), prev(n);
+            std::vector<char> alive(n, 1);
+            for (int i = 0; i < n; ++i) { next[i] = i + 1 < n ? i + 1 : -1; prev[i] = i - 1; }
 
-                if (best_pos >= 0) {
-                    tokens[best_pos] = best_id;
-                    tokens.erase(tokens.begin() + best_pos + 1);
-                    changed = true;
-                }
+            std::vector<Cand> store;
+            store.reserve((size_t)n);
+            std::priority_queue<Cand, std::vector<Cand>, Cmp> heap(Cmp{}, std::move(store));
+
+            auto push = [&](int l, int r) {
+                if (l < 0 || r < 0) return;
+                std::pair<int,int> key{ tokens[l], tokens[r] };
+                auto rit = merge_rank.find(key);
+                if (rit == merge_rank.end()) return;
+                auto mit = merge_map.find(key);
+                if (mit == merge_map.end()) return;      // rank known but no target id
+                heap.push(Cand{ rit->second, l, r, tokens[l], tokens[r], mit->second });
+            };
+            for (int i = 0; i + 1 < n; ++i) push(i, i + 1);
+
+            while (!heap.empty()) {
+                Cand c = heap.top(); heap.pop();
+                // Skip stale entries (a neighbour was merged away or changed since push).
+                if (!alive[c.left] || !alive[c.right] || next[c.left] != c.right ||
+                    tokens[c.left] != c.lid || tokens[c.right] != c.rid)
+                    continue;
+                tokens[c.left] = c.merged;
+                alive[c.right] = 0;
+                next[c.left]   = next[c.right];
+                if (next[c.right] >= 0) prev[next[c.right]] = c.left;
+                push(prev[c.left], c.left);
+                push(c.left, next[c.left]);
             }
+
+            int w = 0;
+            for (int i = 0; i < n; ++i)
+                if (alive[i]) tokens[w++] = tokens[i];
+            tokens.resize((size_t)w);
+        }
+
+        std::vector<int> apply_merges(std::vector<int> tokens) const {
+            apply_merges_inplace(tokens);
             return tokens;
         }
     };

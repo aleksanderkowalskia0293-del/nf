@@ -1,8 +1,8 @@
 // =============================================================================
 // NanoForge Tests — Tensor & Ops
 // =============================================================================
-#include "../include/model/tensor.hpp"
-#include "../include/model/ops.hpp"
+#include "tensor.hpp"
+#include "ops.hpp"
 #include <cmath>
 #include <iostream>
 #include <cassert>

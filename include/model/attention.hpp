@@ -13,11 +13,29 @@
 #include "kv_cache.hpp"
 #include <string>
 #include <vector>
+#include <cstdint>
+#include <stdexcept>
 #include <cmath>
 #include <limits>
 #include <algorithm>
 
 namespace nf {
+
+// ---------------------------------------------------------------------------
+// RaggedSeq — one sequence's slice of a ragged batch.
+//
+// A "ragged batch" packs the tokens of several independent sequences,
+// back-to-back, into one [N, d_model] activation matrix (N = sum of lens).
+// Sequence i owns rows [offset, offset + len). Prefill spans have len > 1,
+// decode spans len == 1; both can be mixed freely in the same batch. `cache`
+// is THAT sequence's KV cache for the layer being run (never shared between
+// sequences, never null on the batched path).
+// ---------------------------------------------------------------------------
+struct RaggedSeq {
+    int      offset{0};
+    int      len{0};
+    KVCache* cache{nullptr};
+};
 
 // ---------------------------------------------------------------------------
 // AttentionBlock
@@ -120,7 +138,7 @@ public:
         // paths materialize a contiguous f32 buffer for the GEMMs below;
         // F32 caches skip this copy entirely via has_raw_f32()). Declared
         // here so its lifetime covers the Tensor::from_ptr views into it.
-        std::vector<float> K_dequant, V_dequant;
+        static thread_local UninitVec<float> K_dequant, V_dequant;
 
         if (kv_cache) {
             kv_cache->append(K.data_ptr(), V.data_ptr(), T);
@@ -135,49 +153,138 @@ public:
                 // buffers. Cost is O(ctx_len * d_kv) per forward call —
                 // small next to the GEMMs it feeds, and the point of
                 // quantizing is to shrink resident memory, not compute.
+                // Scratch is reused across layers/calls (no zero-fill) and the
+                // conversion (F16C / int8 scale) runs on the pool.
                 K_dequant.resize((size_t)ctx_len * d_kv);
                 V_dequant.resize((size_t)ctx_len * d_kv);
-                kv_cache->dequant_into(ctx_len, K_dequant.data(), V_dequant.data());
-                K_ctx = Tensor::from_ptr(K_dequant.data(), {ctx_len, d_kv});
-                V_ctx = Tensor::from_ptr(V_dequant.data(), {ctx_len, d_kv});
+                float* kp = K_dequant.data();
+                float* vp = V_dequant.data();
+                KVCache const* kc = kv_cache;
+                if ((int64_t)ctx_len * d_kv >= 65536)
+                    ops::parallel_for(ctx_len, [&](int64_t r0, int64_t r1) {
+                        kc->dequant_rows((int)r0, (int)r1, kp, vp);
+                    });
+                else
+                    kc->dequant_into(ctx_len, kp, vp);
+                K_ctx = Tensor::from_ptr(kp, {ctx_len, d_kv});
+                V_ctx = Tensor::from_ptr(vp, {ctx_len, d_kv});
             }
         } else {
             K_ctx = K;
             V_ctx = V;
         }
 
-        // --- Reshape for multi-head attention ------------------------------
-        // Q  : [T,        n_heads,    d_head]  -> [n_heads, T,       d_head]
-        // K,V: [ctx_len, n_kv_heads, d_head]  -> [n_kv_heads, ctx_len, d_head]
-        Tensor Qr = reshape_heads(Q, T,       n_heads,    d_head);
-        Tensor Kr = reshape_heads(K_ctx, ctx_len, n_kv_heads, d_head);
-        Tensor Vr = reshape_heads(V_ctx, ctx_len, n_kv_heads, d_head);
-
-        // --- GQA: expand K,V heads if needed -------------------------------
-        Tensor Kr_exp = Kr, Vr_exp = Vr;
-        if (n_kv_heads != n_heads) {
-            Kr_exp = expand_kv_heads(Kr, n_heads / n_kv_heads);
-            Vr_exp = expand_kv_heads(Vr, n_heads / n_kv_heads);
-        }
-
-        // --- Scaled dot-product attention ----------------------------------
+        // --- Reshape / GQA-expand / SDP / merge -----------------------------
+        // Causal mask is only meaningful for autoregressive decoding.
+        // When using KV cache with T==1, the new token should attend to all past tokens,
+        // so no mask is applied in that single-token decode case.
         bool causal = use_causal_mask;
         if (causal) {
-            // Causal mask is only meaningful for autoregressive decoding.
-            // When using KV cache with T==1, the new token should attend to all past tokens,
-            // so no mask is applied in that single-token decode case.
             if (kv_cache && T == 1) causal = false;
             else if (kv_cache == nullptr || T > 1) causal = true;
             else causal = false;
         }
 
-        Tensor attn_out = sdp_heads(Qr, Kr_exp, Vr_exp, T, ctx_len, causal);
-
-        // --- Merge heads  [T, d_model] -------------------------------------
-        Tensor merged({T, d_model});
-        merge_heads(attn_out, merged, T, n_heads, d_head);
+        // CPU: attend straight out of the cache layout. The old path copied
+        // the WHOLE context into [n_kv, ctx, d_h] (reshape_heads) and then
+        // again into [n_heads, ctx, d_h] (expand_kv_heads) for every layer of
+        // every token — memory traffic that grows with context and rivals the
+        // weights themselves. GPU keeps the dense path (needs those layouts).
+        Tensor merged = compute::gpu_active()
+            ? attend_dense(Q, K_ctx, V_ctx, T, ctx_len, causal)
+            : attend_cpu_strided(Q, K_ctx.data_ptr(), V_ctx.data_ptr(), T, ctx_len, causal);
 
         // --- Output projection ---------------------------------------------
+        Tensor out = compute::linear(merged, *Wo);
+        if (bo) ops::add_bias_inplace(out, *bo);
+        return out;
+    }
+
+    // -----------------------------------------------------------------------
+    // forward_batch — attention for a RAGGED BATCH of independent sequences.
+    //
+    //   x    : [N, d_model]  tokens of every sequence, packed back-to-back
+    //   seqs : one RaggedSeq per sequence (rows [offset, offset+len) of x,
+    //          plus that sequence's own KV cache for this layer)
+    //   returns [N, d_model]
+    //
+    // What is batched, and what deliberately is not:
+    //   * Q/K/V/O projections run as ONE GEMM over all N rows. During decode
+    //     this is the whole point: the weight matrices (the dominant memory
+    //     traffic) are streamed once per step for ALL sequences instead of
+    //     once per sequence.
+    //   * RoPE, KV-cache append and the attention itself are per-sequence:
+    //     every sequence has its own position offset and its own context
+    //     length, so there is no single [B, ctx] tensor to batch over.
+    //   * Output is mathematically identical to calling forward() on each
+    //     sequence separately with its own cache (verified by test_batch).
+    // -----------------------------------------------------------------------
+    Tensor forward_batch(Tensor const& x, std::vector<RaggedSeq> const& seqs) const {
+        const int N = x.dim(0);
+        {
+            int64_t total = 0;
+            for (auto const& s : seqs) {
+                if (!s.cache || s.len <= 0 || s.offset != total)
+                    throw std::runtime_error("AttentionBlock::forward_batch: malformed RaggedSeq");
+                total += s.len;
+            }
+            if (total != N)
+                throw std::runtime_error("AttentionBlock::forward_batch: spans do not cover input rows");
+        }
+
+        Tensor Q = compute::linear(x, *Wq);
+        Tensor K = compute::linear(x, *Wk);
+        Tensor V = compute::linear(x, *Wv);
+        if (bq) ops::add_bias_inplace(Q, *bq);
+        if (bk) ops::add_bias_inplace(K, *bk);
+        if (bv) ops::add_bias_inplace(V, *bv);
+
+        // Per-sequence RoPE (position = that sequence's own cache length) and
+        // KV-cache append. Order matches forward(): rotate, then append.
+        // `pre_used` is remembered so the causal offset can be derived below.
+        for (auto const& s : seqs) {
+            float* q = Q.data_ptr() + (size_t)s.offset * d_model;
+            float* k = K.data_ptr() + (size_t)s.offset * d_kv;
+            float* v = V.data_ptr() + (size_t)s.offset * d_kv;
+            if (use_rope) {
+                auto& rc = global_rope_cache();
+                rc.apply(q, s.len, n_heads,    s.cache->used);
+                rc.apply(k, s.len, n_kv_heads, s.cache->used);
+            }
+            s.cache->append(k, v, s.len);
+        }
+
+        Tensor merged({N, d_model});
+
+        if (compute::gpu_active()) {
+            // GPU backends use a single un-locked queue (see sdp_heads), so
+            // sequences are processed one after another through the exact
+            // same dense path forward() uses. Projections above are still
+            // batched, which is where the GPU win is.
+            for (auto const& s : seqs) {
+                const int T = s.len, ctx_len = s.cache->used;
+                std::vector<float> Kd, Vd;
+                Tensor K_ctx, V_ctx;
+                if (s.cache->has_raw_f32()) {
+                    K_ctx = Tensor::from_ptr(const_cast<float*>(s.cache->raw_f32_K()), {ctx_len, d_kv});
+                    V_ctx = Tensor::from_ptr(const_cast<float*>(s.cache->raw_f32_V()), {ctx_len, d_kv});
+                } else {
+                    Kd.resize((size_t)ctx_len * d_kv);
+                    Vd.resize((size_t)ctx_len * d_kv);
+                    s.cache->dequant_into(ctx_len, Kd.data(), Vd.data());
+                    K_ctx = Tensor::from_ptr(Kd.data(), {ctx_len, d_kv});
+                    V_ctx = Tensor::from_ptr(Vd.data(), {ctx_len, d_kv});
+                }
+                Tensor Qs = Q.row_slice(s.offset, T);
+                bool causal = use_causal_mask && T > 1;
+                Tensor m = attend_dense(Qs, K_ctx, V_ctx, T, ctx_len, causal);
+                std::copy(m.data_ptr(), m.data_ptr() + (size_t)T * d_model,
+                          merged.data_ptr() + (size_t)s.offset * d_model);
+            }
+        } else {
+            attend_batch_cpu(Q, merged, seqs);
+        }
+
         Tensor out = compute::linear(merged, *Wo);
         if (bo) ops::add_bias_inplace(out, *bo);
         return out;
@@ -205,19 +312,71 @@ public:
     static void flash_attn_head(float const* Q, float const* K, float const* V,
                                  float* O, int T, int ctx_len, int d_h,
                                  float scale, bool causal) {
+        flash_attn_head_strided(Q, d_h, K, d_h, V, d_h, O, d_h,
+                                T, ctx_len, d_h, scale, causal);
+    }
+
+    // Same algorithm as flash_attn_head, but every operand is addressed with an
+    // explicit ROW STRIDE (in floats) instead of assuming rows of d_h
+    // contiguous floats. This lets one head be read straight out of a
+    // [rows, n_heads * d_head] activation / KV-cache buffer (stride =
+    // n_heads * d_head, base pointer offset by head * d_head) without first
+    // reshaping to [n_heads, rows, d_head] — which the batched path needs so
+    // it can attend per (sequence, head) without any per-sequence copies.
+    //   Q : T rows,       row stride ldq     O : T rows,       row stride ldo
+    //   K : ctx_len rows, row stride ldk     V : ctx_len rows, row stride ldv
+    // Copy-free CPU attention. Q:[T, n_heads*d_head]; Kc/Vc:[ctx_len, d_kv]
+    // (cache layout, GQA handled by indexing kv head h / rep). Writes the merged
+    // [T, n_heads*d_head] result directly (no reshape / expand / merge passes).
+    Tensor attend_cpu_strided(Tensor const& Q, float const* Kc, float const* Vc,
+                              int T, int ctx_len, bool causal) const {
+        const bool has_custom_scale = (attention_multiplier != 0.0f);
+        const float scale = has_custom_scale ? attention_multiplier
+                                             : 1.f / std::sqrt((float)d_head);
+        const int D   = n_heads * d_head;
+        const int rep = std::max(1, n_heads / std::max(1, n_kv_heads));
+        Tensor merged = Tensor::uninit(Shape{T, D});
+        float*       po = merged.data_ptr();
+        float const* pq = Q.data_ptr();
+        const int ldq = Q.dim(1);
+        ops::parallel_for(n_heads, [&](int64_t h0, int64_t h1) {
+            for (int64_t h = h0; h < h1; ++h) {
+                const int g = (int)(h / rep);
+                flash_attn_head_strided(pq + h * d_head, ldq,
+                                        Kc + (size_t)g * d_head, d_kv,
+                                        Vc + (size_t)g * d_head, d_kv,
+                                        po + h * d_head, D,
+                                        T, ctx_len, d_head, scale, causal);
+            }
+        }, n_heads);
+        return merged;
+    }
+
+    static void flash_attn_head_strided(float const* Q, int ldq,
+                                         float const* K, int ldk,
+                                         float const* V, int ldv,
+                                         float* O, int ldo,
+                                         int T, int ctx_len, int d_h,
+                                         float scale, bool causal) {
         constexpr int kBr = 64;   // query rows per tile
         constexpr int kBc = 64;   // key/value rows per tile
 
-        std::vector<float> m(kBr), l(kBr);
-        std::vector<float> acc((size_t)kBr * d_h);
-        std::vector<float> s_tile((size_t)kBr * kBc);
+        // Per-thread scratch: no heap allocation / zero-fill per head call.
+        static thread_local std::vector<float> m_s, l_s, acc_s, s_s;
+        if (m_s.size() < (size_t)kBr) { m_s.resize(kBr); l_s.resize(kBr); }
+        if (acc_s.size() < (size_t)kBr * d_h) acc_s.resize((size_t)kBr * d_h);
+        if (s_s.size() < (size_t)kBr * kBc) s_s.resize((size_t)kBr * kBc);
+        float* const m = m_s.data();
+        float* const l = l_s.data();
+        float* const acc = acc_s.data();
+        float* const s_tile = s_s.data();
 
         for (int q0 = 0; q0 < T; q0 += kBr) {
             int br = std::min(kBr, T - q0);
 
-            std::fill(m.begin(), m.begin() + br, -std::numeric_limits<float>::infinity());
-            std::fill(l.begin(), l.begin() + br, 0.f);
-            std::fill(acc.begin(), acc.begin() + (size_t)br * d_h, 0.f);
+            std::fill(m, m + br, -std::numeric_limits<float>::infinity());
+            std::fill(l, l + br, 0.f);
+            std::fill(acc, acc + (size_t)br * d_h, 0.f);
 
             // With a causal mask, query row q0+qi can only see keys up to
             // (ctx_len - T) + q0 + qi (the "past" offset accounts for
@@ -235,12 +394,10 @@ public:
 
                 // s_tile[qi][kj] = scale * dot(Q[q0+qi], K[k0+kj])
                 for (int qi = 0; qi < br; ++qi) {
-                    float const* qrow = Q + (size_t)(q0 + qi) * d_h;
+                    float const* qrow = Q + (size_t)(q0 + qi) * ldq;
                     for (int kj = 0; kj < bc; ++kj) {
-                        float const* krow = K + (size_t)(k0 + kj) * d_h;
-                        float dot = 0.f;
-                        for (int d = 0; d < d_h; ++d) dot += qrow[d] * krow[d];
-                        s_tile[(size_t)qi * kBc + kj] = dot * scale;
+                        float const* krow = K + (size_t)(k0 + kj) * ldk;
+                        s_tile[(size_t)qi * kBc + kj] = simd::dot_f32(qrow, krow, d_h) * scale;
                     }
                 }
 
@@ -270,12 +427,8 @@ public:
                     float m_prev = m[qi];
                     float m_new  = std::max(m_prev, blk_max);
 
-                    float blk_sum = 0.f;
-                    for (int kj = 0; kj < bc; ++kj) {
-                        float p = std::exp(srow[kj] - m_new);
-                        srow[kj] = p;               // reuse s_tile as the exp'd weights
-                        blk_sum += p;
-                    }
+                    // srow <- exp(srow - m_new) in place (vector exp), returns the sum
+                    float blk_sum = simd::exp_sub_sum_f32(srow, bc, m_new);
 
                     // Rescale previous accumulators to the new max.
                     float correction = (m_prev == -std::numeric_limits<float>::infinity())
@@ -286,11 +439,8 @@ public:
                     if (correction != 1.f)
                         for (int d = 0; d < d_h; ++d) arow[d] *= correction;
 
-                    for (int kj = 0; kj < bc; ++kj) {
-                        float w = srow[kj];
-                        float const* vrow = V + (size_t)(k0 + kj) * d_h;
-                        for (int d = 0; d < d_h; ++d) arow[d] += w * vrow[d];
-                    }
+                    for (int kj = 0; kj < bc; ++kj)
+                        simd::axpy_f32(arow, srow[kj], V + (size_t)(k0 + kj) * ldv, d_h);
 
                     m[qi] = m_new;
                 }
@@ -300,10 +450,97 @@ public:
             for (int qi = 0; qi < br; ++qi) {
                 float inv_l = (l[qi] > 0.f) ? (1.f / l[qi]) : 0.f;
                 float const* arow = &acc[(size_t)qi * d_h];
-                float* orow = O + (size_t)(q0 + qi) * d_h;
+                float* orow = O + (size_t)(q0 + qi) * ldo;
                 for (int d = 0; d < d_h; ++d) orow[d] = arow[d] * inv_l;
             }
         }
+    }
+
+private:
+    // Dense (per-sequence) multi-head attention over an already-projected,
+    // already-rotated Q [T, d_model] and a materialised K/V context
+    // [ctx_len, d_kv]. Shared by forward() and by the GPU branch of
+    // forward_batch(). Returns the merged heads [T, d_model] (before the
+    // output projection).
+    Tensor attend_dense(Tensor const& Q, Tensor const& K_ctx, Tensor const& V_ctx,
+                        int T, int ctx_len, bool causal) const {
+        // Q  : [T,        n_heads,    d_head]  -> [n_heads, T,       d_head]
+        // K,V: [ctx_len, n_kv_heads, d_head]  -> [n_kv_heads, ctx_len, d_head]
+        Tensor Qr = reshape_heads(Q, T,       n_heads,    d_head);
+        Tensor Kr = reshape_heads(K_ctx, ctx_len, n_kv_heads, d_head);
+        Tensor Vr = reshape_heads(V_ctx, ctx_len, n_kv_heads, d_head);
+
+        // GQA: expand K,V heads if needed
+        Tensor Kr_exp = Kr, Vr_exp = Vr;
+        if (n_kv_heads != n_heads) {
+            Kr_exp = expand_kv_heads(Kr, n_heads / n_kv_heads);
+            Vr_exp = expand_kv_heads(Vr, n_heads / n_kv_heads);
+        }
+
+        Tensor attn_out = sdp_heads(Qr, Kr_exp, Vr_exp, T, ctx_len, causal);
+
+        Tensor merged({T, d_model});
+        merge_heads(attn_out, merged, T, n_heads, d_head);
+        return merged;
+    }
+
+    // CPU attention for a ragged batch. Works directly on the packed
+    // activation layout and on each cache's own storage:
+    //   * no [n_heads, T, d_head] reshape copies,
+    //   * no GQA K/V expansion (a query head just indexes its KV group),
+    //   * no per-sequence Tensor allocations.
+    // One task per (sequence, head); tasks are submitted individually (not
+    // pre-chunked) so the pool load-balances sequences of very different
+    // context lengths — a 2000-token prefill and a 10-token decode in the
+    // same batch would otherwise leave most threads idle behind a static
+    // split.
+    void attend_batch_cpu(Tensor const& Q, Tensor& merged,
+                          std::vector<RaggedSeq> const& seqs) const {
+        const int S   = (int)seqs.size();
+        const int rep = n_heads / n_kv_heads;
+        const bool has_custom_scale = (attention_multiplier != 0.0f);
+        const float scale = has_custom_scale ? attention_multiplier
+                                             : 1.f / std::sqrt((float)d_head);
+
+        struct Ctx { float const* K{nullptr}; float const* V{nullptr}; int len{0}; };
+        std::vector<Ctx> ctx(S);
+        // Owns dequantized storage for F16/Q8_0 caches for the duration of
+        // this call (F32 caches are read in place and leave these empty).
+        std::vector<std::vector<float>> kdq(S), vdq(S);
+
+        auto prep = [&](int64_t i0, int64_t i1) {
+            for (int64_t i = i0; i < i1; ++i) {
+                KVCache const& c = *seqs[i].cache;
+                ctx[i].len = c.used;
+                if (c.has_raw_f32()) {
+                    ctx[i].K = c.raw_f32_K();
+                    ctx[i].V = c.raw_f32_V();
+                } else {
+                    kdq[i].resize((size_t)c.used * d_kv);
+                    vdq[i].resize((size_t)c.used * d_kv);
+                    c.dequant_into(c.used, kdq[i].data(), vdq[i].data());
+                    ctx[i].K = kdq[i].data();
+                    ctx[i].V = vdq[i].data();
+                }
+            }
+        };
+        ops::parallel_for(S, prep, S);
+
+        const int64_t n_tasks = (int64_t)S * n_heads;
+        ops::parallel_for(n_tasks, [&](int64_t t0, int64_t t1) {
+            for (int64_t t = t0; t < t1; ++t) {
+                const int s = (int)(t / n_heads);
+                const int h = (int)(t % n_heads);
+                const int g = h / rep;
+                RaggedSeq const& sq = seqs[s];
+                float const* Qh = Q.data_ptr() + (size_t)sq.offset * d_model + (size_t)h * d_head;
+                float const* Kh = ctx[s].K + (size_t)g * d_head;
+                float const* Vh = ctx[s].V + (size_t)g * d_head;
+                float*       Oh = merged.data_ptr() + (size_t)sq.offset * d_model + (size_t)h * d_head;
+                flash_attn_head_strided(Qh, d_model, Kh, d_kv, Vh, d_kv, Oh, d_model,
+                                        sq.len, ctx[s].len, d_head, scale, use_causal_mask);
+            }
+        }, (int)std::min<int64_t>(n_tasks, INT32_MAX));
     }
 
 private:

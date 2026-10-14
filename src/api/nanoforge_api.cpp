@@ -6,13 +6,14 @@
 #ifndef NF_BUILD_DLL
 #  define NF_BUILD_DLL
 #endif
-#include "../../include/api/nanoforge.h"
-#include "../../include/model/transformer.hpp"
-#include "../../include/model/tokenizer.hpp"
-#include "../../include/model/generation_config.hpp"
-#include "../../include/model/kv_cache.hpp"
-#include "../../include/backend/backend.hpp"
-#include "../../include/backend/simd_gemm.hpp"
+#include "nanoforge.h"
+#include "transformer.hpp"
+#include "tokenizer.hpp"
+#include "generation_config.hpp"
+#include "kv_cache.hpp"
+#include "batch.hpp"
+#include "backend.hpp"
+#include "simd_gemm.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -85,6 +86,8 @@ struct NfModel_t {
     // header doc — unaffected by nf_reset_context() since that only
     // touches the KV cache, not generation config.
     std::vector<std::string>              stop_strings;
+    // Speculative-decoding stats of the last nf_generate_text/_ids call.
+    NfSpecStats                           last_spec{};
 
     bool ready() const { return model != nullptr; }
 };
@@ -114,6 +117,9 @@ static NfModelParams config_to_params(nf::ModelConfig const& c) {
     p.frequency_penalty    = c.frequency_penalty;
     p.presence_penalty     = c.presence_penalty;
     p.no_repeat_ngram_size = c.no_repeat_ngram_size;
+    p.spec_draft_tokens    = c.spec_draft_tokens;
+    p.spec_ngram_max       = c.spec_ngram_max;
+    p.spec_ngram_min       = c.spec_ngram_min;
     return p;
 }
 
@@ -139,6 +145,9 @@ static nf::ModelConfig params_to_config(NfModelParams const& p) {
     c.frequency_penalty    = p.frequency_penalty;
     c.presence_penalty     = p.presence_penalty;
     c.no_repeat_ngram_size = p.no_repeat_ngram_size;
+    c.spec_draft_tokens    = p.spec_draft_tokens;
+    c.spec_ngram_max       = p.spec_ngram_max > 0 ? p.spec_ngram_max : 3;   // 0 (zero-init) -> default
+    c.spec_ngram_min       = p.spec_ngram_min > 0 ? p.spec_ngram_min : 2;
     return c;
 }
 
@@ -271,6 +280,9 @@ NF_API NfStatus nf_set_generation_params(NfModel h, NfModelParams const* p) {
         c.frequency_penalty      = p->frequency_penalty;
         c.presence_penalty       = p->presence_penalty;
         c.no_repeat_ngram_size   = p->no_repeat_ngram_size;
+        c.spec_draft_tokens      = p->spec_draft_tokens;
+        c.spec_ngram_max         = p->spec_ngram_max > 0 ? p->spec_ngram_max : 3;
+        c.spec_ngram_min         = p->spec_ngram_min > 0 ? p->spec_ngram_min : 2;
         return NF_OK;
     NF_CATCH
 }
@@ -389,6 +401,9 @@ NF_API NfStatus nf_generate_text(NfModel         h,
         gc.frequency_penalty    = h->model->cfg.frequency_penalty;
         gc.presence_penalty     = h->model->cfg.presence_penalty;
         gc.no_repeat_ngram_size = h->model->cfg.no_repeat_ngram_size;
+        gc.spec_draft_tokens    = h->model->cfg.spec_draft_tokens;
+        gc.spec_ngram_max       = h->model->cfg.spec_ngram_max;
+        gc.spec_ngram_min       = h->model->cfg.spec_ngram_min;
         gc.stop_strings         = h->stop_strings;
 
         if (callback) {
@@ -400,6 +415,8 @@ NF_API NfStatus nf_generate_text(NfModel         h,
         }
 
         auto result = h->model->generate(prompt_ids, gc, h->tokenizer.get());
+        h->last_spec = NfSpecStats{ (int32_t)result.spec_passes, (int32_t)result.spec_proposed,
+                                    (int32_t)result.spec_accepted, (int32_t)result.tokens_generated };
 
         // Write output (full text or decoded ids)
         std::string out_str = result.text.empty() && h->tokenizer
@@ -439,6 +456,9 @@ NF_API NfStatus nf_generate_ids(NfModel         h,
         gc.frequency_penalty    = h->model->cfg.frequency_penalty;
         gc.presence_penalty     = h->model->cfg.presence_penalty;
         gc.no_repeat_ngram_size = h->model->cfg.no_repeat_ngram_size;
+        gc.spec_draft_tokens    = h->model->cfg.spec_draft_tokens;
+        gc.spec_ngram_max       = h->model->cfg.spec_ngram_max;
+        gc.spec_ngram_min       = h->model->cfg.spec_ngram_min;
         gc.stop_strings         = h->stop_strings;
 
         if (callback) {
@@ -450,11 +470,117 @@ NF_API NfStatus nf_generate_ids(NfModel         h,
         }
 
         auto result = h->model->generate(pids, gc, h->tokenizer.get());
+        h->last_spec = NfSpecStats{ (int32_t)result.spec_passes, (int32_t)result.spec_proposed,
+                                    (int32_t)result.spec_accepted, (int32_t)result.tokens_generated };
 
         int32_t cap = *in_out_len;
         int32_t n   = std::min((int32_t)result.token_ids.size(), cap);
         for (int32_t i = 0; i < n; ++i) out_ids[i] = (int32_t)result.token_ids[i];
         *in_out_len = n;
+        return NF_OK;
+    NF_CATCH
+}
+
+NF_API NfStatus nf_generate_batch(NfModel              h,
+                                    NfBatchItem*         items,
+                                    int32_t              n_items,
+                                    int32_t              max_batch_size,
+                                    int32_t              prefill_chunk,
+                                    NfBatchTokenCallback callback,
+                                    void*                user_data)
+{
+    NF_GUARD(h); NF_READY(h);
+    if (n_items < 0 || (n_items > 0 && !items)) return NF_ERR_INVALID_ARG;
+    NF_TRY
+        std::lock_guard<std::mutex> lk(h->mtx);
+        auto& model = *h->model;
+
+        // ---- Build requests -----------------------------------------------
+        // Items that fail validation get a per-item status and are simply not
+        // submitted; `idx_of[k]` maps submitted request k -> items[] index.
+        std::vector<nf::BatchRequest> reqs;
+        std::vector<int32_t>          idx_of;
+        reqs.reserve((size_t)n_items);
+        idx_of.reserve((size_t)n_items);
+
+        for (int32_t i = 0; i < n_items; ++i) {
+            NfBatchItem& it = items[i];
+            it.out_len = 0; it.n_total = 0; it.n_generated = 0; it.hit_eos = 0;
+            it.status = NF_OK;
+            if (it.out_text && it.out_text_cap > 0) it.out_text[0] = '\0';
+
+            std::vector<int> ids;
+            if (it.prompt_ids) {
+                if (it.n_prompt < 0) { it.status = NF_ERR_INVALID_ARG; continue; }
+                ids.assign(it.prompt_ids, it.prompt_ids + it.n_prompt);
+            } else if (it.prompt) {
+                if (h->tokenizer) {
+                    ids = h->tokenizer->encode(std::string(it.prompt), true);
+                } else {
+                    // Same no-tokenizer fallback as nf_generate_text:
+                    // raw bytes, offset by the special-token count (4).
+                    for (unsigned char c : std::string(it.prompt))
+                        ids.push_back(std::min((int)c + 4, model.cfg.vocab_size - 1));
+                }
+            } else {
+                it.status = NF_ERR_INVALID_ARG;   // neither prompt nor prompt_ids
+                continue;
+            }
+            if ((int)ids.size() > model.cfg.max_seq_len) { it.status = NF_ERR_CTX_FULL; continue; }
+
+            nf::BatchRequest rq;
+            rq.prompt_ids = std::move(ids);
+            nf::GenerationConfig& gc = rq.gc;
+            gc.max_new_tokens = it.max_tokens > 0 ? it.max_tokens : model.cfg.max_new_tokens;
+            gc.temperature    = model.cfg.temperature;
+            gc.top_p          = model.cfg.top_p;
+            gc.top_k          = model.cfg.top_k;
+            gc.do_sample      = model.cfg.do_sample;
+            gc.repetition_penalty   = model.cfg.repetition_penalty;
+            gc.frequency_penalty    = model.cfg.frequency_penalty;
+            gc.presence_penalty     = model.cfg.presence_penalty;
+            gc.no_repeat_ngram_size = model.cfg.no_repeat_ngram_size;
+            gc.stop_strings         = h->stop_strings;
+            if (callback) {
+                gc.on_token = [h, callback, user_data, i](int token_id) -> bool {
+                    std::string s = h->tokenizer ? h->tokenizer->decode_token(token_id) : "";
+                    return callback(user_data, i, (int32_t)token_id, s.c_str()) != 0;
+                };
+            }
+            reqs.push_back(std::move(rq));
+            idx_of.push_back(i);
+        }
+
+        // ---- Run -------------------------------------------------------------
+        nf::BatchOptions opt;
+        opt.max_batch_size = max_batch_size > 0 ? max_batch_size : opt.max_batch_size;
+        if (prefill_chunk > 0)      opt.prefill_chunk = prefill_chunk;
+        else if (prefill_chunk < 0) opt.prefill_chunk = 0;      // unlimited
+
+        auto results = model.generate_batch(reqs, h->tokenizer.get(), opt);
+
+        // ---- Copy results out -------------------------------------------------
+        for (size_t k = 0; k < results.size(); ++k) {
+            NfBatchItem& it = items[idx_of[k]];
+            auto const& r = results[k];
+            if (!r.ok()) { it.status = NF_ERR_INVALID_ARG; continue; }
+
+            it.n_total     = (int32_t)r.token_ids.size();
+            it.n_generated = (int32_t)r.tokens_generated;
+            it.hit_eos     = r.hit_eos ? 1 : 0;
+
+            if (it.out_ids && it.out_ids_cap > 0) {
+                int32_t n = std::min(it.n_total, it.out_ids_cap);
+                for (int32_t t = 0; t < n; ++t) it.out_ids[t] = (int32_t)r.token_ids[t];
+                it.out_len = n;
+            }
+            if (it.out_text && it.out_text_cap > 0) {
+                std::string out_str = r.text.empty() && h->tokenizer
+                    ? h->tokenizer->decode(r.token_ids) : r.text;
+                std::strncpy(it.out_text, out_str.c_str(), (size_t)it.out_text_cap - 1);
+                it.out_text[it.out_text_cap - 1] = '\0';
+            }
+        }
         return NF_OK;
     NF_CATCH
 }
@@ -539,7 +665,7 @@ NF_API const char* nf_status_str(NfStatus s) {
     }
 }
 
-NF_API const char* nf_version(void) { return "NanoForge 1.1.2"; }
+NF_API const char* nf_version(void) { return "NanoForge 1.2.0"; }
 
 NF_API const char* nf_model_summary(NfModel h) {
     if (!h || !h->ready()) return "(no model loaded)";
@@ -549,6 +675,13 @@ NF_API const char* nf_model_summary(NfModel h) {
 NF_API NfStatus nf_set_seed(NfModel h, uint32_t seed) {
     NF_GUARD(h); NF_READY(h);
     h->model->rng.seed(seed);
+    return NF_OK;
+}
+
+NF_API NfStatus nf_get_spec_stats(NfModel h, NfSpecStats* out) {
+    NF_GUARD(h); NF_GUARD(out);
+    std::lock_guard<std::mutex> lk(h->mtx);
+    *out = h->last_spec;
     return NF_OK;
 }
 

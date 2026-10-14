@@ -54,6 +54,13 @@ public:
     //   gelu_inplace(x, n)
     //   add_inplace(dst, src, n)
     cl_kernel gemm_kernel(bool transA = false, bool transB = false);
+    //   gemv_t(N, K, alpha, beta, x, W, y)
+    //     — M == 1 decode GEMV, weights in model layout (W stored [N, K]);
+    //       4 output rows per 64-thread work-group (see opencl_kernels.hpp).
+    cl_kernel gemv_kernel();
+    // Ring depth the GEMM kernel was built with (3 = triple buffered,
+    // 2 = double buffered fallback). 0 until gemm_kernel() has been called.
+    int gemm_buffering() const { return gemm_nbuf_; }
     cl_kernel softmax_kernel();
     cl_kernel attention_kernel();
     cl_kernel flash_attention_kernel();
@@ -82,6 +89,10 @@ private:
     };
     GemmVariant gemm_variants_[2][2]; // [transA][transB]
 
+    int gemm_nbuf_{0};
+
+    cl_program gemv_program_{nullptr};
+    cl_kernel  gemv_kernel_{nullptr};
     cl_program softmax_program_{nullptr};
     cl_kernel  softmax_kernel_{nullptr};
     cl_program attention_program_{nullptr};
@@ -103,6 +114,8 @@ inline KernelManager::~KernelManager() {
             if (gemm_variants_[a][b].program) clReleaseProgram(gemm_variants_[a][b].program);
         }
     }
+    if (gemv_kernel_) clReleaseKernel(gemv_kernel_);
+    if (gemv_program_) clReleaseProgram(gemv_program_);
     if (softmax_kernel_) clReleaseKernel(softmax_kernel_);
     if (softmax_program_) clReleaseProgram(softmax_program_);
     if (attention_kernel_) clReleaseKernel(attention_kernel_);
@@ -246,12 +259,36 @@ inline cl_kernel KernelManager::get_or_build(cl_program& prog_slot, cl_kernel& k
 inline cl_kernel KernelManager::gemm_kernel(bool transA, bool transB) {
     GemmVariant& v = gemm_variants_[transA ? 1 : 0][transB ? 1 : 0];
     if (v.kernel) return v.kernel;
-    const char* opts =
+
+    // Local-memory budget for the K-loop ring: each slot holds one padded
+    // 32x33 float tile of A and one of B (2 * 32 * 33 * 4 = 8448 bytes).
+    // Triple buffering needs 3 slots (25344 B). Keep a little headroom for
+    // the implementation's own local usage; fall back to double buffering
+    // on devices that can't spare it.
+    constexpr cl_ulong kSlotBytes = 2ull * 32 * 33 * sizeof(float);
+    cl_ulong local_mem = 0;
+    if (clGetDeviceInfo(device_, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(local_mem), &local_mem, nullptr) != CL_SUCCESS)
+        local_mem = 0;
+    int nbuf = (local_mem >= 3 * kSlotBytes + 2048) ? 3 : 2;
+
+    const char* trans =
         (transA && transB)  ? "-DTRANSPOSE_A=1 -DTRANSPOSE_B=1" :
         (transA && !transB) ? "-DTRANSPOSE_A=1 -DTRANSPOSE_B=0" :
         (!transA && transB) ? "-DTRANSPOSE_A=0 -DTRANSPOSE_B=1" :
                                "-DTRANSPOSE_A=0 -DTRANSPOSE_B=0";
-    return get_or_build(v.program, v.kernel, opencl::gemm_kernel_source(), "gemm", opts);
+    for (; nbuf >= 2; --nbuf) {
+        std::string opts = std::string(trans) + " -DGEMM_NBUF=" + std::to_string(nbuf);
+        cl_kernel k = get_or_build(v.program, v.kernel, opencl::gemm_kernel_source(), "gemm", opts.c_str());
+        if (k) {
+            if (nbuf > gemm_nbuf_ || gemm_nbuf_ == 0) gemm_nbuf_ = nbuf;
+            return k;
+        }
+    }
+    return nullptr;
+}
+
+inline cl_kernel KernelManager::gemv_kernel() {
+    return get_or_build(gemv_program_, gemv_kernel_, opencl::gemv_kernel_source(), "gemv_t");
 }
 
 inline cl_kernel KernelManager::softmax_kernel() {

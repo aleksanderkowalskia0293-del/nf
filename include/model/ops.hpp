@@ -6,8 +6,10 @@
 // =============================================================================
 #include "tensor.hpp"
 #include "thread_pool.hpp"
-#include "../backend/simd_gemm.hpp"
-#include "../backend/stream_gemv.hpp"
+#include "simd_gemm.hpp"
+#include "stream_gemv.hpp"
+#include "simd_extra.hpp"
+#include "f16c.hpp"
 #include <cmath>
 #include <algorithm>
 #include <cassert>
@@ -30,7 +32,8 @@ constexpr int TILE = 32;
 // Threading helpers
 // ---------------------------------------------------------------------------
 inline int hw_threads() {
-    static int n = static_cast<int>(std::thread::hardware_concurrency());
+    // Honours NF_THREADS (see thread_pool.hpp).
+    static int n = configured_thread_count();
     return std::max(1, n);
 }
 
@@ -38,8 +41,10 @@ inline int hw_threads() {
 // Uses a persistent thread pool (see thread_pool.hpp) instead of spawning
 // fresh OS threads on every call — critical for decode-heavy workloads
 // where this is invoked hundreds of times per generated token.
-inline void parallel_for(int64_t N, std::function<void(int64_t, int64_t)> fn,
-                          int max_threads = 0) {
+// Templated: the callable is passed by reference (no std::function allocation
+// or copy per dispatch).
+template <class F>
+inline void parallel_for(int64_t N, F&& fn, int max_threads = 0) {
     if (N <= 0) return;
     if (max_threads <= 0) max_threads = hw_threads();
     global_thread_pool().run(N, max_threads, fn);
@@ -249,6 +254,48 @@ inline void gemm(Tensor const& A, Tensor const& B, Tensor& C,
         return;
     }
 
+    // Small-batch path (2 <= M <= 16, weights in model layout / transB, A not
+    // transposed): this is batched decode (M sequences x 1 token) and short
+    // prefills. Reads each weight row once and dots it against all M rows —
+    // no B packing, no per-row weight re-streaming. See
+    // simd::gemm_smallm_t_* in simd_gemm.hpp. Parallelised over N like the
+    // M == 1 path; slices are disjoint column ranges of C so no write
+    // contention.
+    constexpr int kSmallMMax = 16;
+    if ((use_avx2 || use_avx1) && transB && !transA &&
+        M >= 2 && M <= kSmallMMax && K >= 8 && N >= 8) {
+        float const* pA = A.data_ptr();
+        float const* pB = B.data_ptr();
+        auto run = [&](int64_t n0, int64_t n1) {
+            int nlen = (int)(n1 - n0);
+            if (use_avx2)
+                simd::gemm_smallm_t_avx2(pA, lda, pB + (size_t)n0 * ldb, (size_t)ldb,
+                                         pC + n0, ldc, M, K, nlen, alpha);
+            else
+                simd::gemm_smallm_t_avx1(pA, lda, pB + (size_t)n0 * ldb, (size_t)ldb,
+                                         pC + n0, ldc, M, K, nlen, alpha);
+        };
+        if (N >= 256) parallel_for(N, run);
+        else          run(0, N);
+        return;
+    }
+
+    // Prefill path (M > 16, weights in model layout): cache-blocked kernel that
+    // reads W directly — no per-call repacking of the whole weight matrix, no
+    // serial prologue, 8 independent accumulators per step. Each thread owns a
+    // disjoint slab of output columns, so W is streamed from DRAM exactly once.
+    if ((use_avx2 || use_avx1) && transB && !transA && M > kSmallMMax && K >= 8 && N >= 8) {
+        float const* pA = A.data_ptr();
+        float const* pB = B.data_ptr();
+        auto run = [&](int64_t n0, int64_t n1) {
+            simd::gemm_blocked_t(pA, lda, pB + (size_t)n0 * ldb, (size_t)ldb,
+                                 pC + n0, ldc, M, K, (int)(n1 - n0), alpha);
+        };
+        if (N >= 64) parallel_for(N, run);
+        else         run(0, N);
+        return;
+    }
+
     if ((use_avx2 || use_avx1) && M >= 4 && K >= 8 && N >= 8) {
         float const* pA = A.data_ptr();
         float const* pB = B.data_ptr();
@@ -305,6 +352,61 @@ inline void gemm(Tensor const& A, Tensor const& B, Tensor& C,
     // Fallback: scalar tiled loop (small matrices, no AVX support, or ARM/other arch)
     gemm_scalar_fallback(A, B, C, alpha, transA, transB, M, K, N, lda, ldb);
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// C = A * W^T where W is a float16 weight matrix [N, K] (see Tensor::half).
+// Weights stay in half precision in RAM, so decode reads half the DRAM bytes.
+//   M == 1 : f16 streaming GEMV kernel (F16C), no conversion buffer.
+//   M  > 1 : each thread converts a few W rows at a time to f32 in a small
+//            L2-resident buffer and runs the regular f32 kernels on that block.
+// ---------------------------------------------------------------------------
+inline void gemm_half_t(Tensor const& A, Tensor const& W, Tensor& C) {
+    const int M = A.dim(0), K = A.dim(1), N = W.dim(0);
+    assert(W.is_half() && W.dim(1) == K && C.dim(0) == M && C.dim(1) == N);
+    float*       pC = C.data_ptr();
+    float const* pA = A.data_ptr();
+    const int lda = A.dim(1), ldc = N;
+    uint16_t const* pW = W.half;
+    std::fill(pC, pC + (int64_t)M * N, 0.f);
+
+    auto const& feat = simd::cpu_features();
+    const bool have_avx = feat.avx1;
+
+    if (M == 1 && K >= 8 && have_avx && simd::cpu_has_f16c()) {
+        auto run = [&](int64_t n0, int64_t n1) {
+            simd::stream_gemv_t_f16(pA, pW + (size_t)n0 * K, pC + n0, K, (int)(n1 - n0), (size_t)K, 1.f);
+        };
+        if (N >= 256) parallel_for(N, run); else run(0, N);
+        return;
+    }
+
+    const bool use_avx2 = feat.avx2 && feat.fma;
+    auto run = [&](int64_t n0, int64_t n1) {
+        // rows per conversion block: keep the f32 block around 256 KB
+        int rb = std::max(4, (int)((64 * 1024) / std::max(K, 1)) & ~3);
+        static thread_local std::vector<float> blk;
+        blk.resize((size_t)rb * K);
+        for (int64_t r = n0; r < n1; r += rb) {
+            int nr = (int)std::min<int64_t>(rb, n1 - r);
+            for (int i = 0; i < nr; ++i)
+                simd::convert_f16_to_f32(pW + (size_t)(r + i) * K, blk.data() + (size_t)i * K, K);
+            float* cdst = pC + r;
+            if (have_avx && M <= 16 && K >= 8 && nr >= 1 && M >= 2) {
+                if (use_avx2) simd::gemm_smallm_t_avx2(pA, lda, blk.data(), (size_t)K, cdst, ldc, M, K, nr, 1.f);
+                else          simd::gemm_smallm_t_avx1(pA, lda, blk.data(), (size_t)K, cdst, ldc, M, K, nr, 1.f);
+            } else if (have_avx && M > 16 && K >= 8 &&
+                       simd::gemm_blocked_t(pA, lda, blk.data(), (size_t)K, cdst, ldc, M, K, nr, 1.f)) {
+                // done
+            } else {
+                for (int m = 0; m < M; ++m)
+                    for (int i = 0; i < nr; ++i)
+                        cdst[(size_t)m * ldc + i] +=
+                            simd::dot_f32(pA + (size_t)m * lda, blk.data() + (size_t)i * K, K);
+            }
+        }
+    };
+    if (N >= 64) parallel_for(N, run); else run(0, N);
 }
 
 inline Tensor bmm(Tensor const& A, Tensor const& B) {
@@ -389,17 +491,9 @@ inline void gelu_inplace(Tensor& t) {
     // Gaussian Error Linear Unit (tanh approximation).
     // std::tanh is a scalar libm call with no SIMD path — this is the most
     // expensive elementwise op in the model, parallelising it matters most.
-    constexpr float c1 = 0.7978845608028654f;   // sqrt(2/pi)
-    constexpr float c2 = 0.044715f;
     float* d = t.data_ptr();
     int64_t n = t.numel();
-    auto body = [&](int64_t i0, int64_t i1) {
-        for (int64_t i = i0; i < i1; ++i) {
-            float x = d[i];
-            float inner = c1 * (x + c2 * x * x * x);
-            d[i] = 0.5f * x * (1.f + std::tanh(inner));
-        }
-    };
+    auto body = [&](int64_t i0, int64_t i1) { simd::gelu_f32(d + i0, i1 - i0); };
     if (n < PARALLEL_ELEMENTWISE_MIN) { body(0, n); return; }
     parallel_for(n, body);
 }
@@ -408,9 +502,31 @@ inline void silu_inplace(Tensor& t) {
     // std::exp, like tanh, is a scalar libm call — same rationale as gelu.
     float* d = t.data_ptr();
     int64_t n = t.numel();
+    auto body = [&](int64_t i0, int64_t i1) { simd::silu_f32(d + i0, i1 - i0); };
+    if (n < PARALLEL_ELEMENTWISE_MIN) { body(0, n); return; }
+    parallel_for(n, body);
+}
+
+// h[i] *= silu(g[i])  — SwiGLU in ONE pass / ONE dispatch (was silu_inplace +
+// multiply_inplace: two passes over d_ff floats and two pool dispatches).
+inline void silu_mul_inplace(Tensor& h, Tensor const& g) {
+    assert(h.numel() == g.numel());
+    float* d = h.data_ptr();
+    float const* s = g.data_ptr();
+    int64_t n = h.numel();
+    auto body = [&](int64_t i0, int64_t i1) { simd::silu_mul_f32(d + i0, s + i0, i1 - i0); };
+    if (n < PARALLEL_ELEMENTWISE_MIN) { body(0, n); return; }
+    parallel_for(n, body);
+}
+
+// dst = dst * scale + src   (residual with a multiplier, one pass)
+inline void scale_add_inplace(Tensor& dst, float scale, Tensor const& src) {
+    assert(dst.numel() == src.numel());
+    float* d = dst.data_ptr();
+    float const* s = src.data_ptr();
+    int64_t n = dst.numel();
     auto body = [&](int64_t i0, int64_t i1) {
-        for (int64_t i = i0; i < i1; ++i)
-            d[i] = d[i] / (1.f + std::exp(-d[i]));
+        for (int64_t i = i0; i < i1; ++i) d[i] = d[i] * scale + s[i];
     };
     if (n < PARALLEL_ELEMENTWISE_MIN) { body(0, n); return; }
     parallel_for(n, body);
@@ -513,36 +629,15 @@ inline void softmax_inplace(Tensor& t) {
     int64_t rows = t.numel() / D;
     float*  p    = t.data_ptr();
 
+    // Serial per row, vectorised exp, FIXED summation order => bit-for-bit
+    // reproducible (the old parallel version summed slice partials in thread
+    // arrival order, so results varied run to run). Even a 150k-entry vocab row
+    // is ~0.05 ms with the AVX2 exp.
     auto softmax_row = [&](float* row) {
         float mx = *std::max_element(row, row + D);
-        if (D < PARALLEL_ELEMENTWISE_MIN) {
-            float sum = 0.f;
-            for (int64_t j = 0; j < D; ++j) { row[j] = std::exp(row[j]-mx); sum += row[j]; }
-            float inv = 1.f / (sum + 1e-9f);
-            for (int64_t j = 0; j < D; ++j) row[j] *= inv;
-            return;
-        }
-        // Parallel exp + per-slice partial sums (one slot per slice,
-        // written by exactly one thread — no lock needed), then a tiny
-        // serial reduce, then parallel scale.
-        int n_jobs = hw_threads();
-        std::vector<float> partial(n_jobs, 0.f);
-        std::atomic<int> slice_idx{0};
-        parallel_for(D, [&](int64_t j0, int64_t j1) {
-            int my_slot = slice_idx.fetch_add(1, std::memory_order_relaxed);
-            float local = 0.f;
-            for (int64_t j = j0; j < j1; ++j) {
-                row[j] = std::exp(row[j] - mx);
-                local += row[j];
-            }
-            partial[my_slot % n_jobs] = local;
-        });
-        float sum = 0.f;
-        for (float v : partial) sum += v;
+        float sum = simd::exp_sub_sum_f32(row, (int)D, mx);
         float inv = 1.f / (sum + 1e-9f);
-        parallel_for(D, [&](int64_t j0, int64_t j1) {
-            for (int64_t j = j0; j < j1; ++j) row[j] *= inv;
-        });
+        for (int64_t j = 0; j < D; ++j) row[j] *= inv;
     };
 
     if (rows == 1) {
@@ -613,9 +708,14 @@ inline Tensor sdp_attention(Tensor const& Q, Tensor const& K, Tensor const& V,
 inline Tensor embedding_lookup(Tensor const& table, std::vector<int> const& indices) {
     int T = static_cast<int>(indices.size());
     int D = table.dim(1);
-    Tensor out({T, D});
-    float const* pt = table.data_ptr();
+    Tensor out = Tensor::uninit(Shape{T, D});
     float*       po = out.data_ptr();
+    if (table.is_half()) {                       // f16 embedding table: convert only the rows we need
+        for (int i = 0; i < T; ++i)
+            simd::convert_f16_to_f32(table.half + (int64_t)indices[i] * D, po + (int64_t)i * D, D);
+        return out;
+    }
+    float const* pt = table.data_ptr();
     for (int i = 0; i < T; ++i)
         std::copy(pt + (int64_t)indices[i] * D,
                   pt + (int64_t)indices[i] * D + D,

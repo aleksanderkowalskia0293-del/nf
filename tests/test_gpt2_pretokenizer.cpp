@@ -7,7 +7,7 @@
 //   python3 -c "import regex as re; ..." (see PR/commit description)
 // and are baked in as UTF-8 byte literals so this test has no external
 // dependency at build or run time.
-#include "model/tokenizer.hpp"
+#include "tokenizer.hpp"
 #include <cstdio>
 #include <vector>
 #include <string>

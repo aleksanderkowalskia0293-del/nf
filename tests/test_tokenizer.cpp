@@ -1,7 +1,7 @@
 // =============================================================================
 // NanoForge Tests — Tokenizer
 // =============================================================================
-#include "../../include/model/tokenizer.hpp"
+#include "tokenizer.hpp"
 #include <iostream>
 #include <cassert>
 #include <cmath>
