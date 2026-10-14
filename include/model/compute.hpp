@@ -24,7 +24,7 @@
 // =============================================================================
 #include "tensor.hpp"
 #include "ops.hpp"
-#include "../backend/backend.hpp"
+#include "backend.hpp"
 #include <unordered_map>
 #include <memory>
 #include <mutex>

@@ -18,7 +18,7 @@
 //   - Micro-kernel computes an 8x8 block of C per inner iteration.
 //   - FMA (fused multiply-add) used throughout: 1 instruction instead of 2.
 // =============================================================================
-#include "../model/tensor.hpp"
+#include "tensor.hpp"
 #include <cstring>
 #include <vector>
 #include <algorithm>

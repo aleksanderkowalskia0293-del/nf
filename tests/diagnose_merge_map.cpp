@@ -8,7 +8,7 @@
 //
 // Usage:
 //   diagnose_merge_map.exe <tokenizer.nft>
-#include "model/tokenizer.hpp"
+#include "tokenizer.hpp"
 #include <cstdio>
 
 int main(int argc, char** argv) {

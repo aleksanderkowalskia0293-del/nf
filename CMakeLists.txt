@@ -259,6 +259,7 @@ set(NF_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/model
     ${CMAKE_CURRENT_SOURCE_DIR}/include/backend
     ${CMAKE_CURRENT_SOURCE_DIR}/include/api
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/agent
 )
 
 # =============================================================================
@@ -349,6 +350,7 @@ add_library(nanoforge_agent STATIC
 )
 target_include_directories(nanoforge_agent PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/agent
 )
 target_link_libraries(nanoforge_agent PRIVATE Threads::Threads)
 

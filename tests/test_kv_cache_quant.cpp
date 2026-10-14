@@ -5,8 +5,8 @@
 // documented ratios, and end-to-end model generation still works (doesn't
 // crash / produces finite logits) with each cache dtype.
 // =============================================================================
-#include "../../include/model/kv_cache.hpp"
-#include "../../include/model/transformer.hpp"
+#include "kv_cache.hpp"
+#include "transformer.hpp"
 #include <iostream>
 #include <cmath>
 #include <cstdlib>

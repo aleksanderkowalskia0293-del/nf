@@ -8,8 +8,8 @@
 // implementations where the compiler exposure is available.
 // =============================================================================
 
-#include "../model/tensor.hpp"
-#include "../model/ops.hpp"
+#include "tensor.hpp"
+#include "ops.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstddef>

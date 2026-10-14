@@ -1,8 +1,8 @@
 // =============================================================================
 // NanoForge — Agent Configuration implementation  (agent_config.cpp)
 // =============================================================================
-#include "../../include/agent/agent_config.hpp"
-#include "../../include/agent/tiny_json.hpp"
+#include "agent_config.hpp"
+#include "tiny_json.hpp"
 #include <fstream>
 #include <sstream>
 

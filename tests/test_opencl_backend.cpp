@@ -14,7 +14,7 @@
 // Exit codes: 0 = pass, 1 = mismatch, 77 = SKIPPED (no usable OpenCL device;
 // CMake maps 77 to "skipped" via SKIP_RETURN_CODE).
 // =============================================================================
-#include "../include/backend/backend.hpp"
+#include "backend.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

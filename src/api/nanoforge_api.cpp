@@ -6,14 +6,14 @@
 #ifndef NF_BUILD_DLL
 #  define NF_BUILD_DLL
 #endif
-#include "../../include/api/nanoforge.h"
-#include "../../include/model/transformer.hpp"
-#include "../../include/model/tokenizer.hpp"
-#include "../../include/model/generation_config.hpp"
-#include "../../include/model/kv_cache.hpp"
-#include "../../include/model/batch.hpp"
-#include "../../include/backend/backend.hpp"
-#include "../../include/backend/simd_gemm.hpp"
+#include "nanoforge.h"
+#include "transformer.hpp"
+#include "tokenizer.hpp"
+#include "generation_config.hpp"
+#include "kv_cache.hpp"
+#include "batch.hpp"
+#include "backend.hpp"
+#include "simd_gemm.hpp"
 
 #include <algorithm>
 #include <cstdio>

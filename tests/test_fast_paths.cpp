@@ -2,7 +2,7 @@
 // blocked prefill GEMM, KV prefix reuse, concurrent thread-pool callers and
 // v3 (64-byte aligned) .nfw files.
 //   usage: test_fast_paths [v3_f16_file.nfw]   (the file test is skipped without it)
-#include "model/transformer.hpp"
+#include "transformer.hpp"
 #include <cstdio>
 #include <cmath>
 #include <random>

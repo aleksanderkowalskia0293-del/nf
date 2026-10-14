@@ -13,8 +13,8 @@
 // implementations. Keeping this split means every backend header's own
 // #include block runs at true global scope.
 // =============================================================================
-#include "../model/tensor.hpp"
-#include "../model/ops.hpp"
+#include "tensor.hpp"
+#include "ops.hpp"
 #include <cstdio>
 #include <string>
 #include <memory>

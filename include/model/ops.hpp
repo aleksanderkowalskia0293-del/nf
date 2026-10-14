@@ -6,10 +6,10 @@
 // =============================================================================
 #include "tensor.hpp"
 #include "thread_pool.hpp"
-#include "../backend/simd_gemm.hpp"
-#include "../backend/stream_gemv.hpp"
-#include "../backend/simd_extra.hpp"
-#include "../backend/f16c.hpp"
+#include "simd_gemm.hpp"
+#include "stream_gemv.hpp"
+#include "simd_extra.hpp"
+#include "f16c.hpp"
 #include <cmath>
 #include <algorithm>
 #include <cassert>

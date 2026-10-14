@@ -11,13 +11,13 @@
 //   nf_cli info    --model model.nfw
 //   nf_cli agent   --model model.nfw [--tok tok.nft] --task "..." [--agent-config agent.json]
 // =============================================================================
-#include "../include/model/transformer.hpp"
-#include "../include/model/tokenizer.hpp"
-#include "../include/api/nanoforge.h"
+#include "transformer.hpp"
+#include "tokenizer.hpp"
+#include "nanoforge.h"
 #include "chat_util.hpp"
-#include "../include/agent/agent_config.hpp"
-#include "../include/agent/agent_loop.hpp"
-#include "../include/agent/sandbox_factory.hpp"
+#include "agent_config.hpp"
+#include "agent_loop.hpp"
+#include "sandbox_factory.hpp"
 #include <iostream>
 #include <csignal>
 #include <fstream>

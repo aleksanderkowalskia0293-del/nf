@@ -5,8 +5,8 @@
 #ifndef NF_BUILD_DLL
 #  define NF_BUILD_DLL
 #endif
-#include "../../include/api/nanoforge.h"
-#include "../../include/model/tokenizer.hpp"
+#include "nanoforge.h"
+#include "tokenizer.hpp"
 #include <iostream>
 #include <cstring>
 #include <cmath>

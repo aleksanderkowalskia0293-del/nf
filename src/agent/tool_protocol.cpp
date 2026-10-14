@@ -2,8 +2,8 @@
 // NanoForge — Agent Tool-Call Protocol implementation  (tool_protocol.cpp)
 // See include/agent/tool_protocol.hpp for the protocol description.
 // =============================================================================
-#include "../../include/agent/tool_protocol.hpp"
-#include "../../include/agent/tiny_json.hpp"
+#include "tool_protocol.hpp"
+#include "tiny_json.hpp"
 #include <sstream>
 
 namespace nf {

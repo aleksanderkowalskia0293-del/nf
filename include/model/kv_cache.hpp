@@ -23,7 +23,7 @@
 // =============================================================================
 #include "tensor.hpp"
 #include "weights.hpp"   // reuses detail::f16_to_f32 / f32_to_f16
-#include "../backend/f16c.hpp"
+#include "f16c.hpp"
 #include <memory>
 #include <new>
 #include <utility>

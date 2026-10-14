@@ -12,8 +12,8 @@
 //      KVCache (incremental decode) — the two must agree, since that's
 //      the actual invariant the rest of the engine depends on.
 // =============================================================================
-#include "../include/model/attention.hpp"
-#include "../include/model/kv_cache.hpp"
+#include "attention.hpp"
+#include "kv_cache.hpp"
 #include <cmath>
 #include <iostream>
 #include <random>

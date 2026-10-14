@@ -23,7 +23,7 @@
 // just a string prefix check) so ".." components and symlinks that would
 // escape the workspace are rejected before touching the filesystem.
 // =============================================================================
-#include "../../include/agent/sandbox.hpp"
+#include "sandbox.hpp"
 #include <string>
 
 namespace nf {

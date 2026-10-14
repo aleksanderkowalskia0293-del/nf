@@ -15,7 +15,7 @@
 #include <initializer_list>
 #include <algorithm>
 #include <numeric>
-#include "../backend/f16c.hpp"
+#include "f16c.hpp"
 
 namespace nf {
 

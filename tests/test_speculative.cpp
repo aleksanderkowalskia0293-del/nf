@@ -21,9 +21,9 @@
 #ifndef NF_BUILD_DLL
 #  define NF_BUILD_DLL
 #endif
-#include "../../include/model/transformer.hpp"
-#include "../../include/model/tokenizer.hpp"
-#include "../../include/api/nanoforge.h"
+#include "transformer.hpp"
+#include "tokenizer.hpp"
+#include "nanoforge.h"
 #include <iostream>
 #include <cmath>
 #include <cstring>
