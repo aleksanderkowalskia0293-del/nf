@@ -3,6 +3,7 @@
 //          test_quant <file.nfw> <out.f32>  dump every tensor (name-sorted) dequantised to
 //                                           f32, used to cross-check nfw_writer.py
 #include "transformer.hpp"
+#include "quant_gemm.hpp"
 #include <cstdio>
 #include <cmath>
 #include <random>
@@ -161,6 +162,64 @@ static void test_corrupt() {
     std::remove(path.c_str());
 }
 
+// ---- dedicated fused kernels vs. a double-precision reference ---------------------
+// Codes are RANDOM BYTES (not quantiser output) so every code of every format is
+// decoded; non-finite fp8 codes are rewritten to a finite neighbour.
+static void test_fused_kernels() {
+    if (!simd::qk_supported(NFW_DTYPE_INT8, 32, 32)) { std::printf("  (fused kernels unsupported on this CPU: skipped)\n"); return; }
+    const int detected = simd::qk_isa_detected();
+    // every check runs once per kernel set this CPU can execute: AVX2+FMA (2), then AVX1 / Ivy Bridge (1)
+    for (int isa = detected; isa >= 1; --isa) {
+    simd::qk_isa_cap() = (isa == detected) ? 0 : isa;
+    CHECK(simd::qk_isa() == isa);
+    std::mt19937 rng(99);
+    int combos = 0;
+    for (uint8_t dt : kQ) for (int G : {32, 64}) for (int K : {32, 64, 70, 96, 133, 256}) {
+        if (K < 32) continue;
+        for (int N : {1, 2, 3, 5, 8, 11}) {
+            const int64_t rb = quant::row_bytes(dt, K), nb = quant::blocks_per_row(K, G);
+            std::vector<uint8_t> codes((size_t)quant::code_bytes(dt, N, K));
+            for (auto& c : codes) c = (uint8_t)rng();
+            if (dt == NFW_DTYPE_FP8_E4M3 || dt == NFW_DTYPE_FP8_E5M2)
+                for (auto& c : codes) { const float* t = dt == NFW_DTYPE_FP8_E4M3 ? quant::fp8_e4m3_table() : quant::fp8_e5m2_table(); if (!std::isfinite(t[c])) c &= 0x77; }
+            std::vector<uint16_t> sc((size_t)(N * nb));
+            for (auto& v : sc) v = simd::float_to_half_sw(0.01f + (float)(rng() % 1000) * 1e-4f);
+            std::vector<float> wf((size_t)N * K);
+            quant::dequant_rows(dt, codes.data(), sc.data(), K, G, 0, N, wf.data());
+            // vectorised dequant must equal the scalar reference exactly (+0 and -0 compare equal:
+            // the fp4 table decodes code 8 as +0 where the reference gives -0)
+            std::vector<float> wv((size_t)N * K);
+            simd::dequant_rows_fast(dt, codes.data(), sc.data(), K, G, 0, N, wv.data());
+            bool same = true; for (size_t i = 0; i < wf.size(); ++i) same &= (wf[i] == wv[i]);
+            CHECK(same);
+            for (int M : {1, 2, 3, 4, 5, 8}) {
+                auto A = randv((int64_t)M * (K + 3), 7 + M, 1.f);          // lda = K+3 (non-contiguous rows)
+                const int lda = K + 3, ldc = N + 2;
+                std::vector<float> C((size_t)M * ldc, 0.5f);               // += semantics, alpha 2
+                bool ok = (M == 1) ? simd::gemv_t_quant(A.data(), dt, codes.data(), sc.data(), C.data(), K, N, G, 2.f)
+                                   : simd::gemm_smallm_quant(A.data(), lda, dt, codes.data(), sc.data(), C.data(), ldc, M, K, N, G, 2.f);
+                CHECK(ok);
+                for (int m = 0; m < M; ++m) for (int n = 0; n < N; ++n) {
+                    double ref = 0, mag = 0;
+                    for (int k = 0; k < K; ++k) { double t = (double)A[(size_t)m * lda + k] * wf[(size_t)n * K + k]; ref += t; mag += std::fabs(t); }
+                    ref = 0.5 + 2.0 * ref;
+                    double got = C[(size_t)m * ldc + n];
+                    if (!(std::fabs(got - ref) <= 1e-5 * (2.0 * mag + 1.0))) {
+                        std::printf("  MISMATCH %s G=%d K=%d N=%d M=%d (m=%d n=%d): got %.6f ref %.6f\n", dtype_name(dt), G, K, N, M, m, n, got, ref);
+                        CHECK(false); m = M; break;
+                    }
+                }
+                ++combos;
+            }
+        }
+    }
+    CHECK(!simd::qk_supported(NFW_DTYPE_INT8, 48, 64));    // group not a multiple of 32 -> falls back
+    CHECK(!simd::qk_supported(NFW_DTYPE_INT8, 32, 16));    // K < 32 -> falls back
+    std::printf("  fused kernels [%s]: %d (dtype,G,K,N,M) combinations checked\n", isa == 2 ? "AVX2+FMA" : "AVX1", combos);
+    }
+    simd::qk_isa_cap() = 0;
+}
+
 // ---- model-level: random tiny transformer, quantise its weight matrices in place --
 static ModelConfig cfg0() {
     ModelConfig c;
@@ -220,7 +279,7 @@ static int dump(const char* in, const char* out) {
 
 int main(int argc, char** argv) {
     if (argc >= 3) return dump(argv[1], argv[2]);
-    test_codecs(); test_load_and_gemm(); test_stream_mode_and_size(); test_corrupt(); test_model_level();
+    test_codecs(); test_load_and_gemm(); test_stream_mode_and_size(); test_corrupt(); test_fused_kernels(); test_model_level();
     std::printf("test_quant: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
