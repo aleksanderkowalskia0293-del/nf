@@ -4,12 +4,12 @@
 // Pure C interface for maximum ABI stability and cross-language use.
 // Include this header in any application that loads nanoforge.dll.
 // =============================================================================
+#include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-#include <stdint.h>
 
 // ---------------------------------------------------------------------------
 // DLL export / import macros
