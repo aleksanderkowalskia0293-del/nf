@@ -439,7 +439,9 @@ ARCH_REMAPPERS = {
 # ---------------------------------------------------------------------------
 
 def convert_streaming(model_path: str, arch: str, nf_cfg: dict,
-                       out_path: str, verbose: bool = True) -> int:
+                       out_path: str, verbose: bool = True,
+                       quant: str = None, group: int = 32,
+                       quant_embeddings: bool = True) -> int:
     """
     Stream all shards, collect tensors, fill missing biases, write .nfw.
     Returns number of tensors written.
@@ -488,7 +490,8 @@ def convert_streaming(model_path: str, arch: str, nf_cfg: dict,
     # Write — use float16 to save disk space
     if verbose:
         print(f"  Total tensors to write: {len(nf)}")
-    write_nfw(out_path, nf, storage_dtype="float16", verbose=verbose)
+    write_nfw(out_path, nf, storage_dtype="float16", verbose=verbose,
+              quant=quant, group=group, quant_embeddings=quant_embeddings)
     return len(nf)
 
 
@@ -582,6 +585,14 @@ def main():
     parser.add_argument("--out",    required=True, help="Output directory")
     parser.add_argument("--no-tok", action="store_true")
     parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--quant", default=None,
+                        choices=["int8", "int4", "fp8", "fp8_e5m2", "fp4", "nf4"],
+                        help="Write NFW v4 with block-quantised weight matrices "
+                             "(norms/biases stay f16). Default: plain f16 (v3).")
+    parser.add_argument("--group", type=int, default=32,
+                        help="Quantisation group size = elements per f16 scale (default 32)")
+    parser.add_argument("--keep-embeddings-f16", action="store_true",
+                        help="Do not quantise embed.weight / lm_head.weight (most sensitive tensors)")
     args = parser.parse_args()
 
     out_dir = Path(args.out)
@@ -604,7 +615,8 @@ def main():
     weights_path = out_dir / "model.nfw"
     print("\nConverting weights...")
     n_written = convert_streaming(args.model, arch, nf_cfg,
-                                   str(weights_path))
+                                   str(weights_path), quant=args.quant, group=args.group,
+                                   quant_embeddings=not args.keep_embeddings_f16)
 
     if args.verify:
         print("\nVerifying file is readable...")

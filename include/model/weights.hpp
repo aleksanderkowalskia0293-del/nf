@@ -22,10 +22,20 @@
 //
 // Format v1 (float32): version=1, no dtype byte per tensor
 // Format v2 (f16/f32): version=2, dtype byte per tensor
+// Format v3          : v2 + per-tensor 64-byte alignment pad
+// Format v4          : v3 + block-quantised weights (int8/int4/fp8/fp4/nf4, see
+//                      quant.hpp) + bf16. Per tensor, after the numel field:
+//                        u8 dtype, u16 group, u8 pad_count, pad bytes, payload
+//                      `group` = elements per f16 scale (0 for f32/f16/bf16).
+//                      Quantised payload = codes[N,row_bytes] (even-padded) then
+//                      f16 scales[N, ceil(K/group)]. Quantised tensors stay
+//                      quantised in RAM (mmap = zero-copy); only 2-D weight
+//                      matrices are kept quantised, anything else is expanded to f32.
 // =============================================================================
 #include "tensor.hpp"
 #include "mmap_file.hpp"
 #include "f16c.hpp"
+#include "quant.hpp"
 #include <cstdlib>
 #include <unordered_map>
 #include <string>
@@ -62,8 +72,7 @@ static constexpr uint32_t NFW_VERSION2  = 2;
 // tensor's data starts on a 64-byte boundary. Aligned weights keep 32-byte AVX
 // loads inside one cache line (unaligned mmap'd weights split ~half of them).
 static constexpr uint32_t NFW_VERSION3  = 3;
-static constexpr uint8_t  NFW_DTYPE_F32 = 0;
-static constexpr uint8_t  NFW_DTYPE_F16 = 1;
+static constexpr uint32_t NFW_VERSION4  = 4;   // v3 + quantised dtypes (see quant.hpp)
 
 enum class LoadMode {
     AUTO,    // auto-detect based on available RAM
@@ -145,6 +154,8 @@ struct TensorDescriptor {
     std::string name;
     Shape       shape;
     uint8_t     dtype       {NFW_DTYPE_F32};
+    int         group       {0};   // v4 quantised: elements per scale
+    int64_t     nbytes      {0};   // payload size on disk
     int64_t     data_offset {0};   // byte offset in file where data starts
     int64_t     numel       {0};
     int         layer_idx   {-1};  // -1 = global (embed / ln_final / lm_head)
@@ -271,7 +282,7 @@ public:
         // Estimate model size
         int64_t model_bytes = 0;
         for (auto const& d : descriptors_)
-            model_bytes += d.numel * (d.dtype == NFW_DTYPE_F16 ? 2 : 4);
+            model_bytes += d.nbytes;
 
         int64_t avail = available_ram_bytes();
 
@@ -330,7 +341,7 @@ private:
                 std::string("WeightMap: bad magic ") + buf +
                 " (expected 0x4E465746) in '" + path + "'");
         }
-        if (version != NFW_VERSION1 && version != NFW_VERSION2 && version != NFW_VERSION3)
+        if (version < NFW_VERSION1 || version > NFW_VERSION4)
             throw std::runtime_error(
                 "WeightMap: unsupported version " + std::to_string(version) +
                 " in '" + path + "'");
@@ -357,7 +368,11 @@ private:
             desc.dtype = NFW_DTYPE_F32;
             if (version >= NFW_VERSION2)
                 f.read((char*)&desc.dtype, 1);
-            if (version == NFW_VERSION3) {            // alignment padding
+            if (version >= NFW_VERSION4) {            // v4: quantisation group size
+                uint16_t g = 0; f.read((char*)&g, 2);
+                desc.group = g;
+            }
+            if (version >= NFW_VERSION3) {            // alignment padding
                 uint8_t pad = 0; f.read((char*)&pad, 1);
                 f.seekg((std::streamoff)pad, std::ios::cur);
             }
@@ -367,8 +382,17 @@ private:
             desc.layer_idx   = layer_from_name(desc.name);
 
             // Validate untrusted sizes BEFORE anything allocates or maps from them.
-            int64_t bytes = ne * (desc.dtype == NFW_DTYPE_F16 ? 2 : 4);
-            if (ne < 0 || desc.shape.numel() != ne || desc.data_offset < 0 ||
+            if (!dtype_valid(desc.dtype) || (desc.dtype >= NFW_DTYPE_BF16 && version < NFW_VERSION4))
+                throw std::runtime_error("WeightMap: tensor '" + desc.name + "' has unknown dtype " +
+                                         std::to_string((int)desc.dtype) + " in '" + path + "'");
+            int64_t lastdim = desc.shape.ndim ? (int64_t)desc.shape[desc.shape.ndim - 1] : 0;
+            if (dtype_is_quant(desc.dtype) && (desc.shape.ndim < 2 || lastdim <= 0 || desc.group <= 0 ||
+                                               ne % lastdim != 0))
+                throw std::runtime_error("WeightMap: quantised tensor '" + desc.name +
+                                         "' needs rank>=2 and a positive group size in '" + path + "'");
+            int64_t bytes = quant::payload_bytes(desc.dtype, ne, lastdim, desc.group);
+            desc.nbytes = bytes;
+            if (bytes < 0 || ne < 0 || desc.shape.numel() != ne || desc.data_offset < 0 ||
                 bytes > file_size || desc.data_offset > file_size - bytes)
                 throw std::runtime_error("WeightMap: tensor '" + desc.name +
                                          "' has inconsistent size/offset in '" + path + "'");
@@ -392,6 +416,21 @@ private:
             float* ptr = const_cast<float*>(
                 mmap_->ptr_at<float>((size_t)desc.data_offset));
             return Tensor::from_ptr(ptr, desc.shape);
+        } else if (dtype_is_quant(desc.dtype)) {
+            const uint8_t* codes = mmap_->ptr_at<uint8_t>((size_t)desc.data_offset);
+            const int64_t K = desc.shape[desc.shape.ndim - 1], rows = desc.numel / K;
+            const uint16_t* scales = reinterpret_cast<const uint16_t*>(
+                codes + quant::code_bytes(desc.dtype, rows, K));
+            if (keep_quant(desc))     // zero-copy: stays quantised in the mapped file
+                return Tensor::from_quant_ptr(desc.dtype, desc.group, codes, scales, desc.shape, nullptr);
+            Tensor t = Tensor::uninit(desc.shape);
+            quant::dequant_rows(desc.dtype, codes, scales, (int)K, desc.group, 0, rows, t.data_ptr());
+            return t;
+        } else if (desc.dtype == NFW_DTYPE_BF16) {
+            const uint16_t* src = mmap_->ptr_at<uint16_t>((size_t)desc.data_offset);
+            Tensor t = Tensor::uninit(desc.shape);
+            bf16_to_f32(src, t.data_ptr(), desc.numel);
+            return t;
         } else {
             const uint16_t* src = mmap_->ptr_at<uint16_t>((size_t)desc.data_offset);
             if (keep_half(desc))      // zero-copy f16: stays half in RAM, streamed by the f16 kernels
@@ -444,7 +483,25 @@ private:
     // Set NF_EXPAND_F16=1 to expand everything (old behaviour).
     static bool keep_half(TensorDescriptor const& d) {
         static const bool off = [] { const char* e = std::getenv("NF_EXPAND_F16"); return e && *e && *e != '0'; }();
-        if (off || d.dtype != NFW_DTYPE_F16 || d.shape.ndim != 2) return false;
+        if (off || d.dtype != NFW_DTYPE_F16) return false;
+        return is_matrix_weight(d);
+    }
+
+    // Quantised tensors stay quantised only when they are 2-D weight matrices
+    // consumed by compute::linear / embedding_lookup. Set NF_DEQUANT_LOAD=1 to
+    // expand everything to f32 at load (debugging / GPU-only runs).
+    static bool keep_quant(TensorDescriptor const& d) {
+        static const bool off = [] { const char* e = std::getenv("NF_DEQUANT_LOAD"); return e && *e && *e != '0'; }();
+        if (off || !dtype_is_quant(d.dtype)) return false;
+        return is_matrix_weight(d);
+    }
+
+    static void bf16_to_f32(const uint16_t* src, float* dst, int64_t n) noexcept {
+        for (int64_t i = 0; i < n; ++i) { uint32_t b = (uint32_t)src[i] << 16; std::memcpy(dst + i, &b, 4); }
+    }
+
+    static bool is_matrix_weight(TensorDescriptor const& d) {
+        if (d.shape.ndim != 2) return false;
         auto ends = [&](const char* suf) {
             size_t n = std::strlen(suf);
             return d.name.size() >= n && d.name.compare(d.name.size() - n, n, suf) == 0;
@@ -461,6 +518,29 @@ private:
         if (!f) throw std::runtime_error(
             "WeightMap: seekg failed for '" + desc.name + "'");
 
+        if (dtype_is_quant(desc.dtype)) {
+            const int64_t K = desc.shape[desc.shape.ndim - 1], rows = desc.numel / K;
+            // 2-byte aligned heap buffer (uint16_t[]) holding codes then scales.
+            std::shared_ptr<uint16_t> buf(new uint16_t[(size_t)(desc.nbytes + 1) / 2](),
+                                          std::default_delete<uint16_t[]>());
+            f.read((char*)buf.get(), desc.nbytes);
+            if (!f) throw std::runtime_error("WeightMap: read error on '" + desc.name + "'");
+            const uint8_t*  codes  = reinterpret_cast<const uint8_t*>(buf.get());
+            const uint16_t* scales = reinterpret_cast<const uint16_t*>(codes + quant::code_bytes(desc.dtype, rows, K));
+            if (keep_quant(desc))
+                return Tensor::from_quant_ptr(desc.dtype, desc.group, codes, scales, desc.shape, buf);
+            Tensor t = Tensor::uninit(desc.shape);
+            quant::dequant_rows(desc.dtype, codes, scales, (int)K, desc.group, 0, rows, t.data_ptr());
+            return t;
+        }
+        if (desc.dtype == NFW_DTYPE_BF16) {
+            std::vector<uint16_t> buf((size_t)desc.numel);
+            f.read((char*)buf.data(), desc.numel * 2);
+            if (!f) throw std::runtime_error("WeightMap: read error on '" + desc.name + "'");
+            Tensor t = Tensor::uninit(desc.shape);
+            bf16_to_f32(buf.data(), t.data_ptr(), desc.numel);
+            return t;
+        }
         if (desc.dtype == NFW_DTYPE_F16) {
             std::shared_ptr<uint16_t> buf(new uint16_t[(size_t)desc.numel],
                                           std::default_delete<uint16_t[]>());

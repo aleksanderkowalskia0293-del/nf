@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <numeric>
 #include "f16c.hpp"
+#include "quant.hpp"
 
 namespace nf {
 
@@ -113,6 +114,17 @@ public:
     const uint16_t*       half{nullptr};
     std::shared_ptr<void> half_owner;   // keeps the buffer alive (null for mmap)
 
+    // Optional block-quantised weight view (NFW v4: int8/int4/fp8/fp4/nf4, see
+    // quant.hpp). When `qdtype` != 0 the tensor holds codes + f16 scales INSTEAD
+    // of f32 (storage->data is null, data_ptr() must not be used). Only weight
+    // matrices consumed through compute::linear / ops::embedding_lookup are kept
+    // in this form; everything else is dequantised to f32 at load time.
+    uint8_t               qdtype{0};
+    int                   qgroup{0};
+    const uint8_t*        qcodes{nullptr};
+    const uint16_t*       qscales{nullptr};
+    std::shared_ptr<void> q_owner;      // keeps the buffer alive (null for mmap)
+
     Tensor() = default;
 
     // Allocate new tensor
@@ -144,10 +156,30 @@ public:
         return t;
     }
 
-    bool is_half() const { return half != nullptr; }
+    // Wrap an external block-quantised buffer (no copy). Row-major [N, K].
+    static Tensor from_quant_ptr(uint8_t dtype, int group, const uint8_t* codes,
+                                 const uint16_t* scales, Shape s,
+                                 std::shared_ptr<void> owner = nullptr) {
+        Tensor t;
+        t.storage  = std::make_shared<TensorStorage>(static_cast<float*>(nullptr), s.numel());
+        t.shape    = s;
+        t.qdtype   = dtype;  t.qgroup = group;
+        t.qcodes   = codes;  t.qscales = scales;
+        t.q_owner  = std::move(owner);
+        return t;
+    }
 
-    // Materialise an f32 copy of a half tensor (or a shallow copy otherwise).
+    bool is_half()  const { return half != nullptr; }
+    bool is_quant() const { return qcodes != nullptr; }
+
+    // Materialise an f32 copy of a half / quantised tensor (or a shallow copy otherwise).
     Tensor to_f32() const {
+        if (qcodes) {
+            Tensor t = Tensor::uninit(shape);
+            const int K = shape[shape.ndim - 1];
+            nf::quant::dequant_rows(qdtype, qcodes, qscales, K, qgroup, 0, numel() / K, t.data_ptr());
+            return t;
+        }
         if (!half) return *this;
         Tensor t = Tensor::uninit(shape);
         nf::simd::convert_f16_to_f32(half, t.data_ptr(), numel());
@@ -206,6 +238,7 @@ public:
         t.offset  = offset;
         t.half    = half;
         t.half_owner = half_owner;
+        t.qdtype = qdtype; t.qgroup = qgroup; t.qcodes = qcodes; t.qscales = qscales; t.q_owner = q_owner;
         return t;
     }
 
@@ -220,6 +253,13 @@ public:
         t.shape   = shape;
         t.shape[0]= len;
         if (half) { t.half = half + (int64_t)start * row_stride; t.half_owner = half_owner; }
+        if (qcodes) {
+            const int K = shape[shape.ndim - 1];            // rows are the leading dims
+            const int64_t rows_per = row_stride / K;
+            t.qdtype = qdtype; t.qgroup = qgroup; t.q_owner = q_owner;
+            t.qcodes  = qcodes  + (int64_t)start * rows_per * nf::quant::row_bytes(qdtype, K);
+            t.qscales = qscales + (int64_t)start * rows_per * nf::quant::blocks_per_row(K, qgroup);
+        }
         return t;
     }
 

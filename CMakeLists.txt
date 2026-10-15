@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(NanoForge VERSION 1.1.2 LANGUAGES CXX)
+project(NanoForge VERSION 1.2.0 LANGUAGES CXX)
 
 # =============================================================================
 # C++ standard
@@ -417,6 +417,7 @@ if(NF_BUILD_TESTS)
     add_executable(test_speculative tests/test_speculative.cpp)
     add_executable(test_chat tests/test_chat.cpp)
     add_executable(test_fast_paths tests/test_fast_paths.cpp)
+    add_executable(test_quant tests/test_quant.cpp)
     if(NF_AGENT_USE_HYPERV)
         add_executable(hcs_probe tests/hcs_probe.cpp)
         # newvm_probe supersedes hcs_probe's approach: it exercises the
@@ -434,7 +435,7 @@ if(NF_BUILD_TESTS)
     endif()
 
     set(NF_TEST_TARGETS
-        test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer test_kv_cache_quant test_flash_attention test_batch test_speculative test_chat test_fast_paths)
+        test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer test_kv_cache_quant test_flash_attention test_batch test_speculative test_chat test_fast_paths test_quant)
 
     # OpenCL kernel/dispatch numerics (gemm, GEMV, fused attention). Only
     # built when the OpenCL backend is enabled; reports SKIPPED (exit 77)

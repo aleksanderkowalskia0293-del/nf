@@ -94,8 +94,10 @@ inline Tensor linear(Tensor const& x, Tensor const& W) {
     // allocation itself does not need to be zeroed.
     Tensor C = Tensor::uninit(Shape{x.dim(0), W.dim(0)});
     if (gpu_active()) {
-        Tensor const& Wf = W.is_half() ? detail::gpu_f32_weight(W) : W;
+        Tensor const& Wf = (W.is_half() || W.is_quant()) ? detail::gpu_f32_weight(W) : W;
         nf::backend::active_backend().gemm_weight(x, Wf, C);
+    } else if (W.is_quant()) {
+        ops::gemm_quant_t(x, W, C);
     } else if (W.is_half()) {
         ops::gemm_half_t(x, W, C);
     } else {

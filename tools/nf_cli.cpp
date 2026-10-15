@@ -149,7 +149,7 @@ static Args parse_args(int argc, char** argv) {
 
 static void print_usage() {
     std::cout <<
-        "NanoForge CLI v1.1.2\n\n"
+        "NanoForge CLI v1.2.0\n\n"
         "Commands:\n"
         "  init   [disabled] Random weights aren't a usable model.\n"
         "         Download pretrained weights from https://huggingface.co and\n"
@@ -208,6 +208,14 @@ static void print_usage() {
         "  f16   half precision, ~2x smaller, effectively lossless\n"
         "  q8_0  8-bit + per-token scale, ~4x smaller, small quantization noise\n"
         "  Lower precision lets a longer --ctx fit in the same RAM budget.\n\n"
+        "Weight formats (.nfw, chosen at conversion time -- the loader auto-detects):\n"
+        "  f16 / f32 (v3)   plain weights\n"
+        "  v4 quantised     int8 | int4 | fp8 (E4M3) | fp8_e5m2 | fp4 (E2M1) | nf4, one f16\n"
+        "                   scale per --group (default 32) elements; weights STAY quantised\n"
+        "                   in RAM (~2x / ~4x less memory + DRAM traffic than f16 / f32).\n"
+        "    convert:   python tools/converter/convert_safetensors.py --model <dir> --out <dir> --quant int4\n"
+        "    re-quant:  python tools/converter/quantize_nfw.py in.nfw out.nfw --quant int8 [--group 64]\n"
+        "    NF_DEQUANT_LOAD=1 expands quantised weights to f32 at load (debugging).\n\n"
         "Repetition control (no hard limits enforced — practical ranges):\n"
         "  --repeat-penalty    1.0 = off (default). Useful range 1.0-1.5;\n"
         "                      above ~2.0 tends to degrade coherence.\n"
