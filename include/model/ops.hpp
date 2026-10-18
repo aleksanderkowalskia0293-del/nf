@@ -422,7 +422,7 @@ inline void gemm_half_t(Tensor const& A, Tensor const& W, Tensor& C) {
 //                          and run the blocked f32 GEMM on it (compute-bound, W reused M times)
 // Fused kernels need (AVX2+FMA | AVX1)+F16C and group % 8 == 0; otherwise the third path
 // (with the portable scalar dequantiser) handles every case.
-// Env: NF_QGEMM=off disables the fused kernels, NF_QGEMM_MAX_M=<n> sets fused_max_m (default 8).
+// Env (validated in quant_gemm.hpp, bad values throw): NF_QGEMM=off, NF_QGEMM_MAX_M=<n> (default 8), NF_QK_ISA=avx2|avx1|off.
 // ---------------------------------------------------------------------------
 inline void gemm_quant_t(Tensor const& A, Tensor const& W, Tensor& C) {
     const int M = A.dim(0), K = A.dim(1), N = W.dim(0);
@@ -438,10 +438,8 @@ inline void gemm_quant_t(Tensor const& A, Tensor const& W, Tensor& C) {
     const int64_t   rb = quant::row_bytes(dt, K), nbk = quant::blocks_per_row(K, G);
     std::fill(pC, pC + (int64_t)M * N, 0.f);
 
-    static const bool fused_off = [] { const char* e = std::getenv("NF_QGEMM"); return e && std::strcmp(e, "off") == 0; }();
-    static const int  fused_max_m = [] { const char* e = std::getenv("NF_QGEMM_MAX_M"); int v = e ? std::atoi(e) : 8; return v < 1 ? 8 : v; }();
-
-    if (!fused_off && M <= fused_max_m && simd::qk_supported(dt, G, K)) {
+    // All dispatch policy (env overrides, ISA, M threshold, shape support) lives in simd::qgemm_choose.
+    if (simd::qgemm_choose(dt, G, K, M) == simd::QPath::Fused) {
         if (M == 1) {
             auto run = [&](int64_t n0, int64_t n1) {
                 simd::gemv_t_quant(pA, dt, codes + n0 * rb, scales + n0 * nbk, pC + n0, K, (int)(n1 - n0), G, 1.f, sf);

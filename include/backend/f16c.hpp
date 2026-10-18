@@ -82,13 +82,26 @@ inline uint16_t float_to_half_sw(float f) noexcept {
 }
 
 // ---- runtime feature check ----------------------------------------------------
+// True when the OS has enabled the given XSAVE state components (XCR0 mask: 0x6 = SSE+YMM, 0xE6 = +ZMM/opmask).
+// cpuid alone only says the CPU *has* AVX; without OSXSAVE + XGETBV a YMM instruction can fault. GCC/Clang's
+// __builtin_cpu_supports already performs this check, so only the MSVC path needs it.
+inline bool os_state_enabled(unsigned long long mask) {
+#if NF_F16C_X86 && defined(_MSC_VER)
+    int info[4]; __cpuid(info, 1);
+    if (!(info[2] & (1 << 27))) return false;                  // OSXSAVE
+    return (_xgetbv(0) & mask) == mask;
+#else
+    (void)mask; return true;
+#endif
+}
+
 inline bool has_f16c() {
 #if NF_F16C_X86
     static const bool v = [] {
         if (const char* e = std::getenv("NF_F16C")) if (!std::strcmp(e, "off")) return false;   // force the software path (tests)
 #  if defined(_MSC_VER)
         int info[4]; __cpuid(info, 1);
-        return (info[2] & (1 << 29)) != 0 && (info[2] & (1 << 28)) != 0;   // F16C + AVX
+        return (info[2] & (1 << 29)) != 0 && (info[2] & (1 << 28)) != 0 && os_state_enabled(0x6);   // F16C + AVX + OS YMM
 #  else
         return __builtin_cpu_supports("f16c") && __builtin_cpu_supports("avx");
 #  endif

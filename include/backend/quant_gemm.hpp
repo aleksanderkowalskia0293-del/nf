@@ -38,6 +38,8 @@
 // to the portable dequant path. Tail elements (K % 32) are handled in scalar code.
 // NF_QK_ISA=avx1 forces the AVX1 kernels on an AVX2 machine (testing / benchmarking).
 // =============================================================================
+#include <stdexcept>
+#include <string>
 #include "simd_gemm.hpp"
 #include "stream_gemv.hpp"      // cpu_has_f16c()
 #include "quant.hpp"
@@ -122,22 +124,67 @@ inline const uint8_t (*nf4_planes())[16] {
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
-// Which kernel set this CPU can run: 2 = AVX2+FMA+F16C, 1 = AVX1+F16C, 0 = none.
-inline int qk_isa_detected() {
+// ---------------------------------------------------------------------------
+// Central dispatch configuration.  All environment overrides are parsed and validated HERE (and only here):
+//   NF_QGEMM=on|off|auto        off disables the fused kernels (portable dequantise + f32 GEMM)
+//   NF_QGEMM_MAX_M=<1..4096>    largest M handled by the fused kernels (default 8)
+//   NF_QK_ISA=auto|avx2|avx1|off  force a kernel set; forcing one the CPU/OS cannot run is an ERROR, not a silent fallback
+//   NF_F16C=off                 pretend F16C is absent (forces the software f16 path; see f16c.hpp)
+// A bad value throws std::runtime_error with the variable name and the accepted values.
+// ---------------------------------------------------------------------------
+struct QGemmConfig {
+    bool fused_on {true};
+    int  max_m    {8};
+    int  isa_force{-1};          // -1 auto, 0 off, 1 avx1, 2 avx2
+};
+// Pure function (unit-testable): hw_isa = best kernel set the CPU+OS supports (2 / 1 / 0).
+inline QGemmConfig parse_qgemm_env(const char* qgemm, const char* max_m, const char* isa, int hw_isa) {
+    QGemmConfig c;
+    auto bad = [](const std::string& var, const char* got, const char* want) {
+        throw std::runtime_error(var + "='" + got + "' is invalid; accepted: " + want);
+    };
+    if (qgemm && *qgemm) {
+        if (!std::strcmp(qgemm, "off")) c.fused_on = false;
+        else if (std::strcmp(qgemm, "on") && std::strcmp(qgemm, "auto")) bad("NF_QGEMM", qgemm, "on | off | auto");
+    }
+    if (max_m && *max_m) {
+        char* end = nullptr; const long v = std::strtol(max_m, &end, 10);
+        if (*end != '\0' || v < 1 || v > 4096) bad("NF_QGEMM_MAX_M", max_m, "an integer in 1..4096");
+        c.max_m = (int)v;
+    }
+    if (isa && *isa) {
+        if      (!std::strcmp(isa, "auto")) c.isa_force = -1;
+        else if (!std::strcmp(isa, "off"))  c.isa_force = 0;
+        else if (!std::strcmp(isa, "avx1")) c.isa_force = 1;
+        else if (!std::strcmp(isa, "avx2")) c.isa_force = 2;
+        else bad("NF_QK_ISA", isa, "auto | avx2 | avx1 | off");
+        if (c.isa_force > hw_isa)
+            throw std::runtime_error(std::string("NF_QK_ISA=") + isa + " requested but this CPU/OS only supports kernel set " +
+                                     (hw_isa == 2 ? "avx2" : hw_isa == 1 ? "avx1" : "none (no AVX+F16C, F16C disabled by NF_F16C=off, or YMM state not enabled by the OS)"));
+    }
+    return c;
+}
+// Best kernel set the hardware can run: 2 = AVX2+FMA+F16C, 1 = AVX1+F16C, 0 = none.  cpuid + OS XSAVE state (see os_state_enabled).
+inline int qk_isa_hw() {
 #if NF_X86
     static const int v = [] {
         auto const& f = cpu_features();
-        int isa = (f.avx2 && f.fma && cpu_has_f16c()) ? 2 : (f.avx1 && cpu_has_f16c()) ? 1 : 0;
-        if (const char* e = std::getenv("NF_QK_ISA")) {                // force a lower ISA
-            if (!std::strcmp(e, "avx1") && isa > 1) isa = 1;
-            else if (!std::strcmp(e, "off")) isa = 0;
-        }
-        return isa;
+        return (f.avx2 && f.fma && cpu_has_f16c()) ? 2 : (f.avx1 && cpu_has_f16c()) ? 1 : 0;
     }();
     return v;
 #else
     return 0;
 #endif
+}
+inline const QGemmConfig& qgemm_config() {      // throws (and retries next call) on invalid environment
+    static const QGemmConfig c = parse_qgemm_env(std::getenv("NF_QGEMM"), std::getenv("NF_QGEMM_MAX_M"),
+                                                 std::getenv("NF_QK_ISA"), qk_isa_hw());
+    return c;
+}
+// Kernel set in use: 2 = AVX2+FMA+F16C, 1 = AVX1+F16C, 0 = none (portable path).
+inline int qk_isa_detected() {
+    const QGemmConfig& c = qgemm_config();
+    return c.isa_force < 0 ? qk_isa_hw() : c.isa_force;
 }
 // Test / benchmark hook: cap the ISA at runtime (0 = no cap). Not thread-safe.
 inline int& qk_isa_cap() { static int cap = 0; return cap; }
@@ -173,6 +220,13 @@ inline bool qk_supported(uint8_t dt, int group, int K) {
                               else     { NF_QK_DISPATCH(DT_EXPR, qk2::FN<DTc, 0>(__VA_ARGS__)); } }        \
          else               { if (p2_) { NF_QK_DISPATCH(DT_EXPR, qk1::FN<DTc, 1>(__VA_ARGS__)); }          \
                               else     { NF_QK_DISPATCH(DT_EXPR, qk1::FN<DTc, 0>(__VA_ARGS__)); } } } while (0)
+
+// The one place that decides how a quantised GEMM runs.
+enum class QPath { Fused, DequantGemm };
+inline QPath qgemm_choose(uint8_t dt, int group, int K, int M) {
+    const QGemmConfig& c = qgemm_config();
+    return (c.fused_on && M <= c.max_m && qk_supported(dt, group, K)) ? QPath::Fused : QPath::DequantGemm;
+}
 
 // y[0..N) += alpha * W[0..N, :] . x      (codes/scales point at the first of the N rows)
 // Returns false (and does nothing) when qk_supported() is false.

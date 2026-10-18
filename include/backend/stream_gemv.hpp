@@ -95,7 +95,7 @@ inline bool cpu_has_f16c() {
     if (const char* e = std::getenv("NF_F16C")) if (std::string_view(e) == "off") return false;   // force the software path (tests)
 #  if defined(_MSC_VER)
     int info[4]; __cpuid(info, 1);
-    return (info[2] & (1 << 29)) != 0;          // ECX bit 29 = F16C
+    return (info[2] & (1 << 29)) != 0 && os_state_enabled(0x6);   // ECX bit 29 = F16C, OS YMM enabled
 #  else
     return __builtin_cpu_supports("f16c");
 #  endif

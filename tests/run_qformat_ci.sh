@@ -14,5 +14,10 @@ echo "== D6 exhaustive (opt-in: NF_EXHAUSTIVE=1)"; [ "${NF_EXHAUSTIVE:-0}" = 1 ]
 for env in "X=default" "NF_QGEMM=off" "NF_QK_ISA=avx1" "NF_QK_ISA=off" "NF_F16C=off" "NF_QGEMM_MAX_M=1" "NF_QGEMM_MAX_M=64"; do
   echo "== D7 matrix [$env]"; env "$env" $B/test_qformat gemm; env "$env" $B/test_quant | tail -1
 done
+echo "== dispatch: invalid / unsupported overrides must fail loudly (exit 3 + message)"
+for env in "NF_QGEMM_MAX_M=abc" "NF_QGEMM_MAX_M=0" "NF_QGEMM=maybe" "NF_QK_ISA=avx512" "NF_F16C=off NF_QK_ISA=avx2"; do
+  set +e; out=$(env $env $B/test_qformat gemm 2>&1); rc=$?; set -e
+  [ $rc -eq 3 ] && echo "$out" | grep -q "^error: " && echo "   ok  [$env] -> ${out#error: }" || { echo "FAIL: [$env] rc=$rc out=$out"; exit 1; }
+done
 echo "== python/C++ parity"; (cd tools/converter && python3 test_quant_parity.py $B/test_qformat $B/test_quant)
 echo "ALL OK"

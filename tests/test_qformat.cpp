@@ -300,6 +300,34 @@ static void test_f16_software(bool exhaustive) {
     std::printf("  D6: %zu f32 inputs + 65536 f16 inputs compared (software == F16C, bit-exact incl. NaN)%s\n", f.size(), exhaustive ? " [exhaustive]" : "");
 }
 
+// ---------------------------------------------------------------- dispatch config (Phase 3) -----------
+template <class F> static std::string thrown(F f) { try { f(); } catch (const std::exception& e) { return e.what(); } return ""; }
+static void test_dispatch_config() {
+    using simd::parse_qgemm_env;
+    auto c = parse_qgemm_env(nullptr, nullptr, nullptr, 2);
+    CHECK(c.fused_on && c.max_m == 8 && c.isa_force == -1);
+    c = parse_qgemm_env("off", "64", "avx1", 2);  CHECK(!c.fused_on && c.max_m == 64 && c.isa_force == 1);
+    c = parse_qgemm_env("auto", "1", "auto", 0);  CHECK(c.fused_on && c.max_m == 1 && c.isa_force == -1);
+    c = parse_qgemm_env("on", "4096", "off", 0);  CHECK(c.isa_force == 0 && c.max_m == 4096);
+    CHECK(parse_qgemm_env("", "", "", 1).max_m == 8);                       // empty == unset
+    auto e1 = thrown([] { parse_qgemm_env("maybe", nullptr, nullptr, 2); });  CHECK(e1.find("NF_QGEMM") != std::string::npos && e1.find("on | off") != std::string::npos);
+    auto e2 = thrown([] { parse_qgemm_env(nullptr, "abc", nullptr, 2); });    CHECK(e2.find("NF_QGEMM_MAX_M") != std::string::npos);
+    auto e3 = thrown([] { parse_qgemm_env(nullptr, "0", nullptr, 2); });      CHECK(!e3.empty());
+    auto e4 = thrown([] { parse_qgemm_env(nullptr, "8x", nullptr, 2); });     CHECK(!e4.empty());
+    auto e5 = thrown([] { parse_qgemm_env(nullptr, "5000", nullptr, 2); });   CHECK(!e5.empty());
+    auto e6 = thrown([] { parse_qgemm_env(nullptr, nullptr, "avx512", 2); }); CHECK(e6.find("NF_QK_ISA") != std::string::npos);
+    auto e7 = thrown([] { parse_qgemm_env(nullptr, nullptr, "avx2", 1); });   CHECK(e7.find("only supports kernel set avx1") != std::string::npos);
+    auto e8 = thrown([] { parse_qgemm_env(nullptr, nullptr, "avx1", 0); });   CHECK(e8.find("none") != std::string::npos);
+    CHECK(thrown([] { parse_qgemm_env(nullptr, nullptr, "off", 0); }).empty());   // 'off' is always allowed
+    // the chooser: M threshold + shape support (uses the live environment config)
+    const auto& cfg = simd::qgemm_config();
+    if (cfg.fused_on && simd::qk_isa() > 0) {
+        CHECK(simd::qgemm_choose(NFW_DTYPE_INT8, 32, 64, 1) == simd::QPath::Fused);
+        CHECK(simd::qgemm_choose(NFW_DTYPE_INT8, 32, 64, cfg.max_m + 1) == simd::QPath::DequantGemm);
+        CHECK(simd::qgemm_choose(NFW_DTYPE_INT8, 12, 64, 1) == simd::QPath::DequantGemm);   // G % 8 != 0
+    } else CHECK(simd::qgemm_choose(NFW_DTYPE_INT8, 32, 64, 1) == simd::QPath::DequantGemm);
+}
+
 // ---------------------------------------------------------------- D7: env overrides via gemm_quant_t --
 static int gemm_mode() {
     int bad = 0, n = 0; double worst = 0;
@@ -334,7 +362,7 @@ static int quant_mode(char** a) {          // quant dt sfmt legacy in.f32 N K G 
     return 0;
 }
 
-int main(int argc, char** argv) {
+int real_main(int argc, char** argv) {
     if (argc >= 9 && !std::strcmp(argv[1], "quant")) return quant_mode(argv + 2);
     if (argc >= 2 && !std::strcmp(argv[1], "gemm")) return gemm_mode();
     const bool exh = argc >= 2 && !std::strcmp(argv[1], "--exhaustive");
@@ -344,6 +372,12 @@ int main(int argc, char** argv) {
     std::printf("[D5] odd groups / small K\n");      test_odd_groups();
     std::printf("[D3] path tolerances\n");           test_path_tolerances();
     std::printf("[D6] software f16\n");              test_f16_software(exh);
+    std::printf("[P3] dispatch config\n");           test_dispatch_config();
     std::printf("test_qformat: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+    try { return real_main(argc, argv); }
+    catch (const std::exception& e) { std::fprintf(stderr, "error: %s\n", e.what()); return 3; }
 }

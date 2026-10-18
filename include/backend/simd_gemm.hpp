@@ -80,14 +80,16 @@ struct CpuFeatures {
         int info[4];
         __cpuid(info, 0);
         int n_ids = info[0];
+        // cpuid says what the CPU has; XGETBV says what the OS saves/restores. Both are required.
+        const bool os_ymm = os_state_enabled(0x6), os_zmm = os_state_enabled(0xE6);
         if (n_ids >= 7) {
             __cpuidex(info, 7, 0);
-            f.avx2    = (info[1] & (1 << 5))  != 0;
-            f.avx512f = (info[1] & (1 << 16)) != 0;
+            f.avx2    = (info[1] & (1 << 5))  != 0 && os_ymm;
+            f.avx512f = (info[1] & (1 << 16)) != 0 && os_zmm;
         }
         __cpuid(info, 1);
-        f.avx1 = (info[2] & (1 << 28)) != 0;   // ECX bit 28 = AVX
-        f.fma  = (info[2] & (1 << 12)) != 0;   // ECX bit 12 = FMA
+        f.avx1 = (info[2] & (1 << 28)) != 0 && os_ymm;   // ECX bit 28 = AVX
+        f.fma  = (info[2] & (1 << 12)) != 0 && os_ymm;   // ECX bit 12 = FMA
 #  else
         f.avx1    = __builtin_cpu_supports("avx");
         f.avx2    = __builtin_cpu_supports("avx2");
