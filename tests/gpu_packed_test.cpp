@@ -1,0 +1,199 @@
+// Packed-decode GPU GEMM: correctness + A/B benchmark against an f32-resident-weight kernel of identical structure.
+//   gpu_packed_test emu                          host emulation of the SYCL/OpenCL lane algorithm (any CPU)
+//   gpu_packed_test opencl [platform] [device] [--bench]       (build with -DNF_USE_OPENCL ... -lOpenCL)
+//   gpu_packed_test sycl [--bench]                              (build with -DNF_USE_SYCL and a SYCL compiler)
+// Exit: 0 pass, 1 failures, 2 backend unavailable.
+#include "quant.hpp"
+#include "gpu_packed_decode.hpp"
+#if defined(NF_USE_OPENCL)
+#  include "opencl_packed_gemm.hpp"
+#endif
+#if defined(NF_USE_SYCL)
+#  include "sycl_packed_gemm.hpp"
+#endif
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <random>
+#include <string>
+#include <vector>
+using namespace nf;
+
+static const uint8_t kQ[] = {NFW_DTYPE_INT8, NFW_DTYPE_INT4, NFW_DTYPE_FP8_E4M3, NFW_DTYPE_FP8_E5M2, NFW_DTYPE_FP4_E2M1, NFW_DTYPE_NF4};
+static int kind_of(uint8_t dt) {
+    switch (dt) { case NFW_DTYPE_INT8: return pk::K_INT8; case NFW_DTYPE_INT4: return pk::K_INT4; case NFW_DTYPE_FP8_E4M3: return pk::K_E4M3;
+                  case NFW_DTYPE_FP8_E5M2: return pk::K_E5M2; case NFW_DTYPE_FP4_E2M1: return pk::K_FP4; default: return pk::K_NF4; }
+}
+using RunFn = std::function<void(uint8_t, uint8_t, int, int, int, const std::vector<uint8_t>&, const std::vector<uint16_t>&, const std::vector<float>&, int, std::vector<float>&)>;
+static int g_bad = 0, g_chk = 0;
+static uint32_t bits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+
+// Host emulation: identical lane striping + tree-reduction order as the kernels.
+static void emu_run(uint8_t dt, uint8_t sf, int G, int N, int K, const std::vector<uint8_t>& c, const std::vector<uint16_t>& s,
+                    const std::vector<float>& X, int M, std::vector<float>& Y) {
+    const int kind = kind_of(dt); const int64_t rb = quant::row_bytes(dt, K), nb = quant::blocks_per_row(K, G);
+    Y.assign((size_t)M * N, 0.f);
+    for (int n = 0; n < N; ++n) for (int m0 = 0; m0 < M; m0 += pk::MT) {
+        float part[pk::LS][pk::MT];
+        for (int l = 0; l < pk::LS; ++l) pk::lane_partial(kind, sf, &c[(size_t)(n * rb)], &s[(size_t)(n * nb)], quant::nf4_table(), X.data(), M, m0, K, G, l, part[l]);
+        for (int i = 0; i < pk::MT && m0 + i < M; ++i) {
+            float red[pk::LS]; for (int l = 0; l < pk::LS; ++l) red[l] = part[l][i];
+            for (int st = pk::LS / 2; st > 0; st >>= 1) for (int l = 0; l < st; ++l) red[l] += red[l + st];
+            Y[(size_t)(m0 + i) * N + n] = red[0];
+        }
+    }
+}
+
+static void check_gemm(const char* name, const RunFn& run, double tol) {
+    double worst = 0;
+    for (uint8_t dt : kQ) for (uint8_t sf : {SFMT_F16, SFMT_POW2}) for (int G : {32, 48, 16}) for (int K : {31, 100, 1000}) for (int M : {1, 2, 9, 17}) {
+        const int N = 70; const int64_t rb = quant::row_bytes(dt, K), nb = quant::blocks_per_row(K, G);
+        std::vector<uint8_t> c((size_t)(rb * N)); std::vector<uint16_t> s((size_t)(nb * N));
+        std::mt19937 r(7 + K); std::normal_distribution<float> nd(0, 1); std::vector<float> w(K), X((size_t)M * K), Y;
+        for (int n = 0; n < N; ++n) { for (auto& v : w) v = nd(r); quant::quantize_row(dt, w.data(), K, G, &c[(size_t)(n * rb)], &s[(size_t)(n * nb)], sf); }
+        for (auto& v : X) v = nd(r);
+        run(dt, sf, G, N, K, c, s, X, M, Y);
+        for (int n = 0; n < N; ++n) {
+            quant::dequant_row(dt, &c[(size_t)(n * rb)], &s[(size_t)(n * nb)], K, G, w.data(), sf);
+            for (int m = 0; m < M; ++m) {
+                double sum = 0, mag = 0; for (int k = 0; k < K; ++k) { const double t = (double)X[(size_t)m * K + k] * w[k]; sum += t; mag += std::fabs(t); }
+                const double e = std::fabs(Y[(size_t)m * N + n] - sum) / std::max(mag, 1e-30); worst = std::max(worst, e); ++g_chk;
+                if (!(e <= tol)) { if (g_bad++ < 6) std::printf("  FAIL %s %s sf=%d G=%d K=%d M=%d n=%d err=%.3g\n", name, dtype_name(dt), sf, G, K, M, n, e); }
+            }
+        }
+    }
+    std::printf("  %-7s GEMM vs double reference: worst normalised error %.3e (tol %.0e)\n", name, worst, tol);
+}
+
+// Every code of every format through the GEMM (one-hot x, scale 1.0): value, NaN, inf and zero must match quant.hpp's table.
+static void check_codes(const char* name, const RunFn& run) {
+    for (uint8_t dt : kQ) for (uint8_t sf : {SFMT_F16, SFMT_POW2}) {
+        const int nc = dtype_is_4bit(dt) ? 16 : 256, K = 32, G = 32; const int64_t rb = quant::row_bytes(dt, K);
+        std::vector<uint8_t> c((size_t)(rb * nc), 0); std::vector<uint16_t> s((size_t)nc, sf ? 0x3F80 : 0x3C00); std::vector<float> X(3 * K, 0.f), Y;
+        for (int n = 0; n < nc; ++n) for (int k = 0; k < K; ++k) { if (dtype_is_4bit(dt)) c[(size_t)(n * rb + (k >> 1))] |= (uint8_t)((k & 1) ? (n << 4) : n); else c[(size_t)(n * rb + k)] = (uint8_t)n; }
+        X[0 * K + 0] = 1.f; X[1 * K + 1] = 1.f; X[2 * K + 31] = 1.f;
+        run(dt, sf, G, nc, K, c, s, X, 3, Y);
+        int bad = 0;
+        for (int n = 0; n < nc; ++n) {
+            float ref[32]; quant::dequant_row(dt, &c[(size_t)(n * rb)], &s[(size_t)n], K, G, ref, sf);
+            for (int m = 0; m < 3; ++m) {
+                const float want = ref[m == 0 ? 0 : m == 1 ? 1 : 31], got = Y[(size_t)m * nc + n]; ++g_chk;
+                // one-hot x: other lanes contribute x=0 * finite = 0; a NaN code anywhere in the row makes the output NaN (0*NaN), inf*0 = NaN too
+                const bool row_nan = std::isnan(ref[0]) || std::isnan(ref[1]) || std::isnan(ref[31]) || std::isinf(ref[0]) || std::isinf(ref[1]) || std::isinf(ref[31]);
+                const bool ok = row_nan ? std::isnan(got) || (std::isinf(want) && got == want) : got == want;
+                if (!ok && bad++ < 3) std::printf("  FAIL %s codes %s sf=%d code=%d m=%d got=%g want=%g\n", name, dtype_name(dt), sf, n, m, got, want);
+            }
+        }
+        g_bad += bad;
+    }
+    std::printf("  %-7s special/all-code decode: %s\n", name, g_bad ? "FAILURES above" : "ok (every code, both scale formats)");
+}
+
+#if defined(NF_USE_OPENCL)
+static const char* kF32Cl = R"CLC(
+#define LS 64
+#define VK 8
+#define MT 8
+__kernel __attribute__((reqd_work_group_size(LS,1,1))) void gemm_f32(__global const float* W, __global const float* X, __global float* Y, int M, int K, int N) {
+    const int n = get_group_id(0), m0 = get_group_id(1) * MT, l = get_local_id(0);
+    float acc[MT]; for (int i = 0; i < MT; ++i) acc[i] = 0.f;
+    for (int k = l * VK; k < K; k += LS * VK)
+        for (int i = 0; i < MT; ++i) { int m = m0 + i; if (m >= M) break; for (int j = 0; j < VK; ++j) if (k + j < K) acc[i] += X[(long)m * K + k + j] * W[(long)n * K + k + j]; }
+    __local float red[LS];
+    for (int i = 0; i < MT; ++i) { red[l] = acc[i]; barrier(CLK_LOCAL_MEM_FENCE); for (int s = LS/2; s > 0; s >>= 1) { if (l < s) red[l] += red[l+s]; barrier(CLK_LOCAL_MEM_FENCE);} if (l == 0 && m0+i < M) Y[(long)(m0+i)*N+n] = red[0]; barrier(CLK_LOCAL_MEM_FENCE); }
+}
+)CLC";
+static void bench_opencl(backend::OpenCLPackedGemm& g) {
+    cl_int e; const char* src = kF32Cl; cl_program p = clCreateProgramWithSource(g.ctx, 1, &src, nullptr, &e); NF_CL_CHECK(e);
+    NF_CL_CHECK(clBuildProgram(p, 1, &g.dev, "-cl-std=CL1.2", nullptr, nullptr)); cl_kernel kf = clCreateKernel(p, "gemm_f32", &e); NF_CL_CHECK(e);
+    std::printf("  bench N=K=4096, median of 21 device-timed launches (weights and activations resident on device)\n");
+    std::printf("  %-9s %3s | packed ms  f32 ms  speedup | packed GB/s | device MB packed vs f32 | %s\n", "format", "M", "kernel info");
+    for (uint8_t dt : {NFW_DTYPE_INT8, NFW_DTYPE_INT4, NFW_DTYPE_FP8_E4M3, NFW_DTYPE_FP4_E2M1}) for (int M : {1, 8}) {
+        const int N = 4096, K = 4096, G = 32; const int64_t rb = quant::row_bytes(dt, K), nb = quant::blocks_per_row(K, G);
+        std::vector<uint8_t> c((size_t)(rb * N)); std::vector<uint16_t> s((size_t)(nb * N)); std::vector<float> w(K), X((size_t)M * K, 0.5f), Wf((size_t)N * K);
+        std::mt19937 r(1); std::normal_distribution<float> nd(0, 1);
+        for (int n = 0; n < N; ++n) { for (auto& v : w) v = nd(r); quant::quantize_row(dt, w.data(), K, G, &c[(size_t)(n * rb)], &s[(size_t)(n * nb)], SFMT_F16); quant::dequant_row(dt, &c[(size_t)(n * rb)], &s[(size_t)(n * nb)], K, G, &Wf[(size_t)n * K]); }
+        auto pw = g.upload(dt, SFMT_F16, G, N, K, c.data(), s.data());
+        cl_mem bx = clCreateBuffer(g.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, X.size() * 4, X.data(), &e), by = clCreateBuffer(g.ctx, CL_MEM_WRITE_ONLY, (size_t)M * N * 4, nullptr, &e),
+               bw = clCreateBuffer(g.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, Wf.size() * 4, Wf.data(), &e);
+        std::vector<double> tp, tf;
+        for (int rep = 0; rep < 21; ++rep) {
+            tp.push_back(g.launch(pw, bx, M, by));
+            int Mi = M, Ki = K, Ni = N; clSetKernelArg(kf, 0, sizeof bw, &bw); clSetKernelArg(kf, 1, sizeof bx, &bx); clSetKernelArg(kf, 2, sizeof by, &by); clSetKernelArg(kf, 3, 4, &Mi); clSetKernelArg(kf, 4, 4, &Ki); clSetKernelArg(kf, 5, 4, &Ni);
+            size_t gs[2] = {(size_t)N * 64, (size_t)((M + 7) / 8)}, ls[2] = {64, 1}; cl_event ev; clEnqueueNDRangeKernel(g.q, kf, 2, nullptr, gs, ls, 0, nullptr, &ev); clWaitForEvents(1, &ev);
+            cl_ulong t0, t1; clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, 8, &t0, nullptr); clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, 8, &t1, nullptr); clReleaseEvent(ev); tf.push_back((t1 - t0) * 1e-6);
+        }
+        std::sort(tp.begin(), tp.end()); std::sort(tf.begin(), tf.end());
+        std::printf("  %-9s %3d | %8.3f  %7.3f  %6.2fx | %10.1f  | %7.1f vs %7.1f        | %s\n", dtype_name(dt), M, tp[10], tf[10], tf[10] / tp[10], pw.bytes / (tp[10] * 1e6), pw.bytes / 1048576.0, Wf.size() * 4 / 1048576.0, g.kernel_info(pw.kind, 0).c_str());
+        g.release(pw); clReleaseMemObject(bx); clReleaseMemObject(by); clReleaseMemObject(bw);
+    }
+}
+#endif
+
+#if defined(NF_USE_SYCL)
+static void bench_sycl(backend::SyclPackedGemm& g) {
+    std::printf("  bench N=K=4096, median of 21 profiled launches\n  %-9s %3s | packed ms  f32 ms  speedup | packed GB/s | MB packed vs f32\n", "format", "M");
+    for (uint8_t dt : {NFW_DTYPE_INT8, NFW_DTYPE_INT4, NFW_DTYPE_FP8_E4M3, NFW_DTYPE_FP4_E2M1}) for (int M : {1, 8}) {
+        const int N = 4096, K = 4096, G = 32; const int64_t rb = quant::row_bytes(dt, K), nb = quant::blocks_per_row(K, G);
+        std::vector<uint8_t> c((size_t)(rb * N)); std::vector<uint16_t> s((size_t)(nb * N)); std::vector<float> w(K), X((size_t)M * K, 0.5f), Wf((size_t)N * K);
+        std::mt19937 r(1); std::normal_distribution<float> nd(0, 1);
+        for (int n = 0; n < N; ++n) { for (auto& v : w) v = nd(r); quant::quantize_row(dt, w.data(), K, G, &c[(size_t)(n * rb)], &s[(size_t)(n * nb)], SFMT_F16); quant::dequant_row(dt, &c[(size_t)(n * rb)], &s[(size_t)(n * nb)], K, G, &Wf[(size_t)n * K]); }
+        auto pw = g.upload(dt, SFMT_F16, G, N, K, c.data(), s.data());
+        float* dx = sycl::malloc_device<float>(X.size(), g.q); float* dy = sycl::malloc_device<float>((size_t)M * N, g.q); float* dw = sycl::malloc_device<float>(Wf.size(), g.q);
+        g.q.memcpy(dx, X.data(), X.size() * 4); g.q.memcpy(dw, Wf.data(), Wf.size() * 4); g.q.wait();
+        std::vector<double> tp, tf; for (int rep = 0; rep < 21; ++rep) { tp.push_back(g.launch(pw, dx, M, dy)); tf.push_back(g.launch_f32(dw, dx, M, N, K, dy)); }
+        std::sort(tp.begin(), tp.end()); std::sort(tf.begin(), tf.end());
+        std::printf("  %-9s %3d | %8.3f  %7.3f  %6.2fx | %10.1f  | %7.1f vs %7.1f\n", dtype_name(dt), M, tp[10], tf[10], tf[10] / tp[10], pw.bytes / (tp[10] * 1e6), pw.bytes / 1048576.0, Wf.size() * 4 / 1048576.0);
+        g.release(pw); sycl::free(dx, g.q); sycl::free(dy, g.q); sycl::free(dw, g.q);
+    }
+}
+#endif
+
+int main(int argc, char** argv) {
+    const std::string mode = argc > 1 ? argv[1] : "emu"; bool bench = false; std::vector<int> nums;
+    for (int i = 2; i < argc; ++i) { if (!std::strcmp(argv[i], "--bench")) bench = true; else nums.push_back(std::atoi(argv[i])); }
+    if (mode == "emu") {
+        std::printf("host emulation of the lane algorithm\n");
+        check_gemm("emu", emu_run, 2e-6); check_codes("emu", emu_run);
+    }
+#if defined(NF_USE_OPENCL)
+    else if (mode == "opencl") {
+        try {
+            backend::OpenCLPackedGemm g(nums.size() > 0 ? nums[0] : 0, nums.size() > 1 ? nums[1] : 0);
+            std::printf("OpenCL device: %s\n  %s\n", g.device_name.c_str(), g.caps().c_str());
+            RunFn run = [&](uint8_t dt, uint8_t sf, int G, int N, int K, const std::vector<uint8_t>& c, const std::vector<uint16_t>& s, const std::vector<float>& X, int M, std::vector<float>& Y) {
+                auto w = g.upload(dt, sf, G, N, K, c.data(), s.data()); Y.assign((size_t)M * N, 0.f); g.run(w, X.data(), M, Y.data()); g.release(w); };
+            check_gemm("opencl", run, 1e-5); check_codes("opencl", run);
+            if (bench) bench_opencl(g);
+        } catch (const std::exception& e) { std::printf("OpenCL unavailable / failed: %s -> UNVALIDATED\n", e.what()); return 2; }
+    }
+#endif
+#if defined(NF_USE_SYCL)
+    else if (mode == "sycl") {
+        try {
+            backend::SyclPackedGemm g; std::printf("SYCL device: %s\n  %s\n", g.device_name().c_str(), g.caps().c_str());
+            RunFn run = [&](uint8_t dt, uint8_t sf, int G, int N, int K, const std::vector<uint8_t>& c, const std::vector<uint16_t>& s, const std::vector<float>& X, int M, std::vector<float>& Y) {
+                auto w = g.upload(dt, sf, G, N, K, c.data(), s.data()); Y.assign((size_t)M * N, 0.f); g.run(w, X.data(), M, Y.data()); g.release(w); };
+            check_gemm("sycl", run, 1e-5); check_codes("sycl", run);
+            if (bench) bench_sycl(g);
+        } catch (const std::exception& e) { std::printf("SYCL unavailable / failed: %s -> UNVALIDATED\n", e.what()); return 2; }
+    }
+#endif
+    else { std::printf("mode '%s' not available in this build (emu%s%s)\n", mode.c_str(),
+#if defined(NF_USE_OPENCL)
+        ", opencl",
+#else
+        "",
+#endif
+#if defined(NF_USE_SYCL)
+        ", sycl"
+#else
+        ""
+#endif
+        ); return 2; }
+    std::printf("%s: %d outputs checked, %d failures -> %s\n", mode.c_str(), g_chk, g_bad, g_bad ? "FAIL" : "PASS");
+    return g_bad ? 1 : 0;
+}
