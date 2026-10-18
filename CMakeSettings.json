@@ -252,12 +252,12 @@
         },
         {
           "name": "NF_TARGET_ARCH",
-          "value": "AVX2",
+          "value": "AUTO",
           "type": "STRING"
         },
         {
           "name": "NF_USE_AVX2",
-          "value": "True",
+          "value": "False",
           "type": "BOOL"
         }
       ]

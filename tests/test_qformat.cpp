@@ -328,6 +328,28 @@ static void test_dispatch_config() {
     } else CHECK(simd::qgemm_choose(NFW_DTYPE_INT8, 32, 64, 1) == simd::QPath::DequantGemm);
 }
 
+// GPU backends get weights via Tensor::to_f32(); it and row_slice must carry the scale format.
+static void test_tensor_sfmt() {
+    for (uint8_t dt : kQ) for (uint8_t sf : {SFMT_F16, SFMT_POW2}) {
+        const int N = 6, K = 70, G = 16; QW q = make_qw(dt, sf, N, K, G, 5, 1e-6f);      // tiny weights: wrong scale format would be obvious
+        const int64_t rb = quant::row_bytes(dt, K), nb = quant::blocks_per_row(K, G);
+        std::shared_ptr<uint16_t> buf(new uint16_t[(size_t)(quant::payload_bytes(dt, (int64_t)N * K, K, G) + 1) / 2](), std::default_delete<uint16_t[]>());
+        uint8_t* codes = reinterpret_cast<uint8_t*>(buf.get()); uint16_t* sc = reinterpret_cast<uint16_t*>(codes + quant::code_bytes(dt, N, K));
+        std::memcpy(codes, q.codes.data(), q.codes.size()); std::memcpy(sc, q.sc.data(), q.sc.size() * 2);
+        Tensor W = Tensor::from_quant_ptr(dt, G, codes, sc, Shape{N, K}, buf, sf);
+        Tensor f = W.to_f32(); std::vector<float> ref((size_t)N * K);
+        quant::dequant_rows(dt, q.codes.data(), q.sc.data(), K, G, 0, N, ref.data(), sf);
+        bool same = true; for (size_t i = 0; i < ref.size(); ++i) same &= bits(f.data_ptr()[i]) == bits(ref[i]);
+        CHECKM(same, "to_f32 != reference for %s sf=%d", dtype_name(dt), sf);
+        Tensor R = W.row_slice(2, 3); CHECK(R.qsfmt == sf && R.is_quant());                  // slice keeps the scale format
+        Tensor rf = R.to_f32(); bool same2 = true;
+        for (int i = 0; i < 3 * K; ++i) same2 &= bits(rf.data_ptr()[i]) == bits(ref[(size_t)2 * K + i]);
+        CHECKM(same2, "row_slice.to_f32 mismatch for %s sf=%d", dtype_name(dt), sf);
+        // f16 scales at this magnitude flush to zero (documented D2 limitation); pow2 must not
+        if (sf == SFMT_POW2) { bool nz = false; for (int i = 0; i < N * K; ++i) nz |= f.data_ptr()[i] != 0.f; CHECK(nz); }
+    }
+}
+
 // ---------------------------------------------------------------- D7: env overrides via gemm_quant_t --
 static int gemm_mode() {
     int bad = 0, n = 0; double worst = 0;
@@ -373,6 +395,7 @@ int real_main(int argc, char** argv) {
     std::printf("[D3] path tolerances\n");           test_path_tolerances();
     std::printf("[D6] software f16\n");              test_f16_software(exh);
     std::printf("[P3] dispatch config\n");           test_dispatch_config();
+    std::printf("[GPU-path] Tensor::to_f32 / row_slice scale format\n"); test_tensor_sfmt();
     std::printf("test_qformat: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

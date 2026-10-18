@@ -418,6 +418,7 @@ if(NF_BUILD_TESTS)
     add_executable(test_chat tests/test_chat.cpp)
     add_executable(test_fast_paths tests/test_fast_paths.cpp)
     add_executable(test_quant tests/test_quant.cpp)
+    add_executable(gpu_validate tests/gpu_validate.cpp)       # run per backend: gpu_validate cpu|opencl|sycl
     add_executable(test_qformat tests/test_qformat.cpp)   # D1-D7 quantised-format defect suite (see tests/run_qformat_ci.sh)
     if(NF_AGENT_USE_HYPERV)
         add_executable(hcs_probe tests/hcs_probe.cpp)
@@ -436,7 +437,7 @@ if(NF_BUILD_TESTS)
     endif()
 
     set(NF_TEST_TARGETS
-        test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer test_kv_cache_quant test_flash_attention test_batch test_speculative test_chat test_fast_paths test_quant test_qformat)
+        test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer test_kv_cache_quant test_flash_attention test_batch test_speculative test_chat test_fast_paths test_quant test_qformat gpu_validate)
 
     # OpenCL kernel/dispatch numerics (gemm, GEMV, fused attention). Only
     # built when the OpenCL backend is enabled; reports SKIPPED (exit 77)
