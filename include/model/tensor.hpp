@@ -121,6 +121,7 @@ public:
     // in this form; everything else is dequantised to f32 at load time.
     uint8_t               qdtype{0};
     int                   qgroup{0};
+    uint8_t               qsfmt{0};     // scale slot format: 0 = f16, 1 = pow2 (NFW v5)
     const uint8_t*        qcodes{nullptr};
     const uint16_t*       qscales{nullptr};
     std::shared_ptr<void> q_owner;      // keeps the buffer alive (null for mmap)
@@ -159,11 +160,11 @@ public:
     // Wrap an external block-quantised buffer (no copy). Row-major [N, K].
     static Tensor from_quant_ptr(uint8_t dtype, int group, const uint8_t* codes,
                                  const uint16_t* scales, Shape s,
-                                 std::shared_ptr<void> owner = nullptr) {
+                                 std::shared_ptr<void> owner = nullptr, uint8_t sfmt = 0) {
         Tensor t;
         t.storage  = std::make_shared<TensorStorage>(static_cast<float*>(nullptr), s.numel());
         t.shape    = s;
-        t.qdtype   = dtype;  t.qgroup = group;
+        t.qdtype   = dtype;  t.qgroup = group;  t.qsfmt = sfmt;
         t.qcodes   = codes;  t.qscales = scales;
         t.q_owner  = std::move(owner);
         return t;
@@ -177,7 +178,7 @@ public:
         if (qcodes) {
             Tensor t = Tensor::uninit(shape);
             const int K = shape[shape.ndim - 1];
-            nf::quant::dequant_rows(qdtype, qcodes, qscales, K, qgroup, 0, numel() / K, t.data_ptr());
+            nf::quant::dequant_rows(qdtype, qcodes, qscales, K, qgroup, 0, numel() / K, t.data_ptr(), qsfmt);
             return t;
         }
         if (!half) return *this;
@@ -238,7 +239,7 @@ public:
         t.offset  = offset;
         t.half    = half;
         t.half_owner = half_owner;
-        t.qdtype = qdtype; t.qgroup = qgroup; t.qcodes = qcodes; t.qscales = qscales; t.q_owner = q_owner;
+        t.qdtype = qdtype; t.qgroup = qgroup; t.qsfmt = qsfmt; t.qcodes = qcodes; t.qscales = qscales; t.q_owner = q_owner;
         return t;
     }
 
@@ -256,7 +257,7 @@ public:
         if (qcodes) {
             const int K = shape[shape.ndim - 1];            // rows are the leading dims
             const int64_t rows_per = row_stride / K;
-            t.qdtype = qdtype; t.qgroup = qgroup; t.q_owner = q_owner;
+            t.qdtype = qdtype; t.qgroup = qgroup; t.qsfmt = qsfmt; t.q_owner = q_owner;
             t.qcodes  = qcodes  + (int64_t)start * rows_per * nf::quant::row_bytes(qdtype, K);
             t.qscales = qscales + (int64_t)start * rows_per * nf::quant::blocks_per_row(K, qgroup);
         }

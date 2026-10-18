@@ -213,8 +213,10 @@ static void test_fused_kernels() {
             }
         }
     }
-    CHECK(!simd::qk_supported(NFW_DTYPE_INT8, 48, 64));    // group not a multiple of 32 -> falls back
-    CHECK(!simd::qk_supported(NFW_DTYPE_INT8, 32, 16));    // K < 32 -> falls back
+    // D5: groups that are a multiple of 8 (16, 48) and K < 32 now run fused; only G % 8 != 0 falls back
+    CHECK(simd::qk_supported(NFW_DTYPE_INT8, 48, 64));
+    CHECK(simd::qk_supported(NFW_DTYPE_INT8, 32, 16));
+    CHECK(!simd::qk_supported(NFW_DTYPE_INT8, 12, 64));
     std::printf("  fused kernels [%s]: %d (dtype,G,K,N,M) combinations checked\n", isa == 2 ? "AVX2+FMA" : "AVX1", combos);
     }
     simd::qk_isa_cap() = 0;

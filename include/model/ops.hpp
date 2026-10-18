@@ -420,7 +420,7 @@ inline void gemm_half_t(Tensor const& A, Tensor const& W, Tensor& C) {
 //   2 <= M <= fused_max_m  fused small-M GEMM tile (decoded W chunk reused by all M inputs)
 //   larger M               SIMD-dequantise a block of W rows to f32 in an L2-sized buffer
 //                          and run the blocked f32 GEMM on it (compute-bound, W reused M times)
-// Fused kernels need AVX2+FMA+F16C and group % 32 == 0; otherwise the third path
+// Fused kernels need (AVX2+FMA | AVX1)+F16C and group % 8 == 0; otherwise the third path
 // (with the portable scalar dequantiser) handles every case.
 // Env: NF_QGEMM=off disables the fused kernels, NF_QGEMM_MAX_M=<n> sets fused_max_m (default 8).
 // ---------------------------------------------------------------------------
@@ -432,6 +432,7 @@ inline void gemm_quant_t(Tensor const& A, Tensor const& W, Tensor& C) {
     const int lda = A.dim(1), ldc = N;
     const uint8_t   dt = W.qdtype;
     const int       G  = W.qgroup;
+    const uint8_t   sf = W.qsfmt;
     const uint8_t*  codes  = W.qcodes;
     const uint16_t* scales = W.qscales;
     const int64_t   rb = quant::row_bytes(dt, K), nbk = quant::blocks_per_row(K, G);
@@ -443,13 +444,13 @@ inline void gemm_quant_t(Tensor const& A, Tensor const& W, Tensor& C) {
     if (!fused_off && M <= fused_max_m && simd::qk_supported(dt, G, K)) {
         if (M == 1) {
             auto run = [&](int64_t n0, int64_t n1) {
-                simd::gemv_t_quant(pA, dt, codes + n0 * rb, scales + n0 * nbk, pC + n0, K, (int)(n1 - n0), G, 1.f);
+                simd::gemv_t_quant(pA, dt, codes + n0 * rb, scales + n0 * nbk, pC + n0, K, (int)(n1 - n0), G, 1.f, sf);
             };
             if (N >= 256) parallel_for(N, run); else run(0, N);
         } else {
             auto run = [&](int64_t n0, int64_t n1) {
                 simd::gemm_smallm_quant(pA, lda, dt, codes + n0 * rb, scales + n0 * nbk, pC + n0, ldc, M, K,
-                                        (int)(n1 - n0), G, 1.f);
+                                        (int)(n1 - n0), G, 1.f, sf);
             };
             if (N >= 64) parallel_for(N, run); else run(0, N);
         }
@@ -465,7 +466,7 @@ inline void gemm_quant_t(Tensor const& A, Tensor const& W, Tensor& C) {
         blk.resize((size_t)rb_rows * K);
         for (int64_t r = n0; r < n1; r += rb_rows) {
             int nr = (int)std::min<int64_t>(rb_rows, n1 - r);
-            simd::dequant_rows_fast(dt, codes, scales, K, G, r, nr, blk.data());
+            simd::dequant_rows_fast(dt, codes, scales, K, G, r, nr, blk.data(), sf);
             float* cdst = pC + r;
             if (have_avx && M <= 16 && K >= 8 && M >= 2) {
                 if (use_avx2) simd::gemm_smallm_t_avx2(pA, lda, blk.data(), (size_t)K, cdst, ldc, M, K, nr, 1.f);
@@ -789,7 +790,7 @@ inline Tensor embedding_lookup(Tensor const& table, std::vector<int> const& indi
         const int G = table.qgroup;
         for (int i = 0; i < T; ++i)
             quant::dequant_rows(table.qdtype, table.qcodes, table.qscales, D, G,
-                                indices[i], 1, po + (int64_t)i * D);
+                                indices[i], 1, po + (int64_t)i * D, table.qsfmt);
         return out;
     }
     if (table.is_half()) {                       // f16 embedding table: convert only the rows we need

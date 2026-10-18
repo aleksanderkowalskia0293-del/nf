@@ -38,6 +38,17 @@ NF_QK_ATTR NF_QK_INLINE __m256 i8x8_to_ps(__m128i v) {
 #endif
 }
 
+// 8 signed bytes -> 8 x 32-bit lanes, returned as float bit patterns (for sign-mask work only)
+NF_QK_ATTR NF_QK_INLINE __m256 i8x8_to_bits(__m128i v) {
+#if NF_QK_AVX2
+    return _mm256_castsi256_ps(_mm256_cvtepi8_epi32(v));
+#else
+    const __m128 lo = _mm_castsi128_ps(_mm_cvtepi8_epi32(v));
+    const __m128 hi = _mm_castsi128_ps(_mm_cvtepi8_epi32(_mm_srli_si128(v, 4)));
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+#endif
+}
+
 #if NF_QK_AVX2
 // 8 nibble indices (0..15, low 8 bytes of idx8) -> 8 NormalFloat4 values (two vpermps + blend)
 NF_QK_ATTR NF_QK_INLINE __m256 nf4_lut(__m128i idx8) {
@@ -72,7 +83,9 @@ NF_QK_ATTR NF_QK_INLINE void nf4_planes16(__m128i idx, __m256& wa, __m256& wb) {
 
 // Decode 32 consecutive elements (one chunk) to 4 x 8 floats, in element order.
 // `p` points at the chunk's first code byte (16 bytes for 4-bit, 32 for 8-bit).
-template <uint8_t DT>
+// SZ: materialise the sign of zero (FP4 code 8 -> -0.0). Only the dequantiser needs it: in a dot product a
+// -0 weight contributes +-0, which cannot change a non-zero sum, so the fused GEMV/GEMM kernels skip it.
+template <uint8_t DT, bool SZ = false>
 NF_QK_ATTR NF_QK_INLINE void decode32(const uint8_t* p, __m256 (&w)[4]) {
     if constexpr (DT == NFW_DTYPE_INT8) {
         for (int j = 0; j < 4; ++j)
@@ -85,10 +98,17 @@ NF_QK_ATTR NF_QK_INLINE void decode32(const uint8_t* p, __m256 (&w)[4]) {
         }
     } else if constexpr (DT == NFW_DTYPE_FP8_E4M3) {
         const __m128i m7 = _mm_set1_epi16(0x7F), s8 = _mm_set1_epi16(0x80);
+        const __m128i b7 = _mm_set1_epi8(0x7F);                          // chunk-level check: any 0x7F / 0xFF code?
+        const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)), r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
+        const bool has_nan = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(_mm_and_si128(r0, b7), b7),
+                                                            _mm_cmpeq_epi8(_mm_and_si128(r1, b7), b7))) != 0;
         for (int j = 0; j < 4; ++j) {
             __m128i e = _mm_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p + 8 * j)));
             __m128i h = _mm_or_si128(_mm_slli_epi16(_mm_and_si128(e, m7), 7),
                                      _mm_slli_epi16(_mm_and_si128(e, s8), 8));
+            if (NF_QK_UNLIKELY(has_nan))
+                h = _mm_or_si128(h, _mm_and_si128(_mm_cmpeq_epi16(_mm_and_si128(e, m7), m7),
+                                                  _mm_set1_epi16(0x7E00)));   // 0x7F/0xFF -> f16 NaN (spec: NaN)
             w[j] = _mm256_cvtph_ps(h);                                  // value * 2^-8
         }
     } else {                                                            // 4-bit formats
@@ -98,12 +118,20 @@ NF_QK_ATTR NF_QK_INLINE void decode32(const uint8_t* p, __m256 (&w)[4]) {
         const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), mk);
         __m128i e0 = _mm_unpacklo_epi8(lo, hi);                         // elements 0..15
         __m128i e1 = _mm_unpackhi_epi8(lo, hi);                         // elements 16..31
+        __m128i sg0 = _mm_setzero_si128(), sg1 = _mm_setzero_si128();   // FP4: 0x80 per negative element
         if constexpr (DT == NFW_DTYPE_INT4) {
             const __m128i eight = _mm_set1_epi8(8);
             e0 = _mm_sub_epi8(e0, eight); e1 = _mm_sub_epi8(e1, eight);
         } else if constexpr (DT == NFW_DTYPE_FP4_E2M1) {
-            const __m128i tbl = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
-            e0 = _mm_shuffle_epi8(tbl, e0); e1 = _mm_shuffle_epi8(tbl, e1);
+            if constexpr (SZ) {
+                const __m128i tbl = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12);   // magnitude x2
+                const __m128i b3 = _mm_set1_epi8(8);
+                sg0 = _mm_slli_epi16(_mm_and_si128(e0, b3), 4); sg1 = _mm_slli_epi16(_mm_and_si128(e1, b3), 4);
+                e0 = _mm_shuffle_epi8(tbl, e0); e1 = _mm_shuffle_epi8(tbl, e1);
+            } else {
+                const __m128i tbl = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+                e0 = _mm_shuffle_epi8(tbl, e0); e1 = _mm_shuffle_epi8(tbl, e1);
+            }
         }
         if constexpr (DT == NFW_DTYPE_NF4) {
 #if NF_QK_AVX2
@@ -116,18 +144,27 @@ NF_QK_ATTR NF_QK_INLINE void decode32(const uint8_t* p, __m256 (&w)[4]) {
         } else {
             w[0] = i8x8_to_ps(e0); w[1] = i8x8_to_ps(_mm_srli_si128(e0, 8));
             w[2] = i8x8_to_ps(e1); w[3] = i8x8_to_ps(_mm_srli_si128(e1, 8));
+            if constexpr (DT == NFW_DTYPE_FP4_E2M1 && SZ) {            // sign applied as a bit-OR: code 8 -> -0.0
+                const __m256 sb = _mm256_set1_ps(-0.0f);
+                w[0] = _mm256_or_ps(w[0], _mm256_and_ps(i8x8_to_bits(sg0), sb));
+                w[1] = _mm256_or_ps(w[1], _mm256_and_ps(i8x8_to_bits(_mm_srli_si128(sg0, 8)), sb));
+                w[2] = _mm256_or_ps(w[2], _mm256_and_ps(i8x8_to_bits(sg1), sb));
+                w[3] = _mm256_or_ps(w[3], _mm256_and_ps(i8x8_to_bits(_mm_srli_si128(sg1, 8)), sb));
+            }
         }
     }
 }
 
-NF_QK_ATTR NF_QK_INLINE __m256 load_scale(const uint16_t* s) {          // f16 -> 8 identical lanes
-    return _mm256_cvtph_ps(_mm_set1_epi16((short)*s));
+template <int SF>
+NF_QK_ATTR NF_QK_INLINE __m256 load_scale(const uint16_t* s) {          // scale slot -> 8 identical f32 lanes
+    if constexpr (SF == 1) return _mm256_castsi256_ps(_mm256_set1_epi32((int)((uint32_t)*s << 16)));   // pow2
+    else                   return _mm256_cvtph_ps(_mm_set1_epi16((short)*s));                           // f16
 }
 
 // ---------------------------------------------------------------------------
 // GEMV: R rows of W against one x.   y[r] += alpha * dot(W[r], x)
 // ---------------------------------------------------------------------------
-template <uint8_t DT, int R>
+template <uint8_t DT, int SF, int R>
 NF_QK_ATTR inline void gemv_rows(const float* __restrict x, const uint8_t* codes, const uint16_t* scales,
                                  float* __restrict y, int K, int G, int64_t rb, int64_t nb, float alpha)
 {
@@ -151,35 +188,57 @@ NF_QK_ATTR inline void gemv_rows(const float* __restrict x, const uint8_t* codes
             b = NF_QK_FMA(x1, w[1], b);
             b = NF_QK_FMA(x2, w[2], b);
             b = NF_QK_FMA(x3, w[3], b);
-            acc[r] = NF_QK_FMA(b, load_scale(sr[r] + bi), acc[r]);
+            acc[r] = NF_QK_FMA(b, load_scale<SF>(sr[r] + bi), acc[r]);
         }
         if (++cc == gch) { cc = 0; ++bi; }
     }
     for (int r = 0; r < R; ++r) {
         float s = hsum256(acc[r]) * qkc::prescale<DT>();
         for (int k = Kf; k < K; ++k)                         // scalar tail (K % 32 elements)
-            s += x[k] * qkc::elem_unscaled<DT>(cr[r], k) * half_to_float_sw(sr[r][k / G]);
+            s += x[k] * qkc::elem_unscaled<DT>(cr[r], k) * qkc::sf32<SF>(sr[r][k / G]);
         y[r] += alpha * s;
     }
 }
 
-template <uint8_t DT>
+// ---------------------------------------------------------------------------
+// General group sizes (G % 8 == 0 but G % 32 != 0, e.g. 16 / 48): the scale can change every 8
+// elements, so it is applied per 8-lane vector.  One row x one x-vector; used by gemv_t and,
+// per input row, by gemm_smallm.  Slower than the G % 32 == 0 kernels (extra scale load + mul per 8).
+// ---------------------------------------------------------------------------
+template <uint8_t DT, int SF>
+NF_QK_NOINLINE NF_QK_ATTR void gemv_row_gen(const float* __restrict x, const uint8_t* c, const uint16_t* s,
+                                    float* __restrict y, int K, int G, float alpha)
+{
+    constexpr int CB = qkc::is4<DT>() ? 16 : 32;
+    const int Kf = K & ~31;
+    __m256 acc = _mm256_setzero_ps();
+    for (int k = 0, off = 0; k < Kf; k += 32, off += CB) {
+        __m256 w[4]; decode32<DT>(c + off, w);
+        for (int j = 0; j < 4; ++j)
+            acc = NF_QK_FMA(_mm256_mul_ps(_mm256_loadu_ps(x + k + 8 * j), w[j]), load_scale<SF>(s + (k + 8 * j) / G), acc);
+    }
+    float r = hsum256(acc) * qkc::prescale<DT>();
+    for (int k = Kf; k < K; ++k) r += x[k] * qkc::elem_unscaled<DT>(c, k) * qkc::sf32<SF>(s[k / G]);
+    *y += alpha * r;
+}
+
+template <uint8_t DT, int SF>
 NF_QK_ATTR inline void gemv_t(const float* x, const uint8_t* codes, const uint16_t* scales,
                               float* y, int K, int N, int G, float alpha)
 {
     const int64_t rb = quant::row_bytes(DT, K), nb = quant::blocks_per_row(K, G);
     int n = 0;
     for (; n + 4 <= N; n += 4)
-        gemv_rows<DT, 4>(x, codes + n * rb, scales + n * nb, y + n, K, G, rb, nb, alpha);
+        gemv_rows<DT, SF, 4>(x, codes + n * rb, scales + n * nb, y + n, K, G, rb, nb, alpha);
     for (; n < N; ++n)
-        gemv_rows<DT, 1>(x, codes + n * rb, scales + n * nb, y + n, K, G, rb, nb, alpha);
+        gemv_rows<DT, SF, 1>(x, codes + n * rb, scales + n * nb, y + n, K, G, rb, nb, alpha);
 }
 
 // ---------------------------------------------------------------------------
 // Small-M GEMM tile: RN rows of W x MB rows of A.  Each decoded 32-chunk of W is
 // reused by all MB inputs, so decode cost is amortised over the batch.
 // ---------------------------------------------------------------------------
-template <uint8_t DT, int RN, int MB>
+template <uint8_t DT, int SF, int RN, int MB>
 NF_QK_ATTR inline void gemm_tile(const float* __restrict A, int lda, const uint8_t* codes, const uint16_t* scales,
                                  float* __restrict C, int ldc, int K, int G, int64_t rb, int64_t nb, float alpha)
 {
@@ -193,7 +252,7 @@ NF_QK_ATTR inline void gemm_tile(const float* __restrict A, int lda, const uint8
         __m256 w[RN][4], sc[RN];
         for (int r = 0; r < RN; ++r) {
             decode32<DT>(codes + r * rb + off, w[r]);
-            sc[r] = load_scale(scales + r * nb + bi);
+            sc[r] = load_scale<SF>(scales + r * nb + bi);
         }
         for (int m = 0; m < MB; ++m) {
             const float* a = A + (int64_t)m * lda + k;
@@ -214,51 +273,82 @@ NF_QK_ATTR inline void gemm_tile(const float* __restrict A, int lda, const uint8
             float s = hsum256(acc[r][m]) * qkc::prescale<DT>();
             const float* a = A + (int64_t)m * lda;
             for (int k = Kf; k < K; ++k)
-                s += a[k] * qkc::elem_unscaled<DT>(codes + r * rb, k) * half_to_float_sw(scales[r * nb + k / G]);
+                s += a[k] * qkc::elem_unscaled<DT>(codes + r * rb, k) * qkc::sf32<SF>(scales[r * nb + k / G]);
             C[(int64_t)m * ldc + r] += alpha * s;
         }
 }
 
-template <uint8_t DT, int RN>
+template <uint8_t DT, int SF, int RN>
 NF_QK_ATTR inline void gemm_rows(const float* A, int lda, const uint8_t* codes, const uint16_t* scales,
                                  float* C, int ldc, int M, int K, int G, int64_t rb, int64_t nb, float alpha)
 {
     int m = 0;
-    for (; m + 4 <= M; m += 4) gemm_tile<DT, RN, 4>(A + (int64_t)m * lda, lda, codes, scales, C + (int64_t)m * ldc, ldc, K, G, rb, nb, alpha);
+    for (; m + 4 <= M; m += 4) gemm_tile<DT, SF, RN, 4>(A + (int64_t)m * lda, lda, codes, scales, C + (int64_t)m * ldc, ldc, K, G, rb, nb, alpha);
     switch (M - m) {
-        case 3: gemm_tile<DT, RN, 3>(A + (int64_t)m * lda, lda, codes, scales, C + (int64_t)m * ldc, ldc, K, G, rb, nb, alpha); break;
-        case 2: gemm_tile<DT, RN, 2>(A + (int64_t)m * lda, lda, codes, scales, C + (int64_t)m * ldc, ldc, K, G, rb, nb, alpha); break;
-        case 1: gemm_tile<DT, RN, 1>(A + (int64_t)m * lda, lda, codes, scales, C + (int64_t)m * ldc, ldc, K, G, rb, nb, alpha); break;
+        case 3: gemm_tile<DT, SF, RN, 3>(A + (int64_t)m * lda, lda, codes, scales, C + (int64_t)m * ldc, ldc, K, G, rb, nb, alpha); break;
+        case 2: gemm_tile<DT, SF, RN, 2>(A + (int64_t)m * lda, lda, codes, scales, C + (int64_t)m * ldc, ldc, K, G, rb, nb, alpha); break;
+        case 1: gemm_tile<DT, SF, RN, 1>(A + (int64_t)m * lda, lda, codes, scales, C + (int64_t)m * ldc, ldc, K, G, rb, nb, alpha); break;
         default: break;
     }
 }
 
-template <uint8_t DT>
+template <uint8_t DT, int SF>
 NF_QK_ATTR inline void gemm_smallm(const float* A, int lda, const uint8_t* codes, const uint16_t* scales,
                                    float* C, int ldc, int M, int K, int N, int G, float alpha)
 {
     const int64_t rb = quant::row_bytes(DT, K), nb = quant::blocks_per_row(K, G);
     int n = 0;
-    for (; n + 2 <= N; n += 2) gemm_rows<DT, 2>(A, lda, codes + n * rb, scales + n * nb, C + n, ldc, M, K, G, rb, nb, alpha);
-    for (; n < N; ++n)         gemm_rows<DT, 1>(A, lda, codes + n * rb, scales + n * nb, C + n, ldc, M, K, G, rb, nb, alpha);
+    for (; n + 2 <= N; n += 2) gemm_rows<DT, SF, 2>(A, lda, codes + n * rb, scales + n * nb, C + n, ldc, M, K, G, rb, nb, alpha);
+    for (; n < N; ++n)         gemm_rows<DT, SF, 1>(A, lda, codes + n * rb, scales + n * nb, C + n, ldc, M, K, G, rb, nb, alpha);
 }
 
 // ---------------------------------------------------------------------------
 // Vectorised row dequantiser (feeds the f32 blocked GEMM for large M).
 // ---------------------------------------------------------------------------
-template <uint8_t DT>
+template <uint8_t DT, int SF>
 NF_QK_ATTR inline void dequant_row_t(const uint8_t* c, const uint16_t* s, int K, int G, float* out)
 {
     constexpr int CB = qkc::is4<DT>() ? 16 : 32;
     const int Kf = K & ~31, gch = G / 32;
     int bi = 0, cc = 0;
     for (int k = 0, off = 0; k < Kf; k += 32, off += CB) {
-        __m256 w[4]; decode32<DT>(c + off, w);
-        const __m256 sc = _mm256_mul_ps(load_scale(s + bi), _mm256_set1_ps(qkc::prescale<DT>()));
+        __m256 w[4]; decode32<DT, true>(c + off, w);
+        const __m256 sc = _mm256_mul_ps(load_scale<SF>(s + bi), _mm256_set1_ps(qkc::prescale<DT>()));
         for (int j = 0; j < 4; ++j) _mm256_storeu_ps(out + k + 8 * j, _mm256_mul_ps(w[j], sc));
         if (++cc == gch) { cc = 0; ++bi; }
     }
-    for (int k = Kf; k < K; ++k) out[k] = qkc::elem_unscaled<DT>(c, k) * half_to_float_sw(s[k / G]);
+    for (int k = Kf; k < K; ++k) out[k] = qkc::elem_unscaled<DT>(c, k) * qkc::sf32<SF>(s[k / G]);
+}
+
+// Entry points for G % 32 != 0 (kept separate so the G % 32 == 0 kernels' code generation is untouched).
+template <uint8_t DT, int SF>
+NF_QK_NOINLINE NF_QK_ATTR void gemv_t_gen(const float* x, const uint8_t* codes, const uint16_t* scales,
+                                                     float* y, int K, int N, int G, float alpha)
+{
+    const int64_t rb = quant::row_bytes(DT, K), nb = quant::blocks_per_row(K, G);
+    for (int n = 0; n < N; ++n) gemv_row_gen<DT, SF>(x, codes + n * rb, scales + n * nb, y + n, K, G, alpha);
+}
+template <uint8_t DT, int SF>
+NF_QK_NOINLINE NF_QK_ATTR void gemm_smallm_gen(const float* A, int lda, const uint8_t* codes, const uint16_t* scales,
+                                                          float* C, int ldc, int M, int K, int N, int G, float alpha)
+{
+    const int64_t rb = quant::row_bytes(DT, K), nb = quant::blocks_per_row(K, G);
+    for (int n = 0; n < N; ++n) for (int m = 0; m < M; ++m)
+        gemv_row_gen<DT, SF>(A + (int64_t)m * lda, codes + n * rb, scales + n * nb, C + (int64_t)m * ldc + n, K, G, alpha);
+}
+template <uint8_t DT, int SF>
+NF_QK_NOINLINE NF_QK_ATTR void dequant_row_gen(const uint8_t* c, const uint16_t* s, int K, int G, float* out)
+{
+    constexpr int CB = qkc::is4<DT>() ? 16 : 32;
+    const int Kf = K & ~31;
+    for (int k = 0, off = 0; k < Kf; k += 32, off += CB) {
+        __m256 w[4]; decode32<DT, true>(c + off, w);
+        for (int j = 0; j < 4; ++j) {
+            const __m256 sc = _mm256_mul_ps(load_scale<SF>(s + (k + 8 * j) / G), _mm256_set1_ps(qkc::prescale<DT>()));
+            _mm256_storeu_ps(out + k + 8 * j, _mm256_mul_ps(w[j], sc));
+        }
+    }
+    for (int k = Kf; k < K; ++k) out[k] = qkc::elem_unscaled<DT>(c, k) * qkc::sf32<SF>(s[k / G]);
 }
 
 #undef NF_QK_FMA

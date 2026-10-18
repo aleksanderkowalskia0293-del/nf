@@ -34,6 +34,8 @@
 //                           D = L1-stage distance in cache lines
 //   NF_STREAM_CFG=off       disable this kernel (fall back to the old GEMV)
 // =============================================================================
+#include <string_view>
+#include <cstdlib>
 #include "simd_gemm.hpp"
 #include <cstdint>
 #include <cstdlib>
@@ -90,6 +92,7 @@ namespace simd {
 #undef NF_SG_FMA
 
 inline bool cpu_has_f16c() {
+    if (const char* e = std::getenv("NF_F16C")) if (std::string_view(e) == "off") return false;   // force the software path (tests)
 #  if defined(_MSC_VER)
     int info[4]; __cpuid(info, 1);
     return (info[2] & (1 << 29)) != 0;          // ECX bit 29 = F16C

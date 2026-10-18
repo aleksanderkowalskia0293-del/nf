@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <cstdlib>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #  define NF_F16C_X86 1
@@ -46,7 +47,7 @@ inline float half_to_float_sw(uint16_t h) noexcept {
             r = sign | ((exponent + (127u - 15u)) << 23) | (mantissa << 13);
         }
     } else if (exponent == 31u) {
-        r = sign | 0x7F800000u | (mantissa << 13);
+        r = sign | 0x7F800000u | (mantissa ? ((mantissa << 13) | 0x00400000u) : 0u);   // sNaN -> qNaN like vcvtph2ps
     } else {
         r = sign | ((exponent + (127u - 15u)) << 23) | (mantissa << 13);
     }
@@ -60,7 +61,7 @@ inline uint16_t float_to_half_sw(float f) noexcept {
     uint32_t e8   = (x >> 23) & 0xFFu;
     uint32_t mant = x & 0x7FFFFFu;
     if (e8 == 0xFFu)                       // inf / nan
-        return (uint16_t)(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+        return (uint16_t)(sign | 0x7C00u | (mant ? (0x0200u | (mant >> 13)) : 0u));   // keep payload, quiet bit like vcvtps2ph
     int32_t exp = (int32_t)e8 - 127 + 15;
     if (exp >= 0x1F) return (uint16_t)(sign | 0x7C00u);          // overflow
     if (exp <= 0) {                                              // subnormal / zero
@@ -84,6 +85,7 @@ inline uint16_t float_to_half_sw(float f) noexcept {
 inline bool has_f16c() {
 #if NF_F16C_X86
     static const bool v = [] {
+        if (const char* e = std::getenv("NF_F16C")) if (!std::strcmp(e, "off")) return false;   // force the software path (tests)
 #  if defined(_MSC_VER)
         int info[4]; __cpuid(info, 1);
         return (info[2] & (1 << 29)) != 0 && (info[2] & (1 << 28)) != 0;   // F16C + AVX

@@ -73,6 +73,7 @@ static constexpr uint32_t NFW_VERSION2  = 2;
 // loads inside one cache line (unaligned mmap'd weights split ~half of them).
 static constexpr uint32_t NFW_VERSION3  = 3;
 static constexpr uint32_t NFW_VERSION4  = 4;   // v3 + quantised dtypes (see quant.hpp)
+static constexpr uint32_t NFW_VERSION5  = 5;   // v4 + per-tensor scale-format byte (f16 | pow2), see quant.hpp
 
 enum class LoadMode {
     AUTO,    // auto-detect based on available RAM
@@ -155,6 +156,7 @@ struct TensorDescriptor {
     Shape       shape;
     uint8_t     dtype       {NFW_DTYPE_F32};
     int         group       {0};   // v4 quantised: elements per scale
+    uint8_t     sfmt        {0};   // v5: scale slot format (SFMT_F16 / SFMT_POW2); always 0 for v<=4
     int64_t     nbytes      {0};   // payload size on disk
     int64_t     data_offset {0};   // byte offset in file where data starts
     int64_t     numel       {0};
@@ -341,7 +343,7 @@ private:
                 std::string("WeightMap: bad magic ") + buf +
                 " (expected 0x4E465746) in '" + path + "'");
         }
-        if (version < NFW_VERSION1 || version > NFW_VERSION4)
+        if (version < NFW_VERSION1 || version > NFW_VERSION5)
             throw std::runtime_error(
                 "WeightMap: unsupported version " + std::to_string(version) +
                 " in '" + path + "'");
@@ -372,6 +374,7 @@ private:
                 uint16_t g = 0; f.read((char*)&g, 2);
                 desc.group = g;
             }
+            if (version >= NFW_VERSION5) { f.read((char*)&desc.sfmt, 1); }   // v5: scale format
             if (version >= NFW_VERSION3) {            // alignment padding
                 uint8_t pad = 0; f.read((char*)&pad, 1);
                 f.seekg((std::streamoff)pad, std::ios::cur);
@@ -385,6 +388,9 @@ private:
             if (!dtype_valid(desc.dtype) || (desc.dtype >= NFW_DTYPE_BF16 && version < NFW_VERSION4))
                 throw std::runtime_error("WeightMap: tensor '" + desc.name + "' has unknown dtype " +
                                          std::to_string((int)desc.dtype) + " in '" + path + "'");
+            if (desc.sfmt > SFMT_POW2 || (desc.sfmt != 0 && !dtype_is_quant(desc.dtype)))
+                throw std::runtime_error("WeightMap: tensor '" + desc.name + "' has invalid scale format " +
+                                         std::to_string((int)desc.sfmt) + " in '" + path + "'");
             int64_t lastdim = desc.shape.ndim ? (int64_t)desc.shape[desc.shape.ndim - 1] : 0;
             if (dtype_is_quant(desc.dtype) && (desc.shape.ndim < 2 || lastdim <= 0 || desc.group <= 0 ||
                                                ne % lastdim != 0))
@@ -422,9 +428,9 @@ private:
             const uint16_t* scales = reinterpret_cast<const uint16_t*>(
                 codes + quant::code_bytes(desc.dtype, rows, K));
             if (keep_quant(desc))     // zero-copy: stays quantised in the mapped file
-                return Tensor::from_quant_ptr(desc.dtype, desc.group, codes, scales, desc.shape, nullptr);
+                return Tensor::from_quant_ptr(desc.dtype, desc.group, codes, scales, desc.shape, nullptr, desc.sfmt);
             Tensor t = Tensor::uninit(desc.shape);
-            quant::dequant_rows(desc.dtype, codes, scales, (int)K, desc.group, 0, rows, t.data_ptr());
+            quant::dequant_rows(desc.dtype, codes, scales, (int)K, desc.group, 0, rows, t.data_ptr(), desc.sfmt);
             return t;
         } else if (desc.dtype == NFW_DTYPE_BF16) {
             const uint16_t* src = mmap_->ptr_at<uint16_t>((size_t)desc.data_offset);
@@ -528,9 +534,9 @@ private:
             const uint8_t*  codes  = reinterpret_cast<const uint8_t*>(buf.get());
             const uint16_t* scales = reinterpret_cast<const uint16_t*>(codes + quant::code_bytes(desc.dtype, rows, K));
             if (keep_quant(desc))
-                return Tensor::from_quant_ptr(desc.dtype, desc.group, codes, scales, desc.shape, buf);
+                return Tensor::from_quant_ptr(desc.dtype, desc.group, codes, scales, desc.shape, buf, desc.sfmt);
             Tensor t = Tensor::uninit(desc.shape);
-            quant::dequant_rows(desc.dtype, codes, scales, (int)K, desc.group, 0, rows, t.data_ptr());
+            quant::dequant_rows(desc.dtype, codes, scales, (int)K, desc.group, 0, rows, t.data_ptr(), desc.sfmt);
             return t;
         }
         if (desc.dtype == NFW_DTYPE_BF16) {
