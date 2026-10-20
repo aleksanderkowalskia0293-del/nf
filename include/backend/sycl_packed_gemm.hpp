@@ -3,7 +3,9 @@
 // NOT compiled in the authoring sandbox (no SYCL compiler): validate with `gpu_packed_test sycl` on a SYCL device.
 #pragma once
 #include <sycl/sycl.hpp>
+#include <chrono>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include "quant.hpp"
@@ -13,11 +15,28 @@ namespace nf { namespace backend {
 
 struct PackedWeightSycl { uint8_t* codes{nullptr}; uint16_t* scales{nullptr}; float* nf4{nullptr}; int kind{0}, sfmt{0}, N{0}, K{0}, G{0}; int64_t rb{0}, nb{0}, bytes{0}; };
 
+// Some SYCL backends/devices reject queues created with enable_profiling (UR_RESULT_ERROR_INVALID_QUEUE_PROPERTIES on the
+// OpenCL adapter, for example). Try with profiling first, then fall back to a plain queue timed on the host.
+inline sycl::queue make_queue(const sycl::device& d, bool& profiling) {
+    try { sycl::queue q(d, sycl::property::queue::enable_profiling{}); profiling = true; return q; }
+    catch (const std::exception&) { profiling = false; return sycl::queue(d); }
+}
+
 class SyclPackedGemm {
 public:
+    bool profiling{true};          // declared before q: initialised by make_queue
     sycl::queue q;
-    explicit SyclPackedGemm(const sycl::device& d) : q(d, sycl::property::queue::enable_profiling{}) {}
+    explicit SyclPackedGemm(const sycl::device& d) : q(make_queue(d, profiling)) {}
     SyclPackedGemm() : SyclPackedGemm(sycl::device(sycl::gpu_selector_v)) {}
+    // "<platform> / <device>" -- the platform name shows which backend (Level Zero, OpenCL, CUDA ...) is in use
+    static std::string describe(const sycl::device& d) {
+        return d.get_platform().get_info<sycl::info::platform::name>() + " / " + d.get_info<sycl::info::device::name>();
+    }
+    double elapsed_ms(sycl::event& ev, std::chrono::steady_clock::time_point t0) const {
+        if (profiling)
+            return (double)(ev.get_profiling_info<sycl::info::event_profiling::command_end>() - ev.get_profiling_info<sycl::info::event_profiling::command_start>()) * 1e-6;
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();   // host time: includes launch overhead
+    }
     std::string device_name() const { return q.get_device().get_info<sycl::info::device::name>(); }
 
     static int kind_of(uint8_t dt) {
@@ -44,6 +63,7 @@ public:
         const int kind = w.kind, sfmt = w.sfmt, N = w.N, K = w.K, G = w.G; const int64_t rb = w.rb, nb = w.nb;
         const uint8_t* codes = w.codes; const uint16_t* scales = w.scales; const float* nf4 = w.nf4;
         const size_t mtiles = (size_t)((M + pk::MT - 1) / pk::MT);
+        const auto t0 = std::chrono::steady_clock::now();
         sycl::event ev = q.submit([&](sycl::handler& h) {
             h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)N * pk::LS, mtiles), sycl::range<2>(pk::LS, 1)), [=](sycl::nd_item<2> it) {
                 const int n = (int)it.get_group(0), m0 = (int)it.get_group(1) * pk::MT, lane = (int)it.get_local_id(0);
@@ -57,11 +77,12 @@ public:
             });
         });
         ev.wait();
-        return (double)(ev.get_profiling_info<sycl::info::event_profiling::command_end>() - ev.get_profiling_info<sycl::info::event_profiling::command_start>()) * 1e-6;
+        return elapsed_ms(ev, t0);
     }
     // f32-resident baseline with the identical work decomposition (what the cached-f32 design does): for A/B timing.
     double launch_f32(const float* W, const float* dx, int M, int N, int K, float* dy) {
         const size_t mtiles = (size_t)((M + pk::MT - 1) / pk::MT);
+        const auto t0 = std::chrono::steady_clock::now();
         sycl::event ev = q.submit([&](sycl::handler& h) {
             h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)N * pk::LS, mtiles), sycl::range<2>(pk::LS, 1)), [=](sycl::nd_item<2> it) {
                 const int n = (int)it.get_group(0), m0 = (int)it.get_group(1) * pk::MT, lane = (int)it.get_local_id(0);
@@ -74,7 +95,7 @@ public:
             });
         });
         ev.wait();
-        return (double)(ev.get_profiling_info<sycl::info::event_profiling::command_end>() - ev.get_profiling_info<sycl::info::event_profiling::command_start>()) * 1e-6;
+        return elapsed_ms(ev, t0);
     }
     std::string caps() const {
         auto d = q.get_device();

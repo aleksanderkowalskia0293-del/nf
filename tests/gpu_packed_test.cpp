@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -174,7 +175,20 @@ int main(int argc, char** argv) {
 #if defined(NF_USE_SYCL)
     else if (mode == "sycl") {
         try {
-            backend::SyclPackedGemm g; std::printf("SYCL device: %s\n  %s\n", g.device_name().c_str(), g.caps().c_str());
+            // usage: sycl [device_index] [--bench]; with no index, the first GPU on which a queue can be created is used
+            auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
+            if (devs.empty()) devs = sycl::device::get_devices(sycl::info::device_type::all);
+            for (size_t i = 0; i < devs.size(); ++i) std::printf("  sycl device [%zu]: %s\n", i, backend::SyclPackedGemm::describe(devs[i]).c_str());
+            std::unique_ptr<backend::SyclPackedGemm> gp; std::string errs;
+            for (size_t i = 0; i < devs.size() && !gp; ++i) {
+                if (!nums.empty() && (size_t)nums[0] != i) continue;
+                try { gp.reset(new backend::SyclPackedGemm(devs[i])); std::printf("using device [%zu]\n", i); }
+                catch (const std::exception& e) { errs += "  device [" + std::to_string(i) + "]: " + e.what() + "\n"; }
+            }
+            if (!gp) { std::printf("no usable SYCL device:\n%s -> UNVALIDATED\n", errs.c_str()); return 2; }
+            backend::SyclPackedGemm& g = *gp;
+            std::printf("SYCL device: %s\n  %s\n  queue profiling: %s\n", backend::SyclPackedGemm::describe(g.q.get_device()).c_str(), g.caps().c_str(),
+                        g.profiling ? "device timestamps" : "UNAVAILABLE on this backend (bench times are host-side, include launch overhead)");
             RunFn run = [&](uint8_t dt, uint8_t sf, int G, int N, int K, const std::vector<uint8_t>& c, const std::vector<uint16_t>& s, const std::vector<float>& X, int M, std::vector<float>& Y) {
                 auto w = g.upload(dt, sf, G, N, K, c.data(), s.data()); Y.assign((size_t)M * N, 0.f); g.run(w, X.data(), M, Y.data()); g.release(w); };
             check_gemm("sycl", run, 1e-5); check_codes("sycl", run);
