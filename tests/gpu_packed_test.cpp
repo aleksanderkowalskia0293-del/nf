@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -136,19 +137,18 @@ static void bench_opencl(backend::OpenCLPackedGemm& g) {
 
 #if defined(NF_USE_SYCL)
 static void bench_sycl(backend::SyclPackedGemm& g) {
-    std::printf("  bench N=K=4096, median of 21 profiled launches\n  %-9s %3s | packed ms  f32 ms  speedup | packed GB/s | MB packed vs f32\n", "format", "M");
+    std::printf("  bench N=K=4096, median of 21 launches (%s)\n  %-9s %3s | packed ms  f32 ms  speedup | packed GB/s | MB packed vs f32\n", g.profiling ? "device timestamps" : "HOST timing, includes launch overhead", "format", "M");
     for (uint8_t dt : {NFW_DTYPE_INT8, NFW_DTYPE_INT4, NFW_DTYPE_FP8_E4M3, NFW_DTYPE_FP4_E2M1}) for (int M : {1, 8}) {
         const int N = 4096, K = 4096, G = 32; const int64_t rb = quant::row_bytes(dt, K), nb = quant::blocks_per_row(K, G);
         std::vector<uint8_t> c((size_t)(rb * N)); std::vector<uint16_t> s((size_t)(nb * N)); std::vector<float> w(K), X((size_t)M * K, 0.5f), Wf((size_t)N * K);
         std::mt19937 r(1); std::normal_distribution<float> nd(0, 1);
         for (int n = 0; n < N; ++n) { for (auto& v : w) v = nd(r); quant::quantize_row(dt, w.data(), K, G, &c[(size_t)(n * rb)], &s[(size_t)(n * nb)], SFMT_F16); quant::dequant_row(dt, &c[(size_t)(n * rb)], &s[(size_t)(n * nb)], K, G, &Wf[(size_t)n * K]); }
         auto pw = g.upload(dt, SFMT_F16, G, N, K, c.data(), s.data());
-        float* dx = sycl::malloc_device<float>(X.size(), g.q); float* dy = sycl::malloc_device<float>((size_t)M * N, g.q); float* dw = sycl::malloc_device<float>(Wf.size(), g.q);
-        g.q.memcpy(dx, X.data(), X.size() * 4); g.q.memcpy(dw, Wf.data(), Wf.size() * 4); g.q.wait();
-        std::vector<double> tp, tf; for (int rep = 0; rep < 21; ++rep) { tp.push_back(g.launch(pw, dx, M, dy)); tf.push_back(g.launch_f32(dw, dx, M, N, K, dy)); }
+        sycl::buffer<float, 1> bx(X.data(), sycl::range<1>(X.size())), bw(Wf.data(), sycl::range<1>(Wf.size())), by(sycl::range<1>((size_t)M * N));
+        std::vector<double> tp, tf; for (int rep = 0; rep < 21; ++rep) { tp.push_back(g.launch(pw, bx, M, by)); tf.push_back(g.launch_f32(bw, bx, M, N, K, by)); }
         std::sort(tp.begin(), tp.end()); std::sort(tf.begin(), tf.end());
         std::printf("  %-9s %3d | %8.3f  %7.3f  %6.2fx | %10.1f  | %7.1f vs %7.1f\n", dtype_name(dt), M, tp[10], tf[10], tf[10] / tp[10], pw.bytes / (tp[10] * 1e6), pw.bytes / 1048576.0, Wf.size() * 4 / 1048576.0);
-        g.release(pw); sycl::free(dx, g.q); sycl::free(dy, g.q); sycl::free(dw, g.q);
+        g.release(pw);
     }
 }
 #endif
@@ -184,23 +184,42 @@ int main(int argc, char** argv) {
             std::vector<sycl::device> devs; std::vector<std::string> kinds;
             for (auto t : {sycl::info::device_type::gpu, sycl::info::device_type::cpu, sycl::info::device_type::accelerator})
                 for (auto& d : sycl::device::get_devices(t)) { devs.push_back(d); kinds.push_back(t == sycl::info::device_type::gpu ? "gpu" : t == sycl::info::device_type::cpu ? "cpu" : "accel"); }
-            for (size_t i = 0; i < devs.size(); ++i) std::printf("  sycl device [%zu] (%s): %s\n", i, kinds[i].c_str(), backend::SyclPackedGemm::describe(devs[i]).c_str());
-            std::unique_ptr<backend::SyclPackedGemm> gp; std::string errs;
-            for (size_t i = 0; i < devs.size() && !gp; ++i) {
-                if (!nums.empty() && (size_t)nums[0] != i) continue;
-                if (!sel.empty() && kinds[i] != sel) continue;
-                try { gp.reset(new backend::SyclPackedGemm(devs[i])); std::printf("using device [%zu]\n", i); }
-                catch (const std::exception& e) { errs += "  device [" + std::to_string(i) + "]: " + e.what() + "\n"; }
+            // Several OpenCL runtimes can be installed side by side (e.g. a legacy OpenCL 1.2 CPU runtime next to the modern oneAPI 3.0 one).
+            // Legacy 1.x devices cannot consume the SPIR-V that DPC++ emits, so they are only used when selected explicitly by index.
+            std::vector<bool> legacy;
+            for (auto& d : devs) { std::string v; try { v = d.get_info<sycl::info::device::version>(); } catch (...) {} legacy.push_back(v.find("OpenCL 1.") != std::string::npos); }
+            for (size_t i = 0; i < devs.size(); ++i) {
+                std::string v; try { v = devs[i].get_info<sycl::info::device::version>() + " / driver " + devs[i].get_info<sycl::info::device::driver_version>(); } catch (...) {}
+                std::printf("  sycl device [%zu] (%s)%s: %s  [%s]\n", i, kinds[i].c_str(), legacy[i] ? " LEGACY" : "", backend::SyclPackedGemm::describe(devs[i]).c_str(), v.c_str());
             }
-            if (!gp) { std::printf("no usable SYCL device:\n%s -> UNVALIDATED\n", errs.c_str()); return 2; }
+            std::unique_ptr<backend::SyclPackedGemm> gp; std::string errs;
+            for (int pass = 0; pass < 2 && !gp; ++pass)                   // pass 0: modern devices only; pass 1: anything (legacy last)
+                for (size_t i = 0; i < devs.size() && !gp; ++i) {
+                    if (!nums.empty() && (size_t)nums[0] != i) continue;
+                    if (!sel.empty() && kinds[i] != sel) continue;
+                    if (nums.empty() && pass == 0 && legacy[i]) continue;
+                    try { gp.reset(new backend::SyclPackedGemm(devs[i])); std::printf("using device [%zu]\n", i); }
+                    catch (const std::exception& e) { errs += "  device [" + std::to_string(i) + "]: " + e.what() + "\n"; }
+                }
+            if (!gp) { std::printf("no usable SYCL device:\n%s -> UNVALIDATED\n", errs.c_str()); std::fflush(stdout); std::_Exit(2); }
             backend::SyclPackedGemm& g = *gp;
-            std::printf("SYCL device: %s\n  %s\n  queue profiling: %s\n", backend::SyclPackedGemm::describe(g.q.get_device()).c_str(), g.caps().c_str(),
-                        g.profiling ? "device timestamps" : "UNAVAILABLE on this backend (bench times are host-side, include launch overhead)");
+            std::printf("SYCL device: %s\n  %s\n", backend::SyclPackedGemm::describe(g.q.get_device()).c_str(), g.caps().c_str());
+            std::printf("  kernel image compatible with this device: %s\n", g.kernels_compatible() ? "yes" : "NO");
+            if (!g.kernels_compatible() || std::getenv("NF_SYCL_DIAG")) g.diagnose();
+            if (!g.kernels_compatible()) {
+                std::printf("  The executable has no device image this device can load. Check that the target is built with plain -fsycl (JIT SPIR-V),\n"
+                            "  not an AOT-only -fsycl-targets list that excludes this device -> UNVALIDATED\n");
+                std::fflush(stdout); std::_Exit(2);
+            }
             RunFn run = [&](uint8_t dt, uint8_t sf, int G, int N, int K, const std::vector<uint8_t>& c, const std::vector<uint16_t>& s, const std::vector<float>& X, int M, std::vector<float>& Y) {
                 auto w = g.upload(dt, sf, G, N, K, c.data(), s.data()); Y.assign((size_t)M * N, 0.f); g.run(w, X.data(), M, Y.data()); g.release(w); };
             check_gemm("sycl", run, 1e-5); check_codes("sycl", run);
+            std::printf("  timing source: %s\n", g.profiling ? "device timestamps" : "HOST clock (device timestamps unavailable on this runtime; includes launch overhead)");
             if (bench) bench_sycl(g);
-        } catch (const std::exception& e) { std::printf("SYCL unavailable / failed: %s -> UNVALIDATED\n", e.what()); return 2; }
+        } catch (const std::exception& e) {
+            // Skip destructors: unwinding SYCL buffers/queues after a failed submit can hit R6025 (pure virtual call) inside the runtime.
+            std::printf("SYCL unavailable / failed: %s -> UNVALIDATED\n", e.what()); std::fflush(stdout); std::_Exit(2);
+        }
     }
 #endif
     else { std::printf("mode '%s' not available in this build (emu%s%s)\n", mode.c_str(),
