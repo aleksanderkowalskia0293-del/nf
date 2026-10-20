@@ -154,8 +154,12 @@ static void bench_sycl(backend::SyclPackedGemm& g) {
 #endif
 
 int main(int argc, char** argv) {
-    const std::string mode = argc > 1 ? argv[1] : "emu"; bool bench = false; std::vector<int> nums;
-    for (int i = 2; i < argc; ++i) { if (!std::strcmp(argv[i], "--bench")) bench = true; else nums.push_back(std::atoi(argv[i])); }
+    const std::string mode = argc > 1 ? argv[1] : "emu"; bool bench = false; std::vector<int> nums; std::string sel;   // sel: cpu | gpu
+    for (int i = 2; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--bench")) bench = true;
+        else if (!std::strcmp(argv[i], "cpu") || !std::strcmp(argv[i], "gpu")) sel = argv[i];
+        else nums.push_back(std::atoi(argv[i]));
+    }
     if (mode == "emu") {
         std::printf("host emulation of the lane algorithm\n");
         check_gemm("emu", emu_run, 2e-6); check_codes("emu", emu_run);
@@ -175,13 +179,16 @@ int main(int argc, char** argv) {
 #if defined(NF_USE_SYCL)
     else if (mode == "sycl") {
         try {
-            // usage: sycl [device_index] [--bench]; with no index, the first GPU on which a queue can be created is used
-            auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
-            if (devs.empty()) devs = sycl::device::get_devices(sycl::info::device_type::all);
-            for (size_t i = 0; i < devs.size(); ++i) std::printf("  sycl device [%zu]: %s\n", i, backend::SyclPackedGemm::describe(devs[i]).c_str());
+            // usage: sycl [cpu|gpu|<index>] [--bench]. All devices are listed (GPUs first, then CPUs/others); with no selector the first
+            // one on which a queue can be created is used, so an old GPU the SYCL runtime rejects falls through to the CPU device.
+            std::vector<sycl::device> devs; std::vector<std::string> kinds;
+            for (auto t : {sycl::info::device_type::gpu, sycl::info::device_type::cpu, sycl::info::device_type::accelerator})
+                for (auto& d : sycl::device::get_devices(t)) { devs.push_back(d); kinds.push_back(t == sycl::info::device_type::gpu ? "gpu" : t == sycl::info::device_type::cpu ? "cpu" : "accel"); }
+            for (size_t i = 0; i < devs.size(); ++i) std::printf("  sycl device [%zu] (%s): %s\n", i, kinds[i].c_str(), backend::SyclPackedGemm::describe(devs[i]).c_str());
             std::unique_ptr<backend::SyclPackedGemm> gp; std::string errs;
             for (size_t i = 0; i < devs.size() && !gp; ++i) {
                 if (!nums.empty() && (size_t)nums[0] != i) continue;
+                if (!sel.empty() && kinds[i] != sel) continue;
                 try { gp.reset(new backend::SyclPackedGemm(devs[i])); std::printf("using device [%zu]\n", i); }
                 catch (const std::exception& e) { errs += "  device [" + std::to_string(i) + "]: " + e.what() + "\n"; }
             }
