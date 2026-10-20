@@ -94,6 +94,8 @@ inline Tensor linear(Tensor const& x, Tensor const& W) {
     // allocation itself does not need to be zeroed.
     Tensor C = Tensor::uninit(Shape{x.dim(0), W.dim(0)});
     if (gpu_active()) {
+        // Quantised weights: backends that can decode packed weights on the device (NF_GPU_PACKED=1, small M) skip the f32 copy.
+        if (W.is_quant() && nf::backend::active_backend().gemm_quant_weight(x, W, C)) return C;
         Tensor const& Wf = (W.is_half() || W.is_quant()) ? detail::gpu_f32_weight(W) : W;
         nf::backend::active_backend().gemm_weight(x, Wf, C);
     } else if (W.is_quant()) {

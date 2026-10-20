@@ -226,6 +226,7 @@ if(WIN32 AND NF_USE_SYCL AND _sycl_available)
         ur_adapter_level_zero.dll
         ur_adapter_opencl.dll
         ur_win_proxy_loader.dll
+        OpenCL.dll
     )
 
     function(nf_copy_sycl_runtime_dlls target)

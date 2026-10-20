@@ -96,6 +96,11 @@ class OpenCLPackedGemm {
 public:
     cl_platform_id plat{}; cl_device_id dev{}; cl_context ctx{}; cl_command_queue q{};
     std::string device_name;
+    bool owns_{true};
+    // Borrow an existing context/queue/device (used by OpenCLBackend); nothing is released on destruction except kernels.
+    OpenCLPackedGemm(cl_context c, cl_command_queue queue, cl_device_id d) : dev(d), ctx(c), q(queue), owns_(false) {
+        char nm[256] = {}; clGetDeviceInfo(dev, CL_DEVICE_NAME, sizeof nm, nm, nullptr); device_name = nm;
+    }
     OpenCLPackedGemm(int platform_idx = 0, int device_idx = 0) {
         cl_uint np = 0; NF_CL_CHECK(clGetPlatformIDs(0, nullptr, &np)); std::vector<cl_platform_id> ps(np); NF_CL_CHECK(clGetPlatformIDs(np, ps.data(), nullptr));
         if (platform_idx >= (int)np) throw std::runtime_error("no such OpenCL platform");
@@ -107,7 +112,7 @@ public:
         q = clCreateCommandQueue(ctx, dev, CL_QUEUE_PROFILING_ENABLE, &e); NF_CL_CHECK(e);
         char nm[256] = {}; clGetDeviceInfo(dev, CL_DEVICE_NAME, sizeof nm, nm, nullptr); device_name = nm;
     }
-    ~OpenCLPackedGemm() { for (auto& kv : kernels_) { clReleaseKernel(kv.second.first); clReleaseProgram(kv.second.second); } clReleaseCommandQueue(q); clReleaseContext(ctx); }
+    ~OpenCLPackedGemm() { for (auto& kv : kernels_) { clReleaseKernel(kv.second.first); clReleaseProgram(kv.second.second); } if (owns_) { clReleaseCommandQueue(q); clReleaseContext(ctx); } }
 
     static int kind_of(uint8_t dt) {
         switch (dt) { case NFW_DTYPE_INT8: return pk::K_INT8; case NFW_DTYPE_INT4: return pk::K_INT4; case NFW_DTYPE_FP8_E4M3: return pk::K_E4M3;

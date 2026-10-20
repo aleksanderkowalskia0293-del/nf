@@ -63,6 +63,7 @@ int main(int argc, char** argv) {
         for (int m = 0; m < 2; ++m) for (int n = 0; n < N; ++n) { ++checked; const bool isn = std::isnan(C.data_ptr()[m * N + n]);
             if (isn != (n == 1)) { ++bad; std::printf("  FAIL NaN propagation m=%d n=%d got=%g\n", m, n, C.data_ptr()[m * N + n]); } }
     }
+    { const std::string c = be.capabilities(); const size_t p = c.find("packed quant gemm"); if (p != std::string::npos) std::printf("  %s\n", c.substr(p, c.find('\n', p) - p).c_str()); }
     std::printf("%s: %d outputs checked, worst normalised error %.3e, %d failures -> %s\n", which.c_str(), checked, worst, bad, bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
 }

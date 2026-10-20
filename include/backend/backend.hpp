@@ -6,10 +6,14 @@
 // GPU backends provide the same interface over OpenCL/SYCL.
 // =============================================================================
 #include "ibackend.hpp"
+#if defined(NF_USE_OPENCL)
+#  include "opencl_packed_gemm.hpp"
+#endif
 #include <sstream>
 #include <unordered_map>
 #include <memory>
 #include <mutex>
+#include <atomic>
 #include <cmath>
 
 #ifndef NF_BACKEND_HPP
@@ -57,7 +61,17 @@ class OpenCLBackend : public IBackend {
     mutable std::unordered_map<const TensorStorage*, WeightBuf> weight_cache_;
     mutable std::mutex weight_mtx_;
 
+    // Packed (quantised) weights resident on the device, opt-in via NF_GPU_PACKED=1 (see gemm_quant_weight).
+    struct PackedEntry { std::weak_ptr<void> owner; bool has_owner{false}; const uint8_t* codes{nullptr}; const uint16_t* scales{nullptr}; PackedWeightCL w; };
+    mutable std::unique_ptr<OpenCLPackedGemm> packed_;
+    mutable std::unordered_map<const uint8_t*, PackedEntry> packed_cache_;
+    mutable std::mutex packed_mtx_;
+    mutable std::atomic<uint64_t> packed_calls_{0}, packed_fail_{0};
+
     void release_weights() const {
+        {   std::lock_guard<std::mutex> lk(packed_mtx_);
+            if (packed_) for (auto& kv : packed_cache_) packed_->release(kv.second.w);
+            packed_cache_.clear(); }
         std::lock_guard<std::mutex> lk(weight_mtx_);
         for (auto& kv : weight_cache_) if (kv.second.buf) clReleaseMemObject(kv.second.buf);
         weight_cache_.clear();
@@ -92,6 +106,38 @@ public:
     ~OpenCLBackend() override { release_weights(); }
 #endif
 
+    // Packed-decode path for quantised weights (decode / small batch). Opt-in: NF_GPU_PACKED=1, M <= NF_GPU_PACKED_MAX_M (default 16).
+    // Weights are uploaded ONCE as codes+scales (no f32 copy). Larger M and everything else returns false -> existing f32 path.
+    bool gemm_quant_weight(Tensor const& x, Tensor const& W, Tensor& C) const override {
+#if defined(NF_USE_OPENCL)
+        static const bool enabled = [] { const char* e = std::getenv("NF_GPU_PACKED"); return e && std::string(e) == "1"; }();
+        static const int max_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MAX_M"); int v = e ? std::atoi(e) : 16; return v < 1 ? 16 : v; }();
+        if (!enabled || !available_ || !W.is_quant() || x.ndim() != 2 || W.ndim() != 2 || C.ndim() != 2) return false;
+        const int M = x.dim(0), K = x.dim(1), N = W.dim(0);
+        if (M > max_m || W.dim(1) != K || C.dim(0) != M || C.dim(1) != N || !x.data_ptr() || !C.data_ptr()) return false;
+        try {
+            std::lock_guard<std::mutex> lk(packed_mtx_);
+            if (!packed_) packed_.reset(new OpenCLPackedGemm(kernel_manager_.context(), kernel_manager_.queue(), kernel_manager_.device()));
+            auto it = packed_cache_.find(W.qcodes);
+            const bool hit = it != packed_cache_.end() && it->second.scales == W.qscales && it->second.w.N == N && it->second.w.K == K &&
+                             (!it->second.has_owner || !it->second.owner.expired());
+            if (!hit) {
+                if (it != packed_cache_.end()) { packed_->release(it->second.w); packed_cache_.erase(it); }
+                for (auto i = packed_cache_.begin(); i != packed_cache_.end();)      // drop entries whose weights were freed
+                    if (i->second.has_owner && i->second.owner.expired()) { packed_->release(i->second.w); i = packed_cache_.erase(i); } else ++i;
+                PackedEntry e; e.owner = W.q_owner; e.has_owner = (bool)W.q_owner; e.codes = W.qcodes; e.scales = W.qscales;
+                e.w = packed_->upload(W.qdtype, W.qsfmt, W.qgroup, N, K, W.qcodes, W.qscales);
+                it = packed_cache_.emplace(W.qcodes, std::move(e)).first;
+            }
+            packed_->run(it->second.w, x.data_ptr(), M, C.data_ptr());
+            ++packed_calls_;
+            return true;
+        } catch (const std::exception&) { ++packed_fail_; return false; }   // any device error -> f32 path
+#else
+        (void)x; (void)W; (void)C; return false;
+#endif
+    }
+
     void gemm_weight(Tensor const& x, Tensor const& W, Tensor& C) const override {
 #if defined(NF_USE_OPENCL)
         if (available_ && dispatch_gemm(x, W, C, 1.f, 0.f, false, true, /*b_is_weight=*/true)) return;
@@ -117,6 +163,7 @@ public:
             << "\n  softmax_inplace : " << (available_ ? (dev + " (OpenCL kernel)") : "CPU (fallback — backend not initialised)")
             << "\n  gelu_inplace    : " << (available_ ? (dev + " (OpenCL kernel)") : "CPU (fallback — backend not initialised)")
             << "\n  add_inplace     : " << (available_ ? (dev + " (OpenCL kernel)") : "CPU (fallback — backend not initialised)")
+            << "\n  packed quant gemm: " << (std::getenv("NF_GPU_PACKED") && std::string(std::getenv("NF_GPU_PACKED")) == "1" ? "ENABLED" : "off (set NF_GPU_PACKED=1)") << " (" << packed_calls_.load() << " packed launches, " << packed_fail_.load() << " fallbacks)"
             << "\n  attention (fused): " << (available_ ? (dev + " (fused flash_attention kernel: QK^T + online softmax + weighted-V in one launch)") : "CPU (fallback — backend not initialised)");
 #else
         oss << "\n  (compiled without NF_USE_OPENCL — all ops CPU)";
