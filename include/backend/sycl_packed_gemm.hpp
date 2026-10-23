@@ -16,7 +16,7 @@
 
 namespace nf { namespace backend {
 
-class nf_packed_gemm_kernel;      // explicit kernel names: host/device name mismatch is impossible and sycl::is_compatible can be queried
+template <int KIND, int SFMT> class nf_packed_gemm_kernel;      // explicit kernel names: host/device name mismatch is impossible and sycl::is_compatible can be queried
 class nf_f32_gemm_kernel;
 class nf_probe_kernel;            // trivial kernel used to tell "nothing runs on this device" from "only our kernel is rejected"
 
@@ -100,8 +100,18 @@ public:
         }
         return ms;
     }
+    // Format is a compile-time parameter of the kernel (no per-element switch): 12 instantiations, picked here.
     double launch(const PackedWeightSycl& w, sycl::buffer<float, 1>& bx, int M, sycl::buffer<float, 1>& by) {
-        const int kind = w.kind, sfmt = w.sfmt, N = w.N, K = w.K, G = w.G; const int64_t rb = w.rb, nb = w.nb;
+#define NF_SYCL_CASE(KD) return w.sfmt == 1 ? launch_t<KD, 1>(w, bx, M, by) : launch_t<KD, 0>(w, bx, M, by)
+        switch (w.kind) {
+        case pk::K_INT8: NF_SYCL_CASE(pk::K_INT8);  case pk::K_INT4: NF_SYCL_CASE(pk::K_INT4);  case pk::K_E4M3: NF_SYCL_CASE(pk::K_E4M3);
+        case pk::K_E5M2: NF_SYCL_CASE(pk::K_E5M2);  case pk::K_FP4:  NF_SYCL_CASE(pk::K_FP4);   default:         NF_SYCL_CASE(pk::K_NF4);
+        }
+#undef NF_SYCL_CASE
+    }
+    template <int KIND, int SFMT>
+    double launch_t(const PackedWeightSycl& w, sycl::buffer<float, 1>& bx, int M, sycl::buffer<float, 1>& by) {
+        const int N = w.N, K = w.K, G = w.G; const int64_t rb = w.rb, nb = w.nb;
         const size_t mtiles = (size_t)((M + pk::MT - 1) / pk::MT);
         const auto t0 = std::chrono::steady_clock::now();
         sycl::event ev = q.submit([&](sycl::handler& h) {
@@ -111,10 +121,10 @@ public:
             sycl::accessor xa(bx, h, sycl::read_only);
             sycl::accessor ya(by, h, sycl::write_only, sycl::no_init);
             sycl::local_accessor<float, 1> red(sycl::range<1>(pk::LS), h);
-            h.parallel_for<nf_packed_gemm_kernel>(sycl::nd_range<2>(sycl::range<2>((size_t)N * pk::LS, mtiles), sycl::range<2>(pk::LS, 1)), [=](sycl::nd_item<2> it) {
+            h.parallel_for<nf_packed_gemm_kernel<KIND, SFMT>>(sycl::nd_range<2>(sycl::range<2>((size_t)N * pk::LS, mtiles), sycl::range<2>(pk::LS, 1)), [=](sycl::nd_item<2> it) {
                 const int n = (int)it.get_group(0), m0 = (int)it.get_group(1) * pk::MT, lane = (int)it.get_local_id(0);
                 float acc[pk::MT];
-                pk::lane_partial(kind, sfmt, &ca[0] + (int64_t)n * rb, &sa[0] + (int64_t)n * nb, &na[0], &xa[0], M, m0, K, G, lane, acc);
+                pk::lane_partial_t<KIND, SFMT>(&ca[0] + (int64_t)n * rb, &sa[0] + (int64_t)n * nb, &na[0], &xa[0], M, m0, K, G, lane, acc);
                 // local-memory tree reduction (same as the OpenCL kernel): no dependence on group-algorithm / subgroup support
                 for (int i = 0; i < pk::MT; ++i) {
                     red[lane] = acc[i]; sycl::group_barrier(it.get_group());
@@ -176,7 +186,7 @@ public:
     }
     // Does this binary contain a device image the selected device can run? (false -> e.g. an AOT-only build, or SPIR-V the runtime rejects)
     bool kernels_compatible() const {
-        try { return sycl::is_compatible<nf_packed_gemm_kernel>(q.get_device()) && sycl::is_compatible<nf_f32_gemm_kernel>(q.get_device()); }
+        try { return sycl::is_compatible<nf_packed_gemm_kernel<pk::K_INT8, 0>>(q.get_device()) && sycl::is_compatible<nf_f32_gemm_kernel>(q.get_device()); }
         catch (const std::exception&) { return false; }
     }
     std::string caps() const {

@@ -72,7 +72,8 @@ void qgemm(__global const uchar* codes, __global const ushort* scales, __global 
     for (int i = 0; i < MT; ++i) acc[i] = 0.f;
     for (int k = l * VK; k < K; k += LS * VK) {
         float w[VK];
-        for (int j = 0; j < VK; ++j) { int kj = k + j; w[j] = kj < K ? dec(code_at(cr, kj)) * scale_of(sr, kj / G) : 0.f; }
+        const int g8 = (G & 7) == 0; const float s0 = g8 ? scale_of(sr, k / G) : 0.f;     // k % 8 == 0: one scale per step when G % 8 == 0
+        for (int j = 0; j < VK; ++j) { int kj = k + j; w[j] = kj < K ? dec(code_at(cr, kj)) * (g8 ? s0 : scale_of(sr, kj / G)) : 0.f; }
         for (int i = 0; i < MT; ++i) {
             int m = m0 + i; if (m >= M) break;
             for (int j = 0; j < VK; ++j) if (k + j < K) acc[i] += X[(long)m * K + k + j] * w[j];

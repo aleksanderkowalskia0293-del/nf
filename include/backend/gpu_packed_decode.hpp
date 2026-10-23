@@ -39,51 +39,64 @@ NF_PK_FN float half_to_f32(uint16_t h) {
     return f32_from_bits(r);
 }
 NF_PK_FN float scale_f32(int sfmt, uint16_t raw) { return sfmt == 1 ? f32_from_bits((uint32_t)raw << 16) : half_to_f32(raw); }
+template <int SFMT> NF_PK_FN float scale_t(uint16_t raw) { if constexpr (SFMT == 1) return f32_from_bits((uint32_t)raw << 16); else return half_to_f32(raw); }
 
 NF_PK_FN float pow2i(int e) { return f32_from_bits((uint32_t)(e + 127) << 23); }   // exact 2^e for e in [-126,127]
 
-NF_PK_FN float decode_code(int kind, int code, const float* nf4) {
-    switch (kind) {
-    case K_INT8: return (float)(int8_t)(uint8_t)code;
-    case K_INT4: return (float)(code - 8);
-    case K_NF4:  return nf4[code];
-    case K_FP4: {
+// Compile-time decode: the format is a template parameter, so no per-element switch.
+template <int KIND> NF_PK_FN float decode_t(int code, const float* nf4) {
+    if constexpr (KIND == K_INT8) return (float)(int8_t)(uint8_t)code;
+    else if constexpr (KIND == K_INT4) return (float)(code - 8);
+    else if constexpr (KIND == K_NF4) return nf4[code];
+    else if constexpr (KIND == K_FP4) {
         const float mag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
         const float v = mag[code & 7];
         return (code & 8) ? f32_from_bits(NF_PK_BITCAST(uint32_t, v) | 0x80000000u) : v;   // sign bit OR: code 8 -> -0.0
-    }
-    case K_E4M3: {
+    } else if constexpr (KIND == K_E4M3) {
         const int e = (code >> 3) & 15, m = code & 7; const bool neg = (code & 0x80) != 0;
         if (e == 15 && m == 7) return f32_from_bits(neg ? 0xFFC00000u : 0x7FC00000u);       // NaN
         const float v = e == 0 ? (float)m * pow2i(-9) : (float)(8 + m) * pow2i(e - 10);
         return neg ? -v : v;
-    }
-    default: {   // K_E5M2
+    } else {   // K_E5M2
         const int e = (code >> 2) & 31, m = code & 3; const bool neg = (code & 0x80) != 0;
         if (e == 31) return m ? f32_from_bits(neg ? 0xFFC00000u : 0x7FC00000u) : f32_from_bits(neg ? 0xFF800000u : 0x7F800000u);
         const float v = e == 0 ? (float)m * pow2i(-16) : (float)(4 + m) * pow2i(e - 17);
         return neg ? -v : v;
     }
-    }
 }
-NF_PK_FN int code_at(int kind, const uint8_t* row, int k) {
-    return (kind == K_INT4 || kind == K_FP4 || kind == K_NF4) ? ((k & 1) ? (row[k >> 1] >> 4) : (row[k >> 1] & 15)) : row[k];
+template <int KIND> NF_PK_FN int code_at_t(const uint8_t* row, int k) {
+    if constexpr (KIND == K_INT4 || KIND == K_FP4 || KIND == K_NF4) return (k & 1) ? (row[k >> 1] >> 4) : (row[k >> 1] & 15);
+    else return row[k];
 }
 
 // One lane's partial sums for output column n over its strided slice of K (acc[MT] += ...).  X is [M,K] row-major.
-NF_PK_FN void lane_partial(int kind, int sfmt, const uint8_t* crow, const uint16_t* srow, const float* nf4,
-                           const float* X, int M, int m0, int K, int G, int lane, float* acc) {
+// k is always a multiple of VK=8, so when G % 8 == 0 all 8 elements share one scale: it is computed once per step.
+template <int KIND, int SFMT>
+NF_PK_FN void lane_partial_t(const uint8_t* crow, const uint16_t* srow, const float* nf4,
+                             const float* X, int M, int m0, int K, int G, int lane, float* acc) {
     for (int i = 0; i < MT; ++i) acc[i] = 0.f;
+    const bool g8 = (G & 7) == 0;
     for (int k = lane * VK; k < K; k += LS * VK) {
         float w[VK];
+        const float s0 = g8 ? scale_t<SFMT>(srow[k / G]) : 0.f;
         for (int j = 0; j < VK; ++j) {
             const int kj = k + j;
-            w[j] = kj < K ? decode_code(kind, code_at(kind, crow, kj), nf4) * scale_f32(sfmt, srow[kj / G]) : 0.f;
+            w[j] = kj < K ? decode_t<KIND>(code_at_t<KIND>(crow, kj), nf4) * (g8 ? s0 : scale_t<SFMT>(srow[kj / G])) : 0.f;
         }
         for (int i = 0; i < MT; ++i) {
             const int m = m0 + i; if (m >= M) break;
             for (int j = 0; j < VK; ++j) if (k + j < K) acc[i] += X[(int64_t)m * K + k + j] * w[j];
         }
     }
+}
+// Runtime-format wrapper (host emulator / tests).
+NF_PK_FN void lane_partial(int kind, int sfmt, const uint8_t* crow, const uint16_t* srow, const float* nf4,
+                           const float* X, int M, int m0, int K, int G, int lane, float* acc) {
+#define NF_PK_CASE(KD) if (sfmt == 1) lane_partial_t<KD, 1>(crow, srow, nf4, X, M, m0, K, G, lane, acc); else lane_partial_t<KD, 0>(crow, srow, nf4, X, M, m0, K, G, lane, acc); return
+    switch (kind) {
+    case K_INT8: NF_PK_CASE(K_INT8);  case K_INT4: NF_PK_CASE(K_INT4);  case K_E4M3: NF_PK_CASE(K_E4M3);
+    case K_E5M2: NF_PK_CASE(K_E5M2);  case K_FP4:  NF_PK_CASE(K_FP4);   default:     NF_PK_CASE(K_NF4);
+    }
+#undef NF_PK_CASE
 }
 }} // namespace nf::pk
