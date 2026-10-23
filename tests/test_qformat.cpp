@@ -388,6 +388,8 @@ int real_main(int argc, char** argv) {
     if (argc >= 9 && !std::strcmp(argv[1], "quant")) return quant_mode(argv + 2);
     if (argc >= 2 && !std::strcmp(argv[1], "gemm")) return gemm_mode();
     const bool exh = argc >= 2 && !std::strcmp(argv[1], "--exhaustive");
+    std::printf("kernel set: hardware %d, in use %d  (2 = AVX2+FMA+F16C, 1 = AVX1+F16C, 0 = none)%s\n", simd::qk_isa_hw(), simd::qk_isa(),
+                simd::qk_isa_hw() == 1 ? "  <-- AVX1-only hardware: the D3 avx2-vs-avx1 comparison degenerates to avx1-vs-avx1 here" : "");
     std::printf("[D1] ties / signed zero\n");        test_ties();
     std::printf("[D2] scale range\n");               test_scale_range();
     std::printf("[D4] special codes\n");             test_special_codes();
