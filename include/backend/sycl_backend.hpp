@@ -20,6 +20,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <cstdlib>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -183,11 +184,39 @@ public:
 
     bool try_init() {
         try {
+            // NF_SYCL=off: never use the SYCL backend (tests / machines with a broken SYCL runtime).
+            if (const char* e = std::getenv("NF_SYCL")) {
+                if (std::string(e) == "off") { available_ = false; info_ = "SYCL: disabled by NF_SYCL=off"; return false; }
+            }
             std::vector<sycl::device> all_devices;
             try {
                 all_devices = sycl::device::get_devices(sycl::info::device_type::all);
             } catch (std::exception const&) {
                 all_devices.clear();
+            }
+
+            // Devices on a legacy OpenCL 1.x runtime (old Intel iGPUs / CPU runtimes) cannot consume the SPIR-V that DPC++ emits.
+            // With a newer ICD loader on the DLL path, queue creation on them can SUCCEED and the first kernel launch then crashes
+            // inside the SYCL runtime with an access violation, which cannot be caught. Skip them up front.
+            // NF_SYCL_ALLOW_LEGACY=1 keeps them (at your own risk).
+            {
+                const char* allow = std::getenv("NF_SYCL_ALLOW_LEGACY");
+                if (!(allow && std::string(allow) == "1")) {
+                    std::vector<sycl::device> usable;
+                    std::string skipped;
+                    for (auto const& d : all_devices) {
+                        bool legacy = false;
+                        try { legacy = d.get_info<sycl::info::device::version>().find("OpenCL 1.") != std::string::npos; } catch (...) {}
+                        if (legacy) skipped += (skipped.empty() ? "" : ", ") + sanitize(d.get_info<sycl::info::device::name>());
+                        else usable.push_back(d);
+                    }
+                    if (usable.empty() && !all_devices.empty()) {
+                        available_ = false;
+                        info_ = "SYCL: only legacy OpenCL 1.x devices found (skipped: " + skipped + ")";
+                        return false;
+                    }
+                    all_devices = std::move(usable);
+                }
             }
 
             if (all_devices.empty()) {
