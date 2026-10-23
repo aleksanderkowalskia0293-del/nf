@@ -104,8 +104,12 @@ __kernel __attribute__((reqd_work_group_size(LS,1,1))) void gemm_f32(__global co
     float acc[MT]; for (int i = 0; i < MT; ++i) acc[i] = 0.f;
     for (int k = l * VK; k < K; k += LS * VK)
         for (int i = 0; i < MT; ++i) { int m = m0 + i; if (m >= M) break; for (int j = 0; j < VK; ++j) if (k + j < K) acc[i] += X[(long)m * K + k + j] * W[(long)n * K + k + j]; }
-    __local float red[LS];
-    for (int i = 0; i < MT; ++i) { red[l] = acc[i]; barrier(CLK_LOCAL_MEM_FENCE); for (int s = LS/2; s > 0; s >>= 1) { if (l < s) red[l] += red[l+s]; barrier(CLK_LOCAL_MEM_FENCE);} if (l == 0 && m0+i < M) Y[(long)(m0+i)*N+n] = red[0]; barrier(CLK_LOCAL_MEM_FENCE); }
+    __local float red[MT * LS];
+    const int mc = min(MT, M - m0);
+    for (int i = 0; i < mc; ++i) red[i * LS + l] = acc[i];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = LS / 2; s > 0; s >>= 1) { if (l < s) for (int i = 0; i < mc; ++i) red[i * LS + l] += red[i * LS + l + s]; barrier(CLK_LOCAL_MEM_FENCE); }
+    if (l == 0) for (int i = 0; i < mc; ++i) Y[(long)(m0 + i) * N + n] = red[i * LS];
 }
 )CLC";
 static void bench_opencl(backend::OpenCLPackedGemm& g) {

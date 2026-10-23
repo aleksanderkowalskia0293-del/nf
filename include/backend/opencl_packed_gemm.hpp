@@ -79,13 +79,12 @@ void qgemm(__global const uchar* codes, __global const ushort* scales, __global 
             for (int j = 0; j < VK; ++j) if (k + j < K) acc[i] += X[(long)m * K + k + j] * w[j];
         }
     }
-    __local float red[LS];
-    for (int i = 0; i < MT; ++i) {
-        red[l] = acc[i]; barrier(CLK_LOCAL_MEM_FENCE);
-        for (int s = LS / 2; s > 0; s >>= 1) { if (l < s) red[l] += red[l + s]; barrier(CLK_LOCAL_MEM_FENCE); }
-        if (l == 0 && m0 + i < M) Y[(long)(m0 + i) * N + n] = red[0];
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
+    __local float red[MT * LS];
+    const int mc = min(MT, M - m0);                       // live rows; one tree reduction for all of them (same per-row order)
+    for (int i = 0; i < mc; ++i) red[i * LS + l] = acc[i];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = LS / 2; s > 0; s >>= 1) { if (l < s) for (int i = 0; i < mc; ++i) red[i * LS + l] += red[i * LS + l + s]; barrier(CLK_LOCAL_MEM_FENCE); }
+    if (l == 0) for (int i = 0; i < mc; ++i) Y[(long)(m0 + i) * N + n] = red[i * LS];
 }
 )CLC";
 

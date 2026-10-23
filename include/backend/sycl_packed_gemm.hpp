@@ -120,18 +120,20 @@ public:
             sycl::accessor na(*w.nf4, h, sycl::read_only);
             sycl::accessor xa(bx, h, sycl::read_only);
             sycl::accessor ya(by, h, sycl::write_only, sycl::no_init);
-            sycl::local_accessor<float, 1> red(sycl::range<1>(pk::LS), h);
+            sycl::local_accessor<float, 1> red(sycl::range<1>(pk::MT * pk::LS), h);
             h.parallel_for<nf_packed_gemm_kernel<KIND, SFMT>>(sycl::nd_range<2>(sycl::range<2>((size_t)N * pk::LS, mtiles), sycl::range<2>(pk::LS, 1)), [=](sycl::nd_item<2> it) {
                 const int n = (int)it.get_group(0), m0 = (int)it.get_group(1) * pk::MT, lane = (int)it.get_local_id(0);
                 float acc[pk::MT];
                 pk::lane_partial_t<KIND, SFMT>(&ca[0] + (int64_t)n * rb, &sa[0] + (int64_t)n * nb, &na[0], &xa[0], M, m0, K, G, lane, acc);
-                // local-memory tree reduction (same as the OpenCL kernel): no dependence on group-algorithm / subgroup support
-                for (int i = 0; i < pk::MT; ++i) {
-                    red[lane] = acc[i]; sycl::group_barrier(it.get_group());
-                    for (int st = pk::LS / 2; st > 0; st >>= 1) { if (lane < st) red[lane] += red[lane + st]; sycl::group_barrier(it.get_group()); }
-                    if (lane == 0 && m0 + i < M) ya[(size_t)((int64_t)(m0 + i) * N + n)] = red[0];
+                // one tree reduction for all live rows at once (identical per-row summation order; ~8x fewer barriers than row-by-row)
+                const int mc = (M - m0 < pk::MT) ? (M - m0) : pk::MT;
+                for (int i = 0; i < mc; ++i) red[i * pk::LS + lane] = acc[i];
+                sycl::group_barrier(it.get_group());
+                for (int st = pk::LS / 2; st > 0; st >>= 1) {
+                    if (lane < st) for (int i = 0; i < mc; ++i) red[i * pk::LS + lane] += red[i * pk::LS + lane + st];
                     sycl::group_barrier(it.get_group());
                 }
+                if (lane == 0) for (int i = 0; i < mc; ++i) ya[(size_t)((int64_t)(m0 + i) * N + n)] = red[i * pk::LS];
             });
         });
         ev.wait();
@@ -145,19 +147,22 @@ public:
             sycl::accessor wa(bw, h, sycl::read_only);
             sycl::accessor xa(bx, h, sycl::read_only);
             sycl::accessor ya(by, h, sycl::write_only, sycl::no_init);
-            sycl::local_accessor<float, 1> red(sycl::range<1>(pk::LS), h);
+            sycl::local_accessor<float, 1> red(sycl::range<1>(pk::MT * pk::LS), h);
             h.parallel_for<nf_f32_gemm_kernel>(sycl::nd_range<2>(sycl::range<2>((size_t)N * pk::LS, mtiles), sycl::range<2>(pk::LS, 1)), [=](sycl::nd_item<2> it) {
                 const int n = (int)it.get_group(0), m0 = (int)it.get_group(1) * pk::MT, lane = (int)it.get_local_id(0);
                 float acc[pk::MT]; for (int i = 0; i < pk::MT; ++i) acc[i] = 0.f;
                 for (int k = lane * pk::VK; k < K; k += pk::LS * pk::VK)
                     for (int i = 0; i < pk::MT && m0 + i < M; ++i)
                         for (int j = 0; j < pk::VK && k + j < K; ++j) acc[i] += xa[(size_t)((int64_t)(m0 + i) * K + k + j)] * wa[(size_t)((int64_t)n * K + k + j)];
-                for (int i = 0; i < pk::MT; ++i) {
-                    red[lane] = acc[i]; sycl::group_barrier(it.get_group());
-                    for (int st = pk::LS / 2; st > 0; st >>= 1) { if (lane < st) red[lane] += red[lane + st]; sycl::group_barrier(it.get_group()); }
-                    if (lane == 0 && m0 + i < M) ya[(size_t)((int64_t)(m0 + i) * N + n)] = red[0];
+                // one tree reduction for all live rows at once (identical per-row summation order; ~8x fewer barriers than row-by-row)
+                const int mc = (M - m0 < pk::MT) ? (M - m0) : pk::MT;
+                for (int i = 0; i < mc; ++i) red[i * pk::LS + lane] = acc[i];
+                sycl::group_barrier(it.get_group());
+                for (int st = pk::LS / 2; st > 0; st >>= 1) {
+                    if (lane < st) for (int i = 0; i < mc; ++i) red[i * pk::LS + lane] += red[i * pk::LS + lane + st];
                     sycl::group_barrier(it.get_group());
                 }
+                if (lane == 0) for (int i = 0; i < mc; ++i) ya[(size_t)((int64_t)(m0 + i) * N + n)] = red[i * pk::LS];
             });
         });
         ev.wait();
