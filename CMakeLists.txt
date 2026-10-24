@@ -172,7 +172,19 @@ if(NF_USE_SYCL)
     if(CMAKE_CXX_COMPILER MATCHES "(icx|icpx|icx-cl|dpcpp)(\\.exe)?$" OR
        CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM|Intel")
         add_compile_options(-fsycl)
-        add_link_options(-fsycl)
+        if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+            # icx-cl: CMake expands <LINK_FLAGS> AFTER the first "/link", so add_link_options(-fsycl) would hand -fsycl to link.exe
+            # instead of the driver. The driver then never runs the SYCL offload link and the executable contains NO device images
+            # (symptom: sycl::get_kernel_ids() is empty, tests crash with 0xC0000005 in sycl9.dll). -fsycl must come before the
+            # object files, i.e. go into the link rules themselves.
+            foreach(_nf_rule CMAKE_CXX_LINK_EXECUTABLE CMAKE_CXX_CREATE_SHARED_LIBRARY CMAKE_CXX_CREATE_SHARED_MODULE)
+                if(DEFINED ${_nf_rule} AND NOT "${${_nf_rule}}" MATCHES "-fsycl")
+                    string(REPLACE "<OBJECTS>" "-fsycl <OBJECTS>" ${_nf_rule} "${${_nf_rule}}")
+                endif()
+            endforeach()
+        else()
+            add_link_options(-fsycl)
+        endif()
         add_compile_definitions(_HAS_CXX23=0)
         set(_sycl_available ON)
     endif()
