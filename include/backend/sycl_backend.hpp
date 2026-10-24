@@ -188,6 +188,14 @@ public:
             if (const char* e = std::getenv("NF_SYCL")) {
                 if (std::string(e) == "off") { available_ = false; info_ = "SYCL: disabled by NF_SYCL=off"; return false; }
             }
+            // SYCL device images are attached at LINK time. A build that compiled with -fsycl but linked without the SYCL driver step
+            // (e.g. through link.exe) contains no kernels at all; launching one crashes inside the SYCL runtime (0xC0000005 in sycl9.dll),
+            // which cannot be caught. Refuse to initialise such a build so the engine falls back to OpenCL / CPU.
+            if (sycl::get_kernel_ids().empty()) {
+                available_ = false;
+                info_ = "SYCL: this executable contains no SYCL device code (link step did not embed device images; see docs/SYCL_BUILD.md)";
+                return false;
+            }
             std::vector<sycl::device> all_devices;
             try {
                 all_devices = sycl::device::get_devices(sycl::info::device_type::all);
