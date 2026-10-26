@@ -25,8 +25,11 @@
 #include <utility>
 #include <vector>
 
+#include <atomic>
+#include <mutex>
 #if defined(NF_USE_SYCL)
 #  include <sycl/sycl.hpp>
+#  include "sycl_packed_gemm.hpp"
 #endif
 
 namespace nf {
@@ -163,6 +166,8 @@ public:
             << "\n  softmax_inplace : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
             << "\n  gelu_inplace    : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
             << "\n  add_inplace     : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
+            << "\n  packed quant gemm: " << (std::getenv("NF_GPU_PACKED") && std::string(std::getenv("NF_GPU_PACKED")) == "1" ? "ENABLED" : "off (set NF_GPU_PACKED=1)")
+            << " (" << packed_calls_.load() << " packed launches, " << packed_fail_.load() << " fallbacks)"
             << "\n  attention (fused): " << (queue_ ? (dev_upper + " (fused flash_attention kernel: QK^T + online softmax + weighted-V in one launch)") : "CPU (fallback — no active queue)");
         return oss.str();
     }
@@ -534,7 +539,42 @@ public:
         return ops::sdp_attention(Q, K, V, causal);
     }
 
+    // Packed-decode path for quantised weights (decode / small batch). Opt-in: NF_GPU_PACKED=1, M <= NF_GPU_PACKED_MAX_M (default 16).
+    // Weights are uploaded ONCE as codes+scales (no f32 copy); anything else returns false -> the unchanged f32 path.
+    bool gemm_quant_weight(Tensor const& x, Tensor const& W, Tensor& C) const override {
+        static const bool enabled = [] { const char* e = std::getenv("NF_GPU_PACKED"); return e && std::string(e) == "1"; }();
+        static const int max_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MAX_M"); int v = e ? std::atoi(e) : 16; return v < 1 ? 16 : v; }();
+        if (!enabled || !queue_ || !available_ || !W.is_quant() || x.ndim() != 2 || W.ndim() != 2 || C.ndim() != 2) return false;
+        const int M = x.dim(0), K = x.dim(1), N = W.dim(0);
+        if (M > max_m || W.dim(1) != K || C.dim(0) != M || C.dim(1) != N || !x.data_ptr() || !C.data_ptr()) return false;
+        try {
+            std::lock_guard<std::mutex> lk(packed_mtx_);
+            if (!packed_) { packed_.reset(new SyclPackedGemm(queue_->get_device())); packed_ok_ = packed_->kernels_compatible(); }
+            if (!packed_ok_) return false;                          // no device images / unsupported device: use the f32 path
+            auto it = packed_cache_.find(W.qcodes);
+            const bool hit = it != packed_cache_.end() && it->second.scales == W.qscales && it->second.w.N == N && it->second.w.K == K &&
+                             (!it->second.has_owner || !it->second.owner.expired());
+            if (!hit) {
+                if (it != packed_cache_.end()) { packed_->release(it->second.w); packed_cache_.erase(it); }
+                for (auto i = packed_cache_.begin(); i != packed_cache_.end();)      // drop entries whose weights were freed
+                    if (i->second.has_owner && i->second.owner.expired()) { packed_->release(i->second.w); i = packed_cache_.erase(i); } else ++i;
+                PackedEntry e; e.owner = W.q_owner; e.has_owner = (bool)W.q_owner; e.scales = W.qscales;
+                e.w = packed_->upload(W.qdtype, W.qsfmt, W.qgroup, N, K, W.qcodes, W.qscales);
+                it = packed_cache_.emplace(W.qcodes, std::move(e)).first;
+            }
+            packed_->run(it->second.w, x.data_ptr(), M, C.data_ptr());
+            ++packed_calls_;
+            return true;
+        } catch (std::exception const&) { ++packed_fail_; return false; }   // any device error -> f32 path
+    }
+
 private:
+    struct PackedEntry { std::weak_ptr<void> owner; bool has_owner{false}; const uint16_t* scales{nullptr}; PackedWeightSycl w; };
+    mutable std::unique_ptr<SyclPackedGemm> packed_;                                   // declared before the cache: destroyed after it
+    mutable bool packed_ok_{false};
+    mutable std::unordered_map<const uint8_t*, PackedEntry> packed_cache_;
+    mutable std::mutex packed_mtx_;
+    mutable std::atomic<uint64_t> packed_calls_{0}, packed_fail_{0};
     mutable std::optional<sycl::queue> queue_;
     mutable std::vector<sycl::event> pending_events_;
     std::vector<DeviceDescriptor> devices_;
