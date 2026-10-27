@@ -114,6 +114,24 @@ public:
     }
     ~OpenCLPackedGemm() { for (auto& kv : kernels_) { clReleaseKernel(kv.second.first); clReleaseProgram(kv.second.second); } if (owns_) { clReleaseCommandQueue(q); clReleaseContext(ctx); } }
 
+    struct DevInfo { int p{0}, d{0}; cl_device_type type{0}; std::string name, version; };
+    // All OpenCL platforms/devices on this machine (indices usable as `gpu_packed_test opencl <platform> <device>`).
+    static std::vector<DevInfo> enumerate() {
+        std::vector<DevInfo> out; cl_uint np = 0;
+        if (clGetPlatformIDs(0, nullptr, &np) != CL_SUCCESS || np == 0) return out;
+        std::vector<cl_platform_id> ps(np); clGetPlatformIDs(np, ps.data(), nullptr);
+        for (cl_uint p = 0; p < np; ++p) {
+            cl_uint nd = 0; if (clGetDeviceIDs(ps[p], CL_DEVICE_TYPE_ALL, 0, nullptr, &nd) != CL_SUCCESS || nd == 0) continue;
+            std::vector<cl_device_id> ds(nd); clGetDeviceIDs(ps[p], CL_DEVICE_TYPE_ALL, nd, ds.data(), nullptr);
+            for (cl_uint d = 0; d < nd; ++d) {
+                DevInfo i; i.p = (int)p; i.d = (int)d; char b[256] = {};
+                clGetDeviceInfo(ds[d], CL_DEVICE_TYPE, sizeof i.type, &i.type, nullptr);
+                clGetDeviceInfo(ds[d], CL_DEVICE_NAME, sizeof b, b, nullptr); i.name = b;
+                char v[128] = {}; clGetDeviceInfo(ds[d], CL_DEVICE_VERSION, sizeof v, v, nullptr); i.version = v; out.push_back(i);
+            }
+        }
+        return out;
+    }
     static int kind_of(uint8_t dt) {
         switch (dt) { case NFW_DTYPE_INT8: return pk::K_INT8; case NFW_DTYPE_INT4: return pk::K_INT4; case NFW_DTYPE_FP8_E4M3: return pk::K_E4M3;
                       case NFW_DTYPE_FP8_E5M2: return pk::K_E5M2; case NFW_DTYPE_FP4_E2M1: return pk::K_FP4; default: return pk::K_NF4; }

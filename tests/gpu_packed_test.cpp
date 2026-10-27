@@ -171,7 +171,16 @@ int main(int argc, char** argv) {
 #if defined(NF_USE_OPENCL)
     else if (mode == "opencl") {
         try {
-            backend::OpenCLPackedGemm g(nums.size() > 0 ? nums[0] : 0, nums.size() > 1 ? nums[1] : 0);
+            // usage: opencl [gpu|cpu | <platform> <device>] [--bench]; all devices are listed first
+            int plat = nums.size() > 0 ? nums[0] : 0, dev = nums.size() > 1 ? nums[1] : 0;
+            const auto all = backend::OpenCLPackedGemm::enumerate();
+            for (auto& i : all) std::printf("  opencl device [%d %d] (%s): %s  [%s]\n", i.p, i.d, (i.type & CL_DEVICE_TYPE_GPU) ? "gpu" : (i.type & CL_DEVICE_TYPE_CPU) ? "cpu" : "other", i.name.c_str(), i.version.c_str());
+            if (!sel.empty()) {
+                const cl_device_type want = sel == "gpu" ? CL_DEVICE_TYPE_GPU : CL_DEVICE_TYPE_CPU; bool found = false;
+                for (auto& i : all) if ((i.type & want) && !found) { plat = i.p; dev = i.d; found = true; }
+                if (!found) { std::printf("no OpenCL %s device found -> UNVALIDATED\n", sel.c_str()); return 2; }
+            }
+            backend::OpenCLPackedGemm g(plat, dev);
             std::printf("OpenCL device: %s\n  %s\n", g.device_name.c_str(), g.caps().c_str());
             RunFn run = [&](uint8_t dt, uint8_t sf, int G, int N, int K, const std::vector<uint8_t>& c, const std::vector<uint16_t>& s, const std::vector<float>& X, int M, std::vector<float>& Y) {
                 auto w = g.upload(dt, sf, G, N, K, c.data(), s.data()); Y.assign((size_t)M * N, 0.f); g.run(w, X.data(), M, Y.data()); g.release(w); };
