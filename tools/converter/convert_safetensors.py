@@ -441,7 +441,8 @@ ARCH_REMAPPERS = {
 def convert_streaming(model_path: str, arch: str, nf_cfg: dict,
                        out_path: str, verbose: bool = True,
                        quant: str = None, group: int = 32,
-                       quant_embeddings: bool = True) -> int:
+                       quant_embeddings: bool = True,
+                       scale_fmt: str = "auto", legacy: bool = False) -> int:
     """
     Stream all shards, collect tensors, fill missing biases, write .nfw.
     Returns number of tensors written.
@@ -491,7 +492,7 @@ def convert_streaming(model_path: str, arch: str, nf_cfg: dict,
     if verbose:
         print(f"  Total tensors to write: {len(nf)}")
     write_nfw(out_path, nf, storage_dtype="float16", verbose=verbose,
-              quant=quant, group=group, quant_embeddings=quant_embeddings)
+              quant=quant, group=group, quant_embeddings=quant_embeddings, scale_fmt=scale_fmt, legacy=legacy)
     return len(nf)
 
 
@@ -591,6 +592,10 @@ def main():
                              "(norms/biases stay f16). Default: plain f16 (v3).")
     parser.add_argument("--group", type=int, default=32,
                         help="Quantisation group size = elements per f16 scale (default 32)")
+    parser.add_argument("--scale-fmt", default="auto", choices=["auto", "f16", "pow2"],
+                        help="NFW v5 scale storage (see quantize_nfw.py --help); only used with --quant")
+    parser.add_argument("--legacy", action="store_true",
+                        help="write the pre-v5 NFW v4 format (f16 scales, old tie-breaking) for older builds; only used with --quant")
     parser.add_argument("--keep-embeddings-f16", action="store_true",
                         help="Do not quantise embed.weight / lm_head.weight (most sensitive tensors)")
     args = parser.parse_args()
@@ -616,7 +621,8 @@ def main():
     print("\nConverting weights...")
     n_written = convert_streaming(args.model, arch, nf_cfg,
                                    str(weights_path), quant=args.quant, group=args.group,
-                                   quant_embeddings=not args.keep_embeddings_f16)
+                                   quant_embeddings=not args.keep_embeddings_f16,
+                                   scale_fmt=args.scale_fmt, legacy=args.legacy)
 
     if args.verify:
         print("\nVerifying file is readable...")
