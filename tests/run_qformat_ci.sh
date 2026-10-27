@@ -14,7 +14,7 @@ echo "== D1-D6 suite";            $B/test_qformat
 echo "== D1-D6 suite, ASan+UBSan"; $B/test_qformat_asan
 echo "== D6 exhaustive (opt-in: NF_EXHAUSTIVE=1)"; [ "${NF_EXHAUSTIVE:-0}" = 1 ] && $B/test_qformat --exhaustive || echo "   skipped"
 for env in "X=default" "NF_QGEMM=off" "NF_QK_ISA=avx1" "NF_QK_ISA=off" "NF_F16C=off" "NF_QGEMM_MAX_M=1" "NF_QGEMM_MAX_M=64"; do
-  echo "== D7 matrix [$env]"; env "$env" $B/test_qformat gemm; env "$env" $B/test_quant | tail -1
+  echo "== D7 matrix [$env]"; env "$env" $B/test_qformat gemm; env "$env" $B/test_qformat | tail -1; env "$env" $B/test_quant | tail -1
 done
 echo "== dispatch: invalid / unsupported overrides must fail loudly (exit 3 + message)"
 for env in "NF_QGEMM_MAX_M=abc" "NF_QGEMM_MAX_M=0" "NF_QGEMM=maybe" "NF_QK_ISA=avx512" "NF_F16C=off NF_QK_ISA=avx2"; do

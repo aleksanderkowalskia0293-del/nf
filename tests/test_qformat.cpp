@@ -20,6 +20,9 @@ static int g_pass = 0, g_fail = 0;
 
 static const uint8_t kQ[] = {NFW_DTYPE_INT8, NFW_DTYPE_INT4, NFW_DTYPE_FP8_E4M3, NFW_DTYPE_FP8_E5M2, NFW_DTYPE_FP4_E2M1, NFW_DTYPE_NF4};
 static uint32_t bits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+// The fused kernels exist only when the CPU+OS support them AND the environment (NF_QK_ISA=off, NF_F16C=off) does not disable them.
+// Tests that call them directly must skip (not fail) otherwise: gemv_t_quant / gemm_smallm_quant then return false without writing.
+static bool fused_ok() { return simd::qk_isa_detected() > 0; }
 static uint16_t one_scale(uint8_t sf) { return sf == SFMT_POW2 ? 0x3F80 : 0x3C00; }   // 1.0
 static uint8_t zero_code(uint8_t dt) { return dt == NFW_DTYPE_INT4 ? 8 : dt == NFW_DTYPE_NF4 ? 7 : 0; }
 static std::vector<uint8_t> const_row(uint8_t dt, int K, int lane, uint8_t code) {   // all lanes zero except `lane`
@@ -166,9 +169,11 @@ static void test_special_codes() {
                 std::vector<float> x(K, 0.f); x[lane] = 1.f; float y = 0.f, c2[2 * 1] = {0, 0}; float A2[2 * 32] = {};
                 for (int k = 0; k < K; ++k) { A2[k] = x[k]; A2[32 + k] = x[k]; }
                 for (int isa : {0, 1}) {
+                    if (!fused_ok()) break;                          // fused kernels disabled by environment / hardware
                     simd::qk_isa_cap() = isa; y = 0.f; c2[0] = c2[1] = 0.f;
-                    simd::gemv_t_quant(x.data(), dt, row.data(), sc.data(), &y, K, 1, G, 1.f, sf);
-                    simd::gemm_smallm_quant(A2, 32, dt, row.data(), sc.data(), c2, 1, 2, K, 1, G, 1.f, sf);
+                    const bool r1 = simd::gemv_t_quant(x.data(), dt, row.data(), sc.data(), &y, K, 1, G, 1.f, sf);
+                    const bool r2 = simd::gemm_smallm_quant(A2, 32, dt, row.data(), sc.data(), c2, 1, 2, K, 1, G, 1.f, sf);
+                    CHECK(r1 && r2);                                  // the kernels must actually have run
                     for (float got : {y, c2[0], c2[1]}) {
                         bool ok = nan ? std::isnan(got) : (std::isinf(want) ? got == (float)want : got == (float)want);
                         if (!ok && bad++ < 4) std::printf("  D4 fused %s isa=%d code=%d lane=%d got=%g want=%g\n", dtype_name(dt), isa, code, lane, got, want);
@@ -202,21 +207,23 @@ static void ref_gemm(const QW& q, const std::vector<float>& A, int M, std::vecto
     }
 }
 static std::vector<float> rand_a(int M, int K, unsigned seed) { std::mt19937 r(seed); std::normal_distribution<float> d(0, 1); std::vector<float> a((size_t)M * K); for (auto& v : a) v = d(r); return a; }
-static void run_fused(const QW& q, const std::vector<float>& A, int M, int isa, std::vector<float>& C) {
-    C.assign((size_t)M * q.N, 0.f); simd::qk_isa_cap() = isa;
-    if (M == 1) simd::gemv_t_quant(A.data(), q.dt, q.codes.data(), q.sc.data(), C.data(), q.K, q.N, q.G, 1.f, q.sf);
-    else        simd::gemm_smallm_quant(A.data(), q.K, q.dt, q.codes.data(), q.sc.data(), C.data(), q.N, M, q.K, q.N, q.G, 1.f, q.sf);
+static bool run_fused(const QW& q, const std::vector<float>& A, int M, int isa, std::vector<float>& C) {
+    C.assign((size_t)M * q.N, 0.f); simd::qk_isa_cap() = isa; bool ran;
+    if (M == 1) ran = simd::gemv_t_quant(A.data(), q.dt, q.codes.data(), q.sc.data(), C.data(), q.K, q.N, q.G, 1.f, q.sf);
+    else        ran = simd::gemm_smallm_quant(A.data(), q.K, q.dt, q.codes.data(), q.sc.data(), C.data(), q.N, M, q.K, q.N, q.G, 1.f, q.sf);
     simd::qk_isa_cap() = 0;
+    return ran;
 }
 
 static void test_odd_groups() {            // D5: bounds-checked (build with -fsanitize=address,undefined)
     int combos = 0;
     for (uint8_t dt : kQ) for (uint8_t sf : {SFMT_F16, SFMT_POW2}) for (int G : {16, 32, 64, 48}) for (int K : {7, 31, 33, 100}) for (int M : {1, 2, 5}) {
         QW q = make_qw(dt, sf, 5, K, G, 11 + K); auto A = rand_a(M, K, 3);
-        CHECK(simd::qk_supported(dt, G, K));
+        CHECK(simd::qk_supported(dt, G, K) == fused_ok());      // supported exactly when the fused kernels are available
         std::vector<double> ref, mag; ref_gemm(q, A, M, ref, mag);
         for (int isa : {0, 1}) {
-            std::vector<float> C; run_fused(q, A, M, isa, C);
+            if (!fused_ok()) break;
+            std::vector<float> C; CHECK(run_fused(q, A, M, isa, C));
             for (size_t i = 0; i < C.size(); ++i) {
                 const double err = std::fabs(C[i] - ref[i]) / std::max(mag[i], 1e-30);
                 CHECKM(err < 5e-6, "%s sf=%d G=%d K=%d M=%d isa=%d err=%.3g", dtype_name(dt), sf, G, K, M, isa, err);
@@ -252,7 +259,8 @@ static void test_path_tolerances() {       // D3
                 float s = 0.f; for (int k = 0; k < K; ++k) s += A[(size_t)m * K + k] * w0[(size_t)n * K + k]; ps[(size_t)m * 16 + n] = s;
             }
             std::vector<std::vector<float>*> paths = {&pd, &ps};
-            if (M <= 8) { run_fused(q, A, M, 0, p2); run_fused(q, A, M, 1, p1); paths.push_back(&p2); paths.push_back(&p1); }
+            const bool fused = fused_ok() && M <= 8;
+            if (fused) { CHECK(run_fused(q, A, M, 0, p2)); CHECK(run_fused(q, A, M, 1, p1)); paths.push_back(&p2); paths.push_back(&p1); }
             // tolerance: normalised error vs double reference.  fp32 dot with 8-lane partial sums: <= (K/8 + 6) * 2^-24 * sum|a w|, x2 margin
             for (auto* p : paths) for (size_t i = 0; i < p->size(); ++i) {
                 const double tol = 2.0 * (K / 8.0 + 6.0) * std::ldexp(1.0, -24);
@@ -265,8 +273,8 @@ static void test_path_tolerances() {       // D3
                     CHECK(d <= 4.0 * (K / 8.0 + 6.0) * std::ldexp(1.0, -24));
                     if (std::fabs(ref[i]) > 0.25 * mag[i]) fmt_ulp = std::max(fmt_ulp, ulp_gap((*paths[a])[i], (*paths[b])[i]));   // ULP only meaningful w/o cancellation
                 }
-            if (M <= 8) { for (size_t i = 0; i < p2.size(); ++i) { ++avx_total; avx_bitwise += bits(p1[i]) == bits(p2[i]); } }
-            if (M == 1 && K >= 32) { QW q2 = q; std::vector<float> g, s2; auto A1 = A; run_fused(q2, A1, 1, 0, g);
+            if (fused) { for (size_t i = 0; i < p2.size(); ++i) { ++avx_total; avx_bitwise += bits(p1[i]) == bits(p2[i]); } }
+            if (fused && M == 1 && K >= 32) { QW q2 = q; std::vector<float> g, s2; auto A1 = A; run_fused(q2, A1, 1, 0, g);
                 std::vector<float> A2(A1); A2.insert(A2.end(), A1.begin(), A1.end()); run_fused(q2, A2, 2, 0, s2);
                 for (int n = 0; n < 16; ++n) { ++gemv_smallm_tot; gemv_smallm_same += bits(g[n]) == bits(s2[n]); } }
         }
