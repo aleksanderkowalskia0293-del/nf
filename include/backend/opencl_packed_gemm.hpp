@@ -61,6 +61,43 @@ inline float dec(int c) {
     return neg ? -v : v;
 #endif
 }
+// ---- vector decode of 8 consecutive weights (k % 8 == 0, k + 8 <= K): one vector load per lane instead of 8 byte loads ----
+#if KIND==4
+__constant float FP4M[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+#endif
+#define SEL_U(a, b, cond) select((a), (b), as_uint8(cond))
+inline float8 dec8(__global const uchar* cr, int k) {
+#if KIND==0
+    return convert_float8(vload8(0, (__global const char*)(cr + k)));
+#elif KIND==2
+    uint8 c = convert_uint8(vload8(0, cr + k));
+    uint8 e = (c >> 3) & 15u, m = c & 7u, sgn = (c & 0x80u) << 24;
+    float8 nrm = as_float8(((e + 120u) << 23) | (m << 20));
+    float8 sub = convert_float8(m) * 0.001953125f;                       // 2^-9
+    uint8 vb = as_uint8(select(nrm, sub, e == 0u)) | sgn;
+    return as_float8(SEL_U(vb, (uint8)(0x7FC00000u) | sgn, (e == 15u) & (m == 7u)));   // 0x7F/0xFF -> NaN
+#elif KIND==3
+    uint8 c = convert_uint8(vload8(0, cr + k));
+    uint8 e = (c >> 2) & 31u, m = c & 3u, sgn = (c & 0x80u) << 24;
+    float8 nrm = as_float8(((e + 112u) << 23) | (m << 21));
+    float8 sub = convert_float8(m) * 1.52587890625e-05f;                 // 2^-16
+    uint8 vb = as_uint8(select(nrm, sub, e == 0u)) | sgn;
+    return as_float8(SEL_U(vb, (uint8)(0x7F800000u) | (m << 21) | sgn, e == 31u));       // inf / NaN
+#else
+    uint4 u = convert_uint4(vload4(0, cr + (k >> 1)));
+    uint8 c = (uint8)(u.s0 & 15u, u.s0 >> 4, u.s1 & 15u, u.s1 >> 4, u.s2 & 15u, u.s2 >> 4, u.s3 & 15u, u.s3 >> 4);
+  #if KIND==1
+    return convert_float8(c) - 8.0f;
+  #elif KIND==4
+    uint8 m = c & 7u;
+    float8 mag = (float8)(FP4M[m.s0], FP4M[m.s1], FP4M[m.s2], FP4M[m.s3], FP4M[m.s4], FP4M[m.s5], FP4M[m.s6], FP4M[m.s7]);
+    return as_float8(as_uint8(mag) | ((c & 8u) << 28));                  // sign bit OR: code 8 -> -0.0
+  #else
+    return (float8)(NF4T[c.s0], NF4T[c.s1], NF4T[c.s2], NF4T[c.s3], NF4T[c.s4], NF4T[c.s5], NF4T[c.s6], NF4T[c.s7]);
+  #endif
+#endif
+}
+
 __kernel __attribute__((reqd_work_group_size(LS, 1, 1)))
 void qgemm(__global const uchar* codes, __global const ushort* scales, __global const float* X, __global float* Y,
            int M, int K, int N, int G, int rb, int nb)
@@ -68,15 +105,28 @@ void qgemm(__global const uchar* codes, __global const ushort* scales, __global 
     const int n = get_group_id(0), m0 = get_group_id(1) * MT, l = get_local_id(0);
     __global const uchar* cr = codes + (long)n * rb;
     __global const ushort* sr = scales + (long)n * nb;
+    const int g8 = (G & 7) == 0;
     float acc[MT];
     for (int i = 0; i < MT; ++i) acc[i] = 0.f;
     for (int k = l * VK; k < K; k += LS * VK) {
         float w[VK];
-        const int g8 = (G & 7) == 0; const float s0 = g8 ? scale_of(sr, k / G) : 0.f;     // k % 8 == 0: one scale per step when G % 8 == 0
-        for (int j = 0; j < VK; ++j) { int kj = k + j; w[j] = kj < K ? dec(code_at(cr, kj)) * (g8 ? s0 : scale_of(sr, kj / G)) : 0.f; }
+        const int full = g8 && (k + VK <= K);
+        if (full) {                                          // vector path: one scale for the 8 elements, one vector load
+            const float8 wv = dec8(cr, k) * scale_of(sr, k / G);
+            w[0] = wv.s0; w[1] = wv.s1; w[2] = wv.s2; w[3] = wv.s3; w[4] = wv.s4; w[5] = wv.s5; w[6] = wv.s6; w[7] = wv.s7;
+        } else {                                             // tail / odd group sizes: scalar path
+            const float s0 = g8 ? scale_of(sr, k / G) : 0.f;
+            for (int j = 0; j < VK; ++j) { int kj = k + j; w[j] = kj < K ? dec(code_at(cr, kj)) * (g8 ? s0 : scale_of(sr, kj / G)) : 0.f; }
+        }
         for (int i = 0; i < MT; ++i) {
             int m = m0 + i; if (m >= M) break;
-            for (int j = 0; j < VK; ++j) if (k + j < K) acc[i] += X[(long)m * K + k + j] * w[j];
+            if (full) {
+                const float8 xv = vload8(0, X + (long)m * K + k);
+                acc[i] += xv.s0 * w[0]; acc[i] += xv.s1 * w[1]; acc[i] += xv.s2 * w[2]; acc[i] += xv.s3 * w[3];
+                acc[i] += xv.s4 * w[4]; acc[i] += xv.s5 * w[5]; acc[i] += xv.s6 * w[6]; acc[i] += xv.s7 * w[7];
+            } else {
+                for (int j = 0; j < VK; ++j) if (k + j < K) acc[i] += X[(long)m * K + k + j] * w[j];
+            }
         }
     }
     __local float red[MT * LS];
