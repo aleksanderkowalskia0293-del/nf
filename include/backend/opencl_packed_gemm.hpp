@@ -20,7 +20,9 @@ inline const char* kPackedCl = R"CLC(
 #ifndef MT
 #define MT 8
 #endif
-#define LS 64
+#ifndef LS
+#define LS 64          // lanes per work-group (set with -DLS= by the host; smaller groups cut barrier overhead for small K)
+#endif
 #define VK 8
 #if KIND==5
 __constant float NF4T[16] = { NF4_TABLE };
@@ -147,6 +149,8 @@ public:
     cl_platform_id plat{}; cl_device_id dev{}; cl_context ctx{}; cl_command_queue q{};
     std::string device_name;
     bool owns_{true};
+    int ls_{64};                       // lanes per work-group used by kernels built after set_ls()
+    void set_ls(int v) { ls_ = v; }
     // Borrow an existing context/queue/device (used by OpenCLBackend); nothing is released on destruction except kernels.
     OpenCLPackedGemm(cl_context c, cl_command_queue queue, cl_device_id d) : dev(d), ctx(c), q(queue), owns_(false) {
         char nm[256] = {}; clGetDeviceInfo(dev, CL_DEVICE_NAME, sizeof nm, nm, nullptr); device_name = nm;
@@ -212,7 +216,7 @@ public:
         NF_CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_mem), &bx));      NF_CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_mem), &by));
         NF_CL_CHECK(clSetKernelArg(k, 4, 4, &Mi)); NF_CL_CHECK(clSetKernelArg(k, 5, 4, &Ki)); NF_CL_CHECK(clSetKernelArg(k, 6, 4, &Ni));
         NF_CL_CHECK(clSetKernelArg(k, 7, 4, &Gi)); NF_CL_CHECK(clSetKernelArg(k, 8, 4, &rb));  NF_CL_CHECK(clSetKernelArg(k, 9, 4, &nb));
-        size_t gs[2] = {(size_t)w.N * pk::LS, (size_t)((M + pk::MT - 1) / pk::MT)}, ls[2] = {pk::LS, 1}; cl_event ev;
+        size_t gs[2] = {(size_t)w.N * (size_t)ls_, (size_t)((M + pk::MT - 1) / pk::MT)}, ls[2] = {(size_t)ls_, 1}; cl_event ev;
         NF_CL_CHECK(clEnqueueNDRangeKernel(q, k, 2, nullptr, gs, ls, 0, nullptr, &ev)); NF_CL_CHECK(clWaitForEvents(1, &ev));
         cl_ulong t0, t1; clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, 8, &t0, nullptr); clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, 8, &t1, nullptr);
         clReleaseEvent(ev); return (double)(t1 - t0) * 1e-6;
@@ -235,9 +239,9 @@ public:
 private:
     std::map<int, std::pair<cl_kernel, cl_program>> kernels_;
     cl_kernel kernel(int kind, int sfmt) {
-        const int key = kind * 2 + sfmt; auto it = kernels_.find(key); if (it != kernels_.end()) return it->second.first;
+        const int key = (kind * 2 + sfmt) + 16 * ls_; auto it = kernels_.find(key); if (it != kernels_.end()) return it->second.first;
         std::string nf4; { char b[64]; const float* t = quant::nf4_table(); for (int i = 0; i < 16; ++i) { std::snprintf(b, sizeof b, "%.9ef%s", t[i], i < 15 ? "," : ""); nf4 += b; } }
-        std::string opts = "-cl-std=CL1.2 -DKIND=" + std::to_string(kind) + " -DSFMT=" + std::to_string(sfmt) + " -DMT=" + std::to_string(pk::MT) + " -DNF4_TABLE=" + nf4;
+        std::string opts = "-cl-std=CL1.2 -DKIND=" + std::to_string(kind) + " -DSFMT=" + std::to_string(sfmt) + " -DMT=" + std::to_string(pk::MT) + " -DLS=" + std::to_string(ls_) + " -DNF4_TABLE=" + nf4;
         const char* src = kPackedCl; cl_int e; cl_program p = clCreateProgramWithSource(ctx, 1, &src, nullptr, &e); NF_CL_CHECK(e);
         e = clBuildProgram(p, 1, &dev, opts.c_str(), nullptr, nullptr);
         if (e != CL_SUCCESS) { size_t n = 0; clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &n); std::string log(n, 0); clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, n, &log[0], nullptr); throw std::runtime_error("OpenCL build failed:\n" + log); }

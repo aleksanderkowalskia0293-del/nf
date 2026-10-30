@@ -6,9 +6,15 @@
 //   NF_QGEMM=off bench_qgemm --full          portable path only
 //   NF_QK_ISA=avx1 bench_qgemm --full        force the AVX1 kernels on an AVX2 machine
 //   NF_QGEMM_MAX_M=64 bench_qgemm --full     fused kernels for every M in the table
+// GPU (end to end through compute::linear, i.e. what the engine really does, host<->device copies of activations included):
+//   bench_qgemm --full --gpu opencl          f32 weights cached on the device (default engine path)
+//   NF_GPU_PACKED=1 bench_qgemm --full --gpu opencl     packed weights decoded on the device (M <= NF_GPU_PACKED_MAX_M, default 16)
+//   ... --gpu sycl  likewise. Optional: NF_GPU_PACKED_LS=16|32|64 work-group size of the packed OpenCL kernel.
 #include "transformer.hpp"
 #include "quant_gemm.hpp"
+#include "backend.hpp"
 #include <algorithm>
+#include <string>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -18,7 +24,14 @@
 using namespace nf;
 
 int main(int argc, char** argv) {
-    const bool full = argc > 1 && !std::strcmp(argv[1], "--full");
+    bool full = false; std::string gpu;
+    for (int i = 1; i < argc; ++i) { if (!std::strcmp(argv[i], "--full")) full = true; else if (!std::strcmp(argv[i], "--gpu") && i + 1 < argc) gpu = argv[++i]; }
+    if (!gpu.empty()) {
+        auto& reg = backend::BackendRegistry::instance(); bool ok = true;
+        if (gpu == "opencl") ok = reg.try_opencl(); else if (gpu == "sycl") ok = reg.try_sycl(); else if (gpu == "cpu") reg.set_cpu(); else { std::fprintf(stderr, "--gpu opencl|sycl|cpu\n"); return 2; }
+        if (!ok) { std::printf("backend '%s' unavailable -> UNVALIDATED\n", gpu.c_str()); return 2; }
+        std::printf("* GPU mode: %s\n", backend::active_backend().device_info().c_str());
+    }
     const int N = full ? 4096 : 512, K = full ? 4096 : 512, G = 32, reps = full ? 11 : 3, warm = full ? 2 : 1;
     const char* envs[] = {"NF_QGEMM", "NF_QGEMM_MAX_M", "NF_QK_ISA", "NF_F16C"};
     std::printf("### Quantised GEMM benchmark (%s)\n\n", full ? "full" : "smoke");
@@ -50,15 +63,19 @@ int main(int argc, char** argv) {
             Tensor C = Tensor::uninit(Shape{M, N});
             std::vector<double> t;
             for (int i = 0; i < warm + reps; ++i) {
-                const auto a = std::chrono::steady_clock::now(); ops::gemm_quant_t(A, W, C);
+                const auto a = std::chrono::steady_clock::now();
+                if (gpu.empty()) ops::gemm_quant_t(A, W, C); else { Tensor R = compute::linear(A, W); (void)R; }
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
                 if (i >= warm) t.push_back(ms);
             }
             std::sort(t.begin(), t.end()); const double med = t[t.size() / 2];
             const bool fused = simd::qgemm_choose(dt, G, K, M) == simd::QPath::Fused;
-            std::printf("| %s | %d | %s | %.3f | %.3f | %.3f | %.1f | %.2f |\n", dtype_name(dt), M, fused ? "fused" : "dequant+gemm", med, t.front(), t.back(),
+            const char* pe = std::getenv("NF_GPU_PACKED"); const int pm = std::getenv("NF_GPU_PACKED_MAX_M") ? std::atoi(std::getenv("NF_GPU_PACKED_MAX_M")) : 16;
+            const bool gpu_packed = !gpu.empty() && pe && std::string(pe) == "1" && M <= pm;
+            std::printf("| %s | %d | %s | %.3f | %.3f | %.3f | %.1f | %.2f |\n", dtype_name(dt), M, !gpu.empty() ? (gpu_packed ? "gpu packed" : "gpu f32") : (fused ? "fused" : "dequant+gemm"), med, t.front(), t.back(),
                         100.0 * (t.back() - t.front()) / med, packed_bytes / (med * 1e6));
         }
     }
+    if (!gpu.empty()) { const std::string c = backend::active_backend().capabilities(); const size_t p = c.find("packed quant gemm"); if (p != std::string::npos) std::printf("\n%s\n", c.substr(p, c.find('\n', p) - p).c_str()); }
     return 0;
 }

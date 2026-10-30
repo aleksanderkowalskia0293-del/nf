@@ -118,6 +118,7 @@ public:
         try {
             std::lock_guard<std::mutex> lk(packed_mtx_);
             if (!packed_) packed_.reset(new OpenCLPackedGemm(kernel_manager_.context(), kernel_manager_.queue(), kernel_manager_.device()));
+            { static const int ls = [] { const char* e = std::getenv("NF_GPU_PACKED_LS"); int v = e ? std::atoi(e) : 64; return (v == 16 || v == 32 || v == 64 || v == 128) ? v : 64; }(); packed_->set_ls(ls); }
             auto it = packed_cache_.find(W.qcodes);
             const bool hit = it != packed_cache_.end() && it->second.scales == W.qscales && it->second.w.N == N && it->second.w.K == K &&
                              (!it->second.has_owner || !it->second.owner.expired());

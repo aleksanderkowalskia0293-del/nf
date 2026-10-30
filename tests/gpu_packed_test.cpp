@@ -115,8 +115,8 @@ __kernel __attribute__((reqd_work_group_size(LS,1,1))) void gemm_f32(__global co
 static void bench_opencl(backend::OpenCLPackedGemm& g) {
     cl_int e; const char* src = kF32Cl; cl_program p = clCreateProgramWithSource(g.ctx, 1, &src, nullptr, &e); NF_CL_CHECK(e);
     NF_CL_CHECK(clBuildProgram(p, 1, &g.dev, "-cl-std=CL1.2", nullptr, nullptr)); cl_kernel kf = clCreateKernel(p, "gemm_f32", &e); NF_CL_CHECK(e);
-    std::printf("  bench N=K=4096, median of 21 device-timed launches (weights and activations resident on device)\n");
-    std::printf("  %-9s %3s | packed ms  f32 ms  speedup | packed GB/s | device MB packed vs f32 | %s\n", "format", "M", "kernel info");
+    std::printf("  bench N=K=4096, median of 21 device-timed launches (weights and activations resident on device); packed ms for LS = lanes per work-group\n");
+    std::printf("  %-9s %3s | packed LS=16  LS=32  LS=64 | best | f32 ms  best speedup | MB packed vs f32\n", "format", "M");
     for (uint8_t dt : {NFW_DTYPE_INT8, NFW_DTYPE_INT4, NFW_DTYPE_FP8_E4M3, NFW_DTYPE_FP4_E2M1}) for (int M : {1, 8}) {
         const int N = 4096, K = 4096, G = 32; const int64_t rb = quant::row_bytes(dt, K), nb = quant::blocks_per_row(K, G);
         std::vector<uint8_t> c((size_t)(rb * N)); std::vector<uint16_t> s((size_t)(nb * N)); std::vector<float> w(K), X((size_t)M * K, 0.5f), Wf((size_t)N * K);
@@ -125,15 +125,20 @@ static void bench_opencl(backend::OpenCLPackedGemm& g) {
         auto pw = g.upload(dt, SFMT_F16, G, N, K, c.data(), s.data());
         cl_mem bx = clCreateBuffer(g.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, X.size() * 4, X.data(), &e), by = clCreateBuffer(g.ctx, CL_MEM_WRITE_ONLY, (size_t)M * N * 4, nullptr, &e),
                bw = clCreateBuffer(g.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, Wf.size() * 4, Wf.data(), &e);
-        std::vector<double> tp, tf;
+        double best = 1e30; int bestls = 0; double med[3]; int idx = 0;
+        for (int ls : {16, 32, 64}) {
+            g.set_ls(ls); std::vector<double> tp; for (int rep = 0; rep < 21; ++rep) tp.push_back(g.launch(pw, bx, M, by));
+            std::sort(tp.begin(), tp.end()); med[idx++] = tp[10]; if (tp[10] < best) { best = tp[10]; bestls = ls; }
+        }
+        g.set_ls(64);
+        std::vector<double> tf;
         for (int rep = 0; rep < 21; ++rep) {
-            tp.push_back(g.launch(pw, bx, M, by));
             int Mi = M, Ki = K, Ni = N; clSetKernelArg(kf, 0, sizeof bw, &bw); clSetKernelArg(kf, 1, sizeof bx, &bx); clSetKernelArg(kf, 2, sizeof by, &by); clSetKernelArg(kf, 3, 4, &Mi); clSetKernelArg(kf, 4, 4, &Ki); clSetKernelArg(kf, 5, 4, &Ni);
             size_t gs[2] = {(size_t)N * 64, (size_t)((M + 7) / 8)}, ls[2] = {64, 1}; cl_event ev; clEnqueueNDRangeKernel(g.q, kf, 2, nullptr, gs, ls, 0, nullptr, &ev); clWaitForEvents(1, &ev);
             cl_ulong t0, t1; clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, 8, &t0, nullptr); clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, 8, &t1, nullptr); clReleaseEvent(ev); tf.push_back((t1 - t0) * 1e-6);
         }
-        std::sort(tp.begin(), tp.end()); std::sort(tf.begin(), tf.end());
-        std::printf("  %-9s %3d | %8.3f  %7.3f  %6.2fx | %10.1f  | %7.1f vs %7.1f        | %s\n", dtype_name(dt), M, tp[10], tf[10], tf[10] / tp[10], pw.bytes / (tp[10] * 1e6), pw.bytes / 1048576.0, Wf.size() * 4 / 1048576.0, g.kernel_info(pw.kind, 0).c_str());
+        std::sort(tf.begin(), tf.end());
+        std::printf("  %-9s %3d | %9.3f %6.3f %6.3f | LS=%-3d| %7.3f  %6.2fx        | %7.1f vs %7.1f\n", dtype_name(dt), M, med[0], med[1], med[2], bestls, tf[10], tf[10] / best, pw.bytes / 1048576.0, Wf.size() * 4 / 1048576.0);
         g.release(pw); clReleaseMemObject(bx); clReleaseMemObject(by); clReleaseMemObject(bw);
     }
 }
