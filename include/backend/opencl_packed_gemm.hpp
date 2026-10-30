@@ -100,43 +100,57 @@ inline float8 dec8(__global const uchar* cr, int k) {
 #endif
 }
 
+// Work-group = LS lanes; it computes NC output columns x MT output rows. Each lane strides over K reading 8 weights per column
+// per step and reuses ONE vector load of the activations for all NC columns (activation bytes are 4x the int8 weight bytes at M=1).
+#ifndef NC
+#define NC 1
+#endif
 __kernel __attribute__((reqd_work_group_size(LS, 1, 1)))
 void qgemm(__global const uchar* codes, __global const ushort* scales, __global const float* X, __global float* Y,
            int M, int K, int N, int G, int rb, int nb)
 {
-    const int n = get_group_id(0), m0 = get_group_id(1) * MT, l = get_local_id(0);
-    __global const uchar* cr = codes + (long)n * rb;
-    __global const ushort* sr = scales + (long)n * nb;
+    const int n0 = get_group_id(0) * NC, m0 = get_group_id(1) * MT, l = get_local_id(0);
     const int g8 = (G & 7) == 0;
-    float acc[MT];
-    for (int i = 0; i < MT; ++i) acc[i] = 0.f;
+    float acc[NC][MT];
+    for (int c = 0; c < NC; ++c) for (int i = 0; i < MT; ++i) acc[c][i] = 0.f;
     for (int k = l * VK; k < K; k += LS * VK) {
-        float w[VK];
         const int full = g8 && (k + VK <= K);
-        if (full) {                                          // vector path: one scale for the 8 elements, one vector load
-            const float8 wv = dec8(cr, k) * scale_of(sr, k / G);
-            w[0] = wv.s0; w[1] = wv.s1; w[2] = wv.s2; w[3] = wv.s3; w[4] = wv.s4; w[5] = wv.s5; w[6] = wv.s6; w[7] = wv.s7;
-        } else {                                             // tail / odd group sizes: scalar path
-            const float s0 = g8 ? scale_of(sr, k / G) : 0.f;
-            for (int j = 0; j < VK; ++j) { int kj = k + j; w[j] = kj < K ? dec(code_at(cr, kj)) * (g8 ? s0 : scale_of(sr, kj / G)) : 0.f; }
+        float w[NC][VK];
+        for (int c = 0; c < NC; ++c) {
+            const int n = n0 + c;
+            if (n >= N) { for (int j = 0; j < VK; ++j) w[c][j] = 0.f; continue; }
+            __global const uchar* cr = codes + (long)n * rb;
+            __global const ushort* sr = scales + (long)n * nb;
+            if (full) {                                          // vector path: one scale for the 8 elements, one vector load
+                const float8 wv = dec8(cr, k) * scale_of(sr, k / G);
+                w[c][0] = wv.s0; w[c][1] = wv.s1; w[c][2] = wv.s2; w[c][3] = wv.s3; w[c][4] = wv.s4; w[c][5] = wv.s5; w[c][6] = wv.s6; w[c][7] = wv.s7;
+            } else {                                             // tail / odd group sizes: scalar path
+                const float s0 = g8 ? scale_of(sr, k / G) : 0.f;
+                for (int j = 0; j < VK; ++j) { int kj = k + j; w[c][j] = kj < K ? dec(code_at(cr, kj)) * (g8 ? s0 : scale_of(sr, kj / G)) : 0.f; }
+            }
         }
         for (int i = 0; i < MT; ++i) {
-            int m = m0 + i; if (m >= M) break;
+            const int m = m0 + i; if (m >= M) break;
             if (full) {
                 const float8 xv = vload8(0, X + (long)m * K + k);
-                acc[i] += xv.s0 * w[0]; acc[i] += xv.s1 * w[1]; acc[i] += xv.s2 * w[2]; acc[i] += xv.s3 * w[3];
-                acc[i] += xv.s4 * w[4]; acc[i] += xv.s5 * w[5]; acc[i] += xv.s6 * w[6]; acc[i] += xv.s7 * w[7];
+                for (int c = 0; c < NC; ++c) {
+                    acc[c][i] += xv.s0 * w[c][0]; acc[c][i] += xv.s1 * w[c][1]; acc[c][i] += xv.s2 * w[c][2]; acc[c][i] += xv.s3 * w[c][3];
+                    acc[c][i] += xv.s4 * w[c][4]; acc[c][i] += xv.s5 * w[c][5]; acc[c][i] += xv.s6 * w[c][6]; acc[c][i] += xv.s7 * w[c][7];
+                }
             } else {
-                for (int j = 0; j < VK; ++j) if (k + j < K) acc[i] += X[(long)m * K + k + j] * w[j];
+                for (int j = 0; j < VK; ++j) if (k + j < K) { const float xs = X[(long)m * K + k + j]; for (int c = 0; c < NC; ++c) acc[c][i] += xs * w[c][j]; }
             }
         }
     }
-    __local float red[MT * LS];
-    const int mc = min(MT, M - m0);                       // live rows; one tree reduction for all of them (same per-row order)
-    for (int i = 0; i < mc; ++i) red[i * LS + l] = acc[i];
+    __local float red[NC * MT * LS];
+    const int mc = min(MT, M - m0);                       // live rows; one tree reduction for all of them (same per-output order)
+    for (int c = 0; c < NC; ++c) for (int i = 0; i < mc; ++i) red[(c * MT + i) * LS + l] = acc[c][i];
     barrier(CLK_LOCAL_MEM_FENCE);
-    for (int s = LS / 2; s > 0; s >>= 1) { if (l < s) for (int i = 0; i < mc; ++i) red[i * LS + l] += red[i * LS + l + s]; barrier(CLK_LOCAL_MEM_FENCE); }
-    if (l == 0) for (int i = 0; i < mc; ++i) Y[(long)(m0 + i) * N + n] = red[i * LS];
+    for (int s = LS / 2; s > 0; s >>= 1) {
+        if (l < s) for (int c = 0; c < NC; ++c) for (int i = 0; i < mc; ++i) red[(c * MT + i) * LS + l] += red[(c * MT + i) * LS + l + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (l == 0) for (int c = 0; c < NC; ++c) { const int n = n0 + c; if (n < N) for (int i = 0; i < mc; ++i) Y[(long)(m0 + i) * N + n] = red[(c * MT + i) * LS]; }
 }
 )CLC";
 
@@ -151,6 +165,8 @@ public:
     bool owns_{true};
     int ls_{64};                       // lanes per work-group used by kernels built after set_ls()
     void set_ls(int v) { ls_ = v; }
+    int m1_nc_{4};                     // output columns per work-group for M == 1 (activation load shared across them)
+    void set_m1_nc(int v) { m1_nc_ = v; }
     // Borrow an existing context/queue/device (used by OpenCLBackend); nothing is released on destruction except kernels.
     OpenCLPackedGemm(cl_context c, cl_command_queue queue, cl_device_id d) : dev(d), ctx(c), q(queue), owns_(false) {
         char nm[256] = {}; clGetDeviceInfo(dev, CL_DEVICE_NAME, sizeof nm, nm, nullptr); device_name = nm;
@@ -210,13 +226,14 @@ public:
     }
     // Kernel only, device buffers already resident (for benchmarking).
     double launch(const PackedWeightCL& w, cl_mem bx, int M, cl_mem by) {
-        cl_kernel k = kernel(w.kind, w.sfmt);
+        const int mt = (M == 1) ? 1 : pk::MT, nc = (M == 1) ? m1_nc_ : 1;     // M == 1: one row, several columns per work-group
+        cl_kernel k = kernel(w.kind, w.sfmt, mt, nc);
         int Mi = M, Ki = w.K, Ni = w.N, Gi = w.G, rb = (int)w.rb, nb = (int)w.nb;
         NF_CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem), &w.codes)); NF_CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_mem), &w.scales));
         NF_CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_mem), &bx));      NF_CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_mem), &by));
         NF_CL_CHECK(clSetKernelArg(k, 4, 4, &Mi)); NF_CL_CHECK(clSetKernelArg(k, 5, 4, &Ki)); NF_CL_CHECK(clSetKernelArg(k, 6, 4, &Ni));
         NF_CL_CHECK(clSetKernelArg(k, 7, 4, &Gi)); NF_CL_CHECK(clSetKernelArg(k, 8, 4, &rb));  NF_CL_CHECK(clSetKernelArg(k, 9, 4, &nb));
-        size_t gs[2] = {(size_t)w.N * (size_t)ls_, (size_t)((M + pk::MT - 1) / pk::MT)}, ls[2] = {(size_t)ls_, 1}; cl_event ev;
+        size_t gs[2] = {(size_t)((w.N + nc - 1) / nc) * (size_t)ls_, (size_t)((M + mt - 1) / mt)}, ls[2] = {(size_t)ls_, 1}; cl_event ev;
         NF_CL_CHECK(clEnqueueNDRangeKernel(q, k, 2, nullptr, gs, ls, 0, nullptr, &ev)); NF_CL_CHECK(clWaitForEvents(1, &ev));
         cl_ulong t0, t1; clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, 8, &t0, nullptr); clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, 8, &t1, nullptr);
         clReleaseEvent(ev); return (double)(t1 - t0) * 1e-6;
@@ -230,18 +247,18 @@ public:
                       std::strstr(ext, "cl_khr_fp16") ? "yes" : "no", std::strstr(ext, "cl_khr_subgroups") || std::strstr(ext, "cl_intel_subgroups") ? "yes" : "no");
         return buf;
     }
-    std::string kernel_info(int kind, int sfmt) {   // register / local-memory use as reported by the driver
-        cl_kernel k = kernel(kind, sfmt); size_t wg = 0; cl_ulong lm = 0, pm = 0; char b[256];
+    std::string kernel_info(int kind, int sfmt, int mt = pk::MT, int nc = 1) {   // register / local-memory use as reported by the driver
+        cl_kernel k = kernel(kind, sfmt, mt, nc); size_t wg = 0; cl_ulong lm = 0, pm = 0; char b[256];
         clGetKernelWorkGroupInfo(k, dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof wg, &wg, nullptr); clGetKernelWorkGroupInfo(k, dev, CL_KERNEL_LOCAL_MEM_SIZE, sizeof lm, &lm, nullptr);
         clGetKernelWorkGroupInfo(k, dev, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof pm, &pm, nullptr);
         std::snprintf(b, sizeof b, "kernel max_wg=%zu local=%llu B private=%llu B", wg, (unsigned long long)lm, (unsigned long long)pm); return b;
     }
 private:
-    std::map<int, std::pair<cl_kernel, cl_program>> kernels_;
-    cl_kernel kernel(int kind, int sfmt) {
-        const int key = (kind * 2 + sfmt) + 16 * ls_; auto it = kernels_.find(key); if (it != kernels_.end()) return it->second.first;
+    std::map<long long, std::pair<cl_kernel, cl_program>> kernels_;
+    cl_kernel kernel(int kind, int sfmt, int mt = pk::MT, int nc = 1) {
+        const long long key = (long long)(kind * 2 + sfmt) | ((long long)ls_ << 8) | ((long long)mt << 24) | ((long long)nc << 32); auto it = kernels_.find(key); if (it != kernels_.end()) return it->second.first;
         std::string nf4; { char b[64]; const float* t = quant::nf4_table(); for (int i = 0; i < 16; ++i) { std::snprintf(b, sizeof b, "%.9ef%s", t[i], i < 15 ? "," : ""); nf4 += b; } }
-        std::string opts = "-cl-std=CL1.2 -DKIND=" + std::to_string(kind) + " -DSFMT=" + std::to_string(sfmt) + " -DMT=" + std::to_string(pk::MT) + " -DLS=" + std::to_string(ls_) + " -DNF4_TABLE=" + nf4;
+        std::string opts = "-cl-std=CL1.2 -DKIND=" + std::to_string(kind) + " -DSFMT=" + std::to_string(sfmt) + " -DMT=" + std::to_string(mt) + " -DNC=" + std::to_string(nc) + " -DLS=" + std::to_string(ls_) + " -DNF4_TABLE=" + nf4;
         const char* src = kPackedCl; cl_int e; cl_program p = clCreateProgramWithSource(ctx, 1, &src, nullptr, &e); NF_CL_CHECK(e);
         e = clBuildProgram(p, 1, &dev, opts.c_str(), nullptr, nullptr);
         if (e != CL_SUCCESS) { size_t n = 0; clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &n); std::string log(n, 0); clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, n, &log[0], nullptr); throw std::runtime_error("OpenCL build failed:\n" + log); }

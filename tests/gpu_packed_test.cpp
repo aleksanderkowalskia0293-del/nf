@@ -126,11 +126,18 @@ static void bench_opencl(backend::OpenCLPackedGemm& g) {
         cl_mem bx = clCreateBuffer(g.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, X.size() * 4, X.data(), &e), by = clCreateBuffer(g.ctx, CL_MEM_WRITE_ONLY, (size_t)M * N * 4, nullptr, &e),
                bw = clCreateBuffer(g.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, Wf.size() * 4, Wf.data(), &e);
         double best = 1e30; int bestls = 0; double med[3]; int idx = 0;
+        g.set_m1_nc(1);                                          // baseline sweep: one column per work-group
         for (int ls : {16, 32, 64}) {
             g.set_ls(ls); std::vector<double> tp; for (int rep = 0; rep < 21; ++rep) tp.push_back(g.launch(pw, bx, M, by));
             std::sort(tp.begin(), tp.end()); med[idx++] = tp[10]; if (tp[10] < best) { best = tp[10]; bestls = ls; }
         }
-        g.set_ls(64);
+        // M == 1: several columns per work-group share the activation load
+        double b2 = 1e30; int bl2 = 0, bn2 = 0;
+        if (M == 1) for (int nc : {2, 4, 8}) for (int ls : {16, 32, 64}) {
+            g.set_ls(ls); g.set_m1_nc(nc); std::vector<double> tp; for (int rep = 0; rep < 21; ++rep) tp.push_back(g.launch(pw, bx, M, by));
+            std::sort(tp.begin(), tp.end()); if (tp[10] < b2) { b2 = tp[10]; bl2 = ls; bn2 = nc; }
+        }
+        g.set_ls(64); g.set_m1_nc(4);
         std::vector<double> tf;
         for (int rep = 0; rep < 21; ++rep) {
             int Mi = M, Ki = K, Ni = N; clSetKernelArg(kf, 0, sizeof bw, &bw); clSetKernelArg(kf, 1, sizeof bx, &bx); clSetKernelArg(kf, 2, sizeof by, &by); clSetKernelArg(kf, 3, 4, &Mi); clSetKernelArg(kf, 4, 4, &Ki); clSetKernelArg(kf, 5, 4, &Ni);
@@ -138,7 +145,9 @@ static void bench_opencl(backend::OpenCLPackedGemm& g) {
             cl_ulong t0, t1; clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, 8, &t0, nullptr); clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, 8, &t1, nullptr); clReleaseEvent(ev); tf.push_back((t1 - t0) * 1e-6);
         }
         std::sort(tf.begin(), tf.end());
-        std::printf("  %-9s %3d | %9.3f %6.3f %6.3f | LS=%-3d| %7.3f  %6.2fx        | %7.1f vs %7.1f\n", dtype_name(dt), M, med[0], med[1], med[2], bestls, tf[10], tf[10] / best, pw.bytes / 1048576.0, Wf.size() * 4 / 1048576.0);
+        std::printf("  %-9s %3d | %9.3f %6.3f %6.3f | LS=%-3d| %7.3f  %6.2fx        | %7.1f vs %7.1f", dtype_name(dt), M, med[0], med[1], med[2], bestls, tf[10], tf[10] / best, pw.bytes / 1048576.0, Wf.size() * 4 / 1048576.0);
+        if (M == 1) std::printf("   | NC sweep best: NC=%d LS=%d -> %.3f ms (%.2fx vs f32)", bn2, bl2, b2, tf[10] / b2);
+        std::printf("\n");
         g.release(pw); clReleaseMemObject(bx); clReleaseMemObject(by); clReleaseMemObject(bw);
     }
 }
