@@ -114,12 +114,13 @@ public:
         static const int max_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MAX_M"); int v = e ? std::atoi(e) : 16; return v < 1 ? 16 : v; }();
         if (!enabled || !available_ || !W.is_quant() || x.ndim() != 2 || W.ndim() != 2 || C.ndim() != 2) return false;
         const int M = x.dim(0), K = x.dim(1), N = W.dim(0);
-        if (M > max_m || W.dim(1) != K || C.dim(0) != M || C.dim(1) != N || !x.data_ptr() || !C.data_ptr()) return false;
+        static const int min_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MIN_M"); int v = e ? std::atoi(e) : 1; return v < 1 ? 1 : v; }();   // 2 = leave M == 1 to the (faster) f32 GEMV
+        if (M < min_m || M > max_m || W.dim(1) != K || C.dim(0) != M || C.dim(1) != N || !x.data_ptr() || !C.data_ptr()) return false;
         try {
             std::lock_guard<std::mutex> lk(packed_mtx_);
             if (!packed_) packed_.reset(new OpenCLPackedGemm(kernel_manager_.context(), kernel_manager_.queue(), kernel_manager_.device()));
             { static const int ls = [] { const char* e = std::getenv("NF_GPU_PACKED_LS"); int v = e ? std::atoi(e) : 64; return (v == 16 || v == 32 || v == 64 || v == 128) ? v : 64; }(); packed_->set_ls(ls); }
-            { static const int nc = [] { const char* e = std::getenv("NF_GPU_PACKED_NC"); int v = e ? std::atoi(e) : 4; return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 4; }(); packed_->set_m1_nc(nc); }
+            { static const int nc = [] { const char* e = std::getenv("NF_GPU_PACKED_NC"); int v = e ? std::atoi(e) : 0; return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 0; }(); packed_->set_m1_nc(nc); }
             auto it = packed_cache_.find(W.qcodes);
             const bool hit = it != packed_cache_.end() && it->second.scales == W.qscales && it->second.w.N == N && it->second.w.K == K &&
                              (!it->second.has_owner || !it->second.owner.expired());

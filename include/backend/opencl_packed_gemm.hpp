@@ -165,7 +165,8 @@ public:
     bool owns_{true};
     int ls_{64};                       // lanes per work-group used by kernels built after set_ls()
     void set_ls(int v) { ls_ = v; }
-    int m1_nc_{4};                     // output columns per work-group for M == 1 (activation load shared across them)
+    int m1_nc_{0};                     // output columns per work-group for M == 1 (activation load shared across them); 0 = auto:
+                                       // 4 for int4 (measured win on Intel HD 4000), 1 otherwise (fp8/fp4/nf4 lose to register pressure at NC=4)
     void set_m1_nc(int v) { m1_nc_ = v; }
     // Borrow an existing context/queue/device (used by OpenCLBackend); nothing is released on destruction except kernels.
     OpenCLPackedGemm(cl_context c, cl_command_queue queue, cl_device_id d) : dev(d), ctx(c), q(queue), owns_(false) {
@@ -226,7 +227,7 @@ public:
     }
     // Kernel only, device buffers already resident (for benchmarking).
     double launch(const PackedWeightCL& w, cl_mem bx, int M, cl_mem by) {
-        const int mt = (M == 1) ? 1 : pk::MT, nc = (M == 1) ? m1_nc_ : 1;     // M == 1: one row, several columns per work-group
+        const int mt = (M == 1) ? 1 : pk::MT, nc = (M == 1) ? (m1_nc_ > 0 ? m1_nc_ : (w.kind == pk::K_INT4 ? 4 : 1)) : 1;     // M == 1: one row, several columns per work-group
         cl_kernel k = kernel(w.kind, w.sfmt, mt, nc);
         int Mi = M, Ki = w.K, Ni = w.N, Gi = w.G, rb = (int)w.rb, nb = (int)w.nb;
         NF_CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem), &w.codes)); NF_CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_mem), &w.scales));

@@ -137,7 +137,7 @@ static void bench_opencl(backend::OpenCLPackedGemm& g) {
             g.set_ls(ls); g.set_m1_nc(nc); std::vector<double> tp; for (int rep = 0; rep < 21; ++rep) tp.push_back(g.launch(pw, bx, M, by));
             std::sort(tp.begin(), tp.end()); if (tp[10] < b2) { b2 = tp[10]; bl2 = ls; bn2 = nc; }
         }
-        g.set_ls(64); g.set_m1_nc(4);
+        g.set_ls(64); g.set_m1_nc(0);
         std::vector<double> tf;
         for (int rep = 0; rep < 21; ++rep) {
             int Mi = M, Ki = K, Ni = N; clSetKernelArg(kf, 0, sizeof bw, &bw); clSetKernelArg(kf, 1, sizeof bx, &bx); clSetKernelArg(kf, 2, sizeof by, &by); clSetKernelArg(kf, 3, 4, &Mi); clSetKernelArg(kf, 4, 4, &Ki); clSetKernelArg(kf, 5, 4, &Ni);
