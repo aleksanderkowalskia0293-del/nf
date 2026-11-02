@@ -95,7 +95,13 @@ inline Tensor linear(Tensor const& x, Tensor const& W) {
     Tensor C = Tensor::uninit(Shape{x.dim(0), W.dim(0)});
     if (gpu_active()) {
         // Quantised weights: backends that can decode packed weights on the device (NF_GPU_PACKED=1, small M) skip the f32 copy.
-        if (W.is_quant() && nf::backend::active_backend().gemm_quant_weight(x, W, C)) return C;
+        if (W.is_quant()) {
+            auto& be = nf::backend::active_backend();
+            if (be.gemm_quant_weight(x, W, C)) return C;
+            // Full packed mode: this backend promises to handle every batch size, so never build the persistent f32 copy.
+            // (Reached only for shapes it declined, e.g. a device error; the CPU path keeps results correct without the copy.)
+            if (be.packed_weights_complete()) { ops::gemm_quant_t(x, W, C); return C; }
+        }
         Tensor const& Wf = (W.is_half() || W.is_quant()) ? detail::gpu_f32_weight(W) : W;
         nf::backend::active_backend().gemm_weight(x, Wf, C);
     } else if (W.is_quant()) {

@@ -70,6 +70,9 @@ struct IBackend {
     // Optional: C[M,N] = x[M,K] * W[N,K]^T with W a QUANTISED weight kept packed on the device (no f32 copy). Returns false
     // when this backend/shape/config does not handle it, and the caller falls back to the f32 path. Default: not handled.
     virtual bool gemm_quant_weight(Tensor const& /*x*/, Tensor const& /*W*/, Tensor& /*C*/) const { return false; }
+    // True when gemm_quant_weight handles EVERY batch size for quantised weights on this backend (full packed mode, NF_GPU_WEIGHTS=packed).
+    // compute::linear then never materialises the persistent f32 copy of quantised weights (`gpu_f32_weight`).
+    virtual bool packed_weights_complete() const { return false; }
 
     virtual void layer_norm(Tensor const& x, Tensor const& w, Tensor const& b,
                             Tensor& out, float eps) const = 0;

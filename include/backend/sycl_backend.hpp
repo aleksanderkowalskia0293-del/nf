@@ -166,7 +166,8 @@ public:
             << "\n  softmax_inplace : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
             << "\n  gelu_inplace    : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
             << "\n  add_inplace     : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
-            << "\n  packed quant gemm: " << (std::getenv("NF_GPU_PACKED") && std::string(std::getenv("NF_GPU_PACKED")) == "1" ? "ENABLED" : "off (set NF_GPU_PACKED=1)")
+            << "\n  packed quant gemm: " << (packed_weights_complete() ? "FULL (no f32 weight copy; NF_GPU_WEIGHTS=packed)"
+                                                  : (std::getenv("NF_GPU_PACKED") && std::string(std::getenv("NF_GPU_PACKED")) == "1" ? "ENABLED" : "off (set NF_GPU_PACKED=1 or NF_GPU_WEIGHTS=packed)"))
             << " (" << packed_calls_.load() << " packed launches, " << packed_fail_.load() << " fallbacks)"
             << "\n  attention (fused): " << (queue_ ? (dev_upper + " (fused flash_attention kernel: QK^T + online softmax + weighted-V in one launch)") : "CPU (fallback — no active queue)");
         return oss.str();
@@ -539,18 +540,27 @@ public:
         return ops::sdp_attention(Q, K, V, causal);
     }
 
-    // Packed-decode path for quantised weights (decode / small batch). Opt-in: NF_GPU_PACKED=1, M <= NF_GPU_PACKED_MAX_M (default 16).
-    // Weights are uploaded ONCE as codes+scales (no f32 copy); anything else returns false -> the unchanged f32 path.
+    // Packed weights on the device (no persistent f32 copy). Two modes, both opt-in:
+    //   NF_GPU_PACKED=1        packed kernel for M <= NF_GPU_PACKED_MAX_M (default 16); larger M takes the unchanged f32 path.
+    //   NF_GPU_WEIGHTS=packed  FULL mode (USM devices): small M as above, larger M dequantises the weight into one reusable device scratch
+    //                          buffer (bit-identical to the host dequantiser) and runs the existing tiled GEMM on it. compute::linear then never
+    //                          builds `gpu_f32_weight`; device memory for weights = packed size + one f32 scratch (NF_GPU_SCRATCH_MB, default 2048).
+    // Anything not handled returns false (flag off, unsupported shape/device, any device error).
     bool gemm_quant_weight(Tensor const& x, Tensor const& W, Tensor& C) const override {
-        static const bool enabled = [] { const char* e = std::getenv("NF_GPU_PACKED"); return e && std::string(e) == "1"; }();
+        static const bool full_mode = [] { const char* e = std::getenv("NF_GPU_WEIGHTS"); return e && std::string(e) == "packed"; }();
+        static const bool small_mode = [] { const char* e = std::getenv("NF_GPU_PACKED"); return e && std::string(e) == "1"; }();
         static const int max_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MAX_M"); int v = e ? std::atoi(e) : 16; return v < 1 ? 16 : v; }();
-        if (!enabled || !queue_ || !available_ || !W.is_quant() || x.ndim() != 2 || W.ndim() != 2 || C.ndim() != 2) return false;
+        static const int min_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MIN_M"); int v = e ? std::atoi(e) : 1; return v < 1 ? 1 : v; }();
+        static const size_t scratch_cap = [] { const char* e = std::getenv("NF_GPU_SCRATCH_MB"); long v = e ? std::atol(e) : 2048; return (size_t)(v < 1 ? 2048 : v) * 1048576ull; }();
+        if (!(full_mode || small_mode) || !queue_ || !available_ || !W.is_quant() || x.ndim() != 2 || W.ndim() != 2 || C.ndim() != 2) return false;
         const int M = x.dim(0), K = x.dim(1), N = W.dim(0);
-        if (M > max_m || W.dim(1) != K || C.dim(0) != M || C.dim(1) != N || !x.data_ptr() || !C.data_ptr()) return false;
+        if (M < min_m || W.dim(1) != K || C.dim(0) != M || C.dim(1) != N || !x.data_ptr() || !C.data_ptr()) return false;
         try {
             std::lock_guard<std::mutex> lk(packed_mtx_);
-            if (!packed_) { packed_.reset(new SyclPackedGemm(queue_->get_device())); packed_ok_ = packed_->kernels_compatible(); }
+            if (!packed_) { packed_.reset(new SyclPackedGemm(*queue_, /*want_usm=*/true)); packed_ok_ = packed_->kernels_compatible(); }
             if (!packed_ok_) return false;                          // no device images / unsupported device: use the f32 path
+            const bool small = M <= max_m;
+            if (!small && !(full_mode && packed_->usm())) return false;
             auto it = packed_cache_.find(W.qcodes);
             const bool hit = it != packed_cache_.end() && it->second.scales == W.qscales && it->second.w.N == N && it->second.w.K == K &&
                              (!it->second.has_owner || !it->second.owner.expired());
@@ -562,10 +572,38 @@ public:
                 e.w = packed_->upload(W.qdtype, W.qsfmt, W.qgroup, N, K, W.qcodes, W.qscales);
                 it = packed_cache_.emplace(W.qcodes, std::move(e)).first;
             }
-            packed_->run(it->second.w, x.data_ptr(), M, C.data_ptr());
+            const PackedWeightSycl& pw = it->second.w;
+            if (packed_->usm()) {
+                // activations / output live in the backend's shared-USM allocations (same staging as gemm())
+                auto* a_alloc = ensure_allocation_for(x);
+                auto* c_alloc = ensure_allocation_for(C);
+                if (!a_alloc || !c_alloc || !a_alloc->ptr || !c_alloc->ptr) return false;
+                copy_to_device(x, a_alloc);
+                auto* pA = static_cast<float*>(a_alloc->ptr);
+                auto* pC = static_cast<float*>(c_alloc->ptr);
+                if (small) {
+                    packed_->launch_ptr(pw, pA, M, pC);
+                } else {
+                    const size_t elems = (size_t)N * (size_t)K;
+                    if (elems * sizeof(float) > scratch_cap) return false;                 // weight too large for the scratch budget
+                    float* scr = packed_->scratch(elems);
+                    if (!scr) return false;
+                    packed_->dequant_to(pw, scr);
+                    auto e = submit_gemm_tiled(pA, scr, pC, M, N, K, 1.f, 0.f, false, true);
+                    pending_events_.push_back(e);
+                }
+                synchronize();
+                copy_to_host(C, c_alloc);
+            } else {
+                packed_->run(pw, x.data_ptr(), M, C.data_ptr());    // buffer mode (no USM): small M only (checked above)
+            }
             ++packed_calls_;
             return true;
-        } catch (std::exception const&) { ++packed_fail_; return false; }   // any device error -> f32 path
+        } catch (std::exception const&) { ++packed_fail_; return false; }   // any device error -> caller's fallback
+    }
+    bool packed_weights_complete() const override {
+        static const bool full_mode = [] { const char* e = std::getenv("NF_GPU_WEIGHTS"); return e && std::string(e) == "packed"; }();
+        return full_mode && queue_ && available_ && queue_->get_device().has(sycl::aspect::usm_device_allocations);
     }
 
 private:

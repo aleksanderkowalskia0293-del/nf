@@ -16,7 +16,9 @@
 
 namespace nf { namespace backend {
 
-template <int KIND, int SFMT> class nf_packed_gemm_kernel;      // explicit kernel names: host/device name mismatch is impossible and sycl::is_compatible can be queried
+template <int KIND, int SFMT> class nf_packed_gemm_kernel;
+template <int KIND, int SFMT> class nf_packed_gemm_usm_kernel;   // same algorithm on raw USM pointers
+template <int KIND, int SFMT> class nf_dequant_kernel;           // packed -> f32 scratch (large M)      // explicit kernel names: host/device name mismatch is impossible and sycl::is_compatible can be queried
 class nf_f32_gemm_kernel;
 class nf_probe_kernel;            // trivial kernel used to tell "nothing runs on this device" from "only our kernel is rejected"
 
@@ -24,6 +26,7 @@ struct PackedWeightSycl {
     std::shared_ptr<sycl::buffer<uint8_t, 1>>  codes;
     std::shared_ptr<sycl::buffer<uint16_t, 1>> scales;
     std::shared_ptr<sycl::buffer<float, 1>>    nf4;
+    uint8_t* ucodes{nullptr}; uint16_t* uscales{nullptr}; float* unf4{nullptr}; bool usm{false};   // USM device pointers when usm
     int kind{0}, sfmt{0}, N{0}, K{0}, G{0}; int64_t rb{0}, nb{0}, bytes{0};
 };
 
@@ -52,8 +55,27 @@ public:
     bool profiling{true};          // declared before q: initialised by make_queue
     sycl::queue q;
     explicit SyclPackedGemm(const sycl::device& d) : q(make_queue(d, profiling)) {}
+    // Share an existing queue (the backend's in-order queue): kernels submitted here are ordered with the backend's own work, and weights
+    // live in USM device memory when the device supports it (all discrete NVIDIA / AMD / Intel GPUs do).
+    SyclPackedGemm(const sycl::queue& shared_q, bool want_usm) : profiling(false), q(shared_q) {
+        usm_ = want_usm && q.get_device().has(sycl::aspect::usm_device_allocations);
+    }
+    SyclPackedGemm(const SyclPackedGemm&) = delete;
+    SyclPackedGemm& operator=(const SyclPackedGemm&) = delete;
+    ~SyclPackedGemm() { try { if (scratch_) { q.wait(); sycl::free(scratch_, q); } } catch (...) {} }
+    bool usm() const { return usm_; }
+    // Reusable f32 scratch for dequantising ONE weight matrix at a time (large-M path). Grows on demand; nullptr if allocation fails.
+    float* scratch(size_t elems) {
+        if (elems > scratch_elems_) {
+            q.wait(); if (scratch_) { sycl::free(scratch_, q); scratch_ = nullptr; scratch_elems_ = 0; }
+            scratch_ = sycl::malloc_device<float>(elems, q); if (scratch_) scratch_elems_ = elems;
+        }
+        return scratch_;
+    }
     SyclPackedGemm() : SyclPackedGemm(sycl::device(sycl::gpu_selector_v)) {}
     // "<platform> / <device>" -- the platform name shows which backend (Level Zero, OpenCL, CUDA ...) is in use
+    bool usm_{false};
+    float* scratch_{nullptr}; size_t scratch_elems_{0};
     static std::string describe(const sycl::device& d) {
         return d.get_platform().get_info<sycl::info::platform::name>() + " / " + d.get_info<sycl::info::device::name>();
     }
@@ -78,6 +100,18 @@ public:
         PackedWeightSycl w; w.kind = kind_of(dt); w.sfmt = sfmt; w.N = N; w.K = K; w.G = G;
         w.rb = quant::row_bytes(dt, K); w.nb = quant::blocks_per_row(K, G);
         const size_t cb = (size_t)(w.rb * N), sb = (size_t)(w.nb * N);
+        if (usm_) {                                                  // USM device memory: raw pointers, no accessors
+            w.usm = true;
+            w.ucodes = sycl::malloc_device<uint8_t>(cb, q); w.uscales = sycl::malloc_device<uint16_t>(sb, q); w.unf4 = sycl::malloc_device<float>(16, q);
+            if (!w.ucodes || !w.uscales || !w.unf4) {
+                if (w.ucodes) sycl::free(w.ucodes, q);
+                if (w.uscales) sycl::free(w.uscales, q);
+                if (w.unf4) sycl::free(w.unf4, q);
+                throw std::runtime_error("SYCL: device allocation for packed weights failed");
+            }
+            q.memcpy(w.ucodes, codes, cb); q.memcpy(w.uscales, scales, sb * 2); q.memcpy(w.unf4, quant::nf4_table(), 16 * sizeof(float)); q.wait();
+            w.bytes = (int64_t)(cb + sb * 2); return w;
+        }
         // buffers copy the host data on construction and own the device storage from then on (host pointers are not retained)
         w.codes  = std::make_shared<sycl::buffer<uint8_t, 1>>(sycl::range<1>(cb));
         w.scales = std::make_shared<sycl::buffer<uint16_t, 1>>(sycl::range<1>(sb));
@@ -88,7 +122,71 @@ public:
         q.wait();
         w.bytes = (int64_t)(cb + sb * 2); return w;
     }
-    void release(PackedWeightSycl& w) { q.wait(); w = PackedWeightSycl{}; }     // dropping the shared_ptrs frees the device buffers
+    void release(PackedWeightSycl& w) {
+        q.wait();
+        if (w.usm) { sycl::free(w.ucodes, q); sycl::free(w.uscales, q); sycl::free(w.unf4, q); }
+        w = PackedWeightSycl{};                                      // buffer mode: dropping the shared_ptrs frees the device buffers
+    }
+
+    // ---- USM entry points (used by the backend; x / y are USM pointers the device can read / write) ----
+    // y[M,N] = x[M,K] * W^T for small M; returns kernel time in ms
+    double launch_ptr(const PackedWeightSycl& w, const float* x, int M, float* y) {
+#define NF_SYCL_CASE(KD) return w.sfmt == 1 ? launch_ptr_t<KD, 1>(w, x, M, y) : launch_ptr_t<KD, 0>(w, x, M, y)
+        switch (w.kind) {
+        case pk::K_INT8: NF_SYCL_CASE(pk::K_INT8);  case pk::K_INT4: NF_SYCL_CASE(pk::K_INT4);  case pk::K_E4M3: NF_SYCL_CASE(pk::K_E4M3);
+        case pk::K_E5M2: NF_SYCL_CASE(pk::K_E5M2);  case pk::K_FP4:  NF_SYCL_CASE(pk::K_FP4);   default:         NF_SYCL_CASE(pk::K_NF4);
+        }
+#undef NF_SYCL_CASE
+    }
+    template <int KIND, int SFMT>
+    double launch_ptr_t(const PackedWeightSycl& w, const float* x, int M, float* y) {
+        const int N = w.N, K = w.K, G = w.G; const int64_t rb = w.rb, nb = w.nb;
+        const uint8_t* codes = w.ucodes; const uint16_t* scales = w.uscales; const float* nf4 = w.unf4;
+        const size_t mtiles = (size_t)((M + pk::MT - 1) / pk::MT);
+        const auto t0 = std::chrono::steady_clock::now();
+        sycl::event ev = q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> red(sycl::range<1>(pk::MT * pk::LS), h);
+            h.parallel_for<nf_packed_gemm_usm_kernel<KIND, SFMT>>(sycl::nd_range<2>(sycl::range<2>((size_t)N * pk::LS, mtiles), sycl::range<2>(pk::LS, 1)), [=](sycl::nd_item<2> it) {
+                const int n = (int)it.get_group(0), m0 = (int)it.get_group(1) * pk::MT, lane = (int)it.get_local_id(0);
+                float acc[pk::MT];
+                pk::lane_partial_t<KIND, SFMT>(codes + (int64_t)n * rb, scales + (int64_t)n * nb, nf4, x, M, m0, K, G, lane, acc);
+                const int mc = (M - m0 < pk::MT) ? (M - m0) : pk::MT;
+                for (int i = 0; i < mc; ++i) red[i * pk::LS + lane] = acc[i];
+                sycl::group_barrier(it.get_group());
+                for (int st = pk::LS / 2; st > 0; st >>= 1) {
+                    if (lane < st) for (int i = 0; i < mc; ++i) red[i * pk::LS + lane] += red[i * pk::LS + lane + st];
+                    sycl::group_barrier(it.get_group());
+                }
+                if (lane == 0) for (int i = 0; i < mc; ++i) y[(int64_t)(m0 + i) * N + n] = red[i * pk::LS];
+            });
+        });
+        ev.wait();
+        return elapsed_ms(ev, t0);
+    }
+    // out[N*K] (USM pointer) = dequantised W, bit-identical to the host dequantiser (same decode, same f32 multiply).
+    // Submitted on the shared queue; when the queue is out-of-order we wait so the caller's next kernel sees the result.
+    void dequant_to(const PackedWeightSycl& w, float* out) {
+#define NF_SYCL_CASE(KD) if (w.sfmt == 1) dequant_t<KD, 1>(w, out); else dequant_t<KD, 0>(w, out); return
+        switch (w.kind) {
+        case pk::K_INT8: NF_SYCL_CASE(pk::K_INT8);  case pk::K_INT4: NF_SYCL_CASE(pk::K_INT4);  case pk::K_E4M3: NF_SYCL_CASE(pk::K_E4M3);
+        case pk::K_E5M2: NF_SYCL_CASE(pk::K_E5M2);  case pk::K_FP4:  NF_SYCL_CASE(pk::K_FP4);   default:         NF_SYCL_CASE(pk::K_NF4);
+        }
+#undef NF_SYCL_CASE
+    }
+    template <int KIND, int SFMT>
+    void dequant_t(const PackedWeightSycl& w, float* out) {
+        const int K = w.K, G = w.G; const int64_t rb = w.rb, nb = w.nb; const size_t total = (size_t)w.N * (size_t)K;
+        const uint8_t* codes = w.ucodes; const uint16_t* scales = w.uscales; const float* nf4 = w.unf4;
+        const size_t wg = 256, gsz = ((total + wg - 1) / wg) * wg;
+        sycl::event ev = q.submit([&](sycl::handler& h) {
+            h.parallel_for<nf_dequant_kernel<KIND, SFMT>>(sycl::nd_range<1>(sycl::range<1>(gsz), sycl::range<1>(wg)), [=](sycl::nd_item<1> it) {
+                const size_t i = it.get_global_id(0); if (i >= total) return;
+                const int n = (int)(i / (size_t)K), k = (int)(i % (size_t)K);
+                out[i] = pk::decode_t<KIND>(pk::code_at_t<KIND>(codes + (int64_t)n * rb, k), nf4) * pk::scale_t<SFMT>(scales[(int64_t)n * nb + k / G]);
+            });
+        });
+        if (!q.is_in_order()) ev.wait();
+    }
 
     // Y[M,N] (host) = X[M,K] (host) * W^T; returns kernel time in ms
     double run(const PackedWeightSycl& w, const float* X, int M, float* Y) {
@@ -191,7 +289,7 @@ public:
     }
     // Does this binary contain a device image the selected device can run? (false -> e.g. an AOT-only build, or SPIR-V the runtime rejects)
     bool kernels_compatible() const {
-        try { return sycl::is_compatible<nf_packed_gemm_kernel<pk::K_INT8, 0>>(q.get_device()) && sycl::is_compatible<nf_f32_gemm_kernel>(q.get_device()); }
+        try { return sycl::is_compatible<nf_packed_gemm_kernel<pk::K_INT8, 0>>(q.get_device()) && sycl::is_compatible<nf_packed_gemm_usm_kernel<pk::K_INT8, 0>>(q.get_device()) && sycl::is_compatible<nf_dequant_kernel<pk::K_INT8, 0>>(q.get_device()) && sycl::is_compatible<nf_f32_gemm_kernel>(q.get_device()); }
         catch (const std::exception&) { return false; }
     }
     std::string caps() const {

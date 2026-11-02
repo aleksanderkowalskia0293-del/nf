@@ -17,6 +17,11 @@
 #  define NF_PK_BITCAST(T, v) nf::pk::bitcast_slow<T>(v)
 #endif
 #define NF_PK_FN inline
+#if defined(__clang__) || defined(__GNUC__)
+#  define NF_PK_MEMCPY(d, s, n) __builtin_memcpy((d), (s), (n))     // fixed-size copies compile to one (vector) load / store
+#else
+#  define NF_PK_MEMCPY(d, s, n) std::memcpy((d), (s), (n))
+#endif
 
 namespace nf { namespace pk {
 
@@ -69,6 +74,18 @@ template <int KIND> NF_PK_FN int code_at_t(const uint8_t* row, int k) {
     else return row[k];
 }
 
+// The 8 codes of one step (k % 8 == 0, k + 8 <= K) with ONE wide load: 8 bytes for 8-bit formats, 4 bytes for 4-bit formats.
+// Little-endian byte order (x86 hosts and every GPU target); 4-bit: element 2i in the low nibble, 2i+1 in the high nibble.
+template <int KIND> NF_PK_FN void load_codes8(const uint8_t* row, int k, uint8_t* c) {
+    if constexpr (KIND == K_INT4 || KIND == K_FP4 || KIND == K_NF4) {
+        uint32_t u; NF_PK_MEMCPY(&u, row + (k >> 1), 4);
+        for (int j = 0; j < 4; ++j) { c[2 * j] = (uint8_t)((u >> (8 * j)) & 15u); c[2 * j + 1] = (uint8_t)((u >> (8 * j + 4)) & 15u); }
+    } else {
+        uint64_t u; NF_PK_MEMCPY(&u, row + k, 8);
+        for (int j = 0; j < 8; ++j) c[j] = (uint8_t)(u >> (8 * j));
+    }
+}
+
 // One lane's partial sums for output column n over its strided slice of K (acc[MT] += ...).  X is [M,K] row-major.
 // k is always a multiple of VK=8, so when G % 8 == 0 all 8 elements share one scale: it is computed once per step.
 template <int KIND, int SFMT>
@@ -78,14 +95,21 @@ NF_PK_FN void lane_partial_t(const uint8_t* crow, const uint16_t* srow, const fl
     const bool g8 = (G & 7) == 0;
     for (int k = lane * VK; k < K; k += LS * VK) {
         float w[VK];
+        const bool full = g8 && (k + VK <= K);                  // full step with one scale: wide loads
         const float s0 = g8 ? scale_t<SFMT>(srow[k / G]) : 0.f;
-        for (int j = 0; j < VK; ++j) {
-            const int kj = k + j;
-            w[j] = kj < K ? decode_t<KIND>(code_at_t<KIND>(crow, kj), nf4) * (g8 ? s0 : scale_t<SFMT>(srow[kj / G])) : 0.f;
+        if (full) {
+            uint8_t cb[VK]; load_codes8<KIND>(crow, k, cb);
+            for (int j = 0; j < VK; ++j) w[j] = decode_t<KIND>(cb[j], nf4) * s0;
+        } else {
+            for (int j = 0; j < VK; ++j) {
+                const int kj = k + j;
+                w[j] = kj < K ? decode_t<KIND>(code_at_t<KIND>(crow, kj), nf4) * (g8 ? s0 : scale_t<SFMT>(srow[kj / G])) : 0.f;
+            }
         }
         for (int i = 0; i < MT; ++i) {
             const int m = m0 + i; if (m >= M) break;
-            for (int j = 0; j < VK; ++j) if (k + j < K) acc[i] += X[(int64_t)m * K + k + j] * w[j];
+            if (full) { float xv[VK]; NF_PK_MEMCPY(xv, X + (int64_t)m * K + k, sizeof(xv)); for (int j = 0; j < VK; ++j) acc[i] += xv[j] * w[j]; }
+            else for (int j = 0; j < VK; ++j) if (k + j < K) acc[i] += X[(int64_t)m * K + k + j] * w[j];
         }
     }
 }

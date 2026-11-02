@@ -71,7 +71,8 @@ int main(int argc, char** argv) {
             std::sort(t.begin(), t.end()); const double med = t[t.size() / 2];
             const bool fused = simd::qgemm_choose(dt, G, K, M) == simd::QPath::Fused;
             const char* pe = std::getenv("NF_GPU_PACKED"); const int pm = std::getenv("NF_GPU_PACKED_MAX_M") ? std::atoi(std::getenv("NF_GPU_PACKED_MAX_M")) : 16;
-            const bool gpu_packed = !gpu.empty() && pe && std::string(pe) == "1" && M <= pm;
+            const char* pw = std::getenv("NF_GPU_WEIGHTS"); const bool full_pk = pw && std::string(pw) == "packed";
+            const bool gpu_packed = !gpu.empty() && ((full_pk && (M <= pm || gpu == "sycl")) || (pe && std::string(pe) == "1" && M <= pm));
             std::printf("| %s | %d | %s | %.3f | %.3f | %.3f | %.1f | %.2f |\n", dtype_name(dt), M, !gpu.empty() ? (gpu_packed ? "gpu packed" : "gpu f32") : (fused ? "fused" : "dequant+gemm"), med, t.front(), t.back(),
                         100.0 * (t.back() - t.front()) / med, packed_bytes / (med * 1e6));
         }

@@ -169,9 +169,21 @@ if(NF_USE_OPENCL)
 endif()
 
 if(NF_USE_SYCL)
-    if(CMAKE_CXX_COMPILER MATCHES "(icx|icpx|icx-cl|dpcpp)(\\.exe)?$" OR
+    # NVIDIA / AMD GPUs: build with an intel/llvm-based compiler (icpx or clang++ -fsycl) plus the vendor plugins, and add the targets here, e.g.
+    #   -DNF_SYCL_FORCE=ON -DNF_SYCL_EXTRA_FLAGS="-fsycl-targets=spir64,nvptx64-nvidia-cuda -Xsycl-target-backend=nvptx64-nvidia-cuda --cuda-gpu-arch=sm_86"
+    #   -DNF_SYCL_EXTRA_FLAGS="-fsycl-targets=spir64,amdgcn-amd-amdhsa -Xsycl-target-backend=amdgcn-amd-amdhsa --offload-arch=gfx1030"
+    # Keep spir64 in the list: an AOT-only target list leaves other devices without a device image (the engine then refuses to start SYCL).
+    # Flag spelling depends on the compiler/plugin version -- check the vendor plugin documentation; the flags are passed through unchanged.
+    set(NF_SYCL_FORCE OFF CACHE BOOL "Treat the C++ compiler as SYCL-capable (-fsycl) even if its name is not an Intel one")
+    set(NF_SYCL_EXTRA_FLAGS "" CACHE STRING "Extra flags for SYCL compile AND link (e.g. -fsycl-targets=... for NVIDIA/AMD)")
+    if(NF_SYCL_FORCE OR CMAKE_CXX_COMPILER MATCHES "(icx|icpx|icx-cl|dpcpp)(\\.exe)?$" OR
        CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM|Intel")
         add_compile_options(-fsycl)
+        set(_nf_sycl_extra_list "")
+        if(NF_SYCL_EXTRA_FLAGS)
+            separate_arguments(_nf_sycl_extra_list NATIVE_COMMAND "${NF_SYCL_EXTRA_FLAGS}")
+            add_compile_options(${_nf_sycl_extra_list})
+        endif()
         if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
             # icx-cl: CMake expands <LINK_FLAGS> AFTER the first "/link", so add_link_options(-fsycl) would hand -fsycl to link.exe
             # instead of the driver. The driver then never runs the SYCL offload link and the executable contains NO device images
@@ -179,11 +191,11 @@ if(NF_USE_SYCL)
             # object files, i.e. go into the link rules themselves.
             foreach(_nf_rule CMAKE_CXX_LINK_EXECUTABLE CMAKE_CXX_CREATE_SHARED_LIBRARY CMAKE_CXX_CREATE_SHARED_MODULE)
                 if(DEFINED ${_nf_rule} AND NOT "${${_nf_rule}}" MATCHES "-fsycl")
-                    string(REPLACE "<OBJECTS>" "-fsycl <OBJECTS>" ${_nf_rule} "${${_nf_rule}}")
+                    string(REPLACE "<OBJECTS>" "-fsycl ${NF_SYCL_EXTRA_FLAGS} <OBJECTS>" ${_nf_rule} "${${_nf_rule}}")
                 endif()
             endforeach()
         else()
-            add_link_options(-fsycl)
+            add_link_options(-fsycl ${_nf_sycl_extra_list})
         endif()
         add_compile_definitions(_HAS_CXX23=0)
         set(_sycl_available ON)
