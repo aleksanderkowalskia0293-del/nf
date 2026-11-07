@@ -34,9 +34,9 @@
 //                           D = L1-stage distance in cache lines
 //   NF_STREAM_CFG=off       disable this kernel (fall back to the old GEMV)
 // =============================================================================
+#include "simd_gemm.hpp"
 #include <string_view>
 #include <cstdlib>
-#include "simd_gemm.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>

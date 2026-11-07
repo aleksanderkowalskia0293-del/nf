@@ -4,6 +4,8 @@
 // A flat, float32, row-major N-dimensional tensor with lightweight view semantics.
 // No heap allocation on copy of a *view*; ownership lives in TensorStorage.
 // =============================================================================
+#include "f16c.hpp"
+#include "quant.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cassert>
@@ -15,8 +17,6 @@
 #include <initializer_list>
 #include <algorithm>
 #include <numeric>
-#include "f16c.hpp"
-#include "quant.hpp"
 
 namespace nf {
 

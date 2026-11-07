@@ -11,7 +11,7 @@
 #include "sandbox.hpp"
 #include "agent_config.hpp"
 #include "tool_protocol.hpp"
-#include "../api/nanoforge.h"
+#include "nanoforge.h"
 #include <string>
 #include <vector>
 #include <functional>

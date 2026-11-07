@@ -192,7 +192,90 @@
       "variables": [
         {
           "name": "CMAKE_C_COMPILER",
-          "value": "C:/PROGRA~2/Intel/oneAPI/compiler/2026.0/bin/icx.exe",
+          "value": "C:/PROGRA~2/Intel/oneAPI/compiler/2026.0/bin/icx-cl.exe",
+          "type": "FILEPATH"
+        },
+        {
+          "name": "CMAKE_CXX_COMPILER",
+          "value": "C:/PROGRA~2/Intel/oneAPI/compiler/2026.0/bin/icx-cl.exe",
+          "type": "STRING"
+        },
+        {
+          "name": "IntelSYCL_DIR",
+          "value": "C:/PROGRA~2/Intel/oneAPI/compiler/2026.0/lib/cmake/IntelSYCL",
+          "type": "PATH"
+        },
+        {
+          "name": "NF_USE_SYCL",
+          "value": "True",
+          "type": "BOOL"
+        },
+        {
+          "name": "CMAKE_MAKE_PROGRAM",
+          "value": "C:/Program Files/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe",
+          "type": "FILEPATH"
+        },
+        {
+          "name": "CMAKE_EXE_LINKER_FLAGS",
+          "value": "/link /LIBPATH:\"C:/PROGRA~2/Intel/oneAPI/compiler/2026.0/lib\"",
+          "type": "STRING"
+        },
+        {
+          "name": "CMAKE_SHARED_LINKER_FLAGS",
+          "value": "/link /LIBPATH:\"C:/PROGRA~2/Intel/oneAPI/compiler/2026.0/lib\"",
+          "type": "STRING"
+        },
+        {
+          "name": "NF_USE_OPENCL",
+          "value": "True",
+          "type": "BOOL"
+        },
+        {
+          "name": "NF_BUILD_TESTS",
+          "value": "True",
+          "type": "BOOL"
+        },
+        {
+          "name": "NF_AGENT_USE_HYPERV",
+          "value": "True",
+          "type": "BOOL"
+        },
+        {
+          "name": "OpenCL_LIBRARY",
+          "value": "C:/Program Files (x86)/Intel/oneAPI/compiler/2026.0/lib/OpenCL.lib",
+          "type": "FILEPATH"
+        },
+        {
+          "name": "OpenCL_INCLUDE_DIR",
+          "value": "C:/Program Files (x86)/Intel/oneAPI/compiler/2026.0/include",
+          "type": "PATH"
+        },
+        {
+          "name": "NF_TARGET_ARCH",
+          "value": "AUTO",
+          "type": "STRING"
+        },
+        {
+          "name": "NF_USE_AVX2",
+          "value": "False",
+          "type": "BOOL"
+        }
+      ]
+    },
+    {
+      "name": "x64-Debug-ALL",
+      "generator": "Ninja",
+      "configurationType": "Debug",
+      "buildRoot": "${projectDir}\\out\\build\\${name}",
+      "installRoot": "${projectDir}\\out\\install\\${name}",
+      "cmakeCommandArgs": "",
+      "buildCommandArgs": "",
+      "ctestCommandArgs": "",
+      "inheritEnvironments": [ "clang_cl_x64_x64" ],
+      "variables": [
+        {
+          "name": "CMAKE_C_COMPILER",
+          "value": "C:/PROGRA~2/Intel/oneAPI/compiler/2026.0/bin/icx-cl.exe",
           "type": "FILEPATH"
         },
         {

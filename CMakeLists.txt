@@ -103,27 +103,49 @@ if(MSVC)
 
     add_compile_options($<$<CONFIG:Release>:/O2>)
     
-    if(MSVC)
-        string(REPLACE "/Ob2" "/Ob3" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
-        string(REPLACE "/Ob2" "/Ob3" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
-    endif()
+    string(REPLACE "/Ob2" "/Ob3" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+    string(REPLACE "/Ob2" "/Ob3" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
 
     add_compile_options($<$<CONFIG:Release>:/Ob3>)      # aggressive inlining
-    add_compile_options($<$<CONFIG:Release>:/GL>)       # whole-program optimisation
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM|Clang")
+        add_compile_options($<$<CONFIG:Release>:/GL>)
+    endif()
     add_link_options($<$<CONFIG:Release>:/LTCG>)        # link-time code generation
     add_compile_options($<$<CONFIG:Release>:/DNDEBUG>)  # disable asserts
     # add_compile_options($<$<CONFIG:Release>:/Gy /Gw /Oi /Ot /Zc:inline>) 
     # add_link_options($<$<CONFIG:Release>:/OPT:REF /OPT:ICF>) 
     # add_compile_definitions($<$<CONFIG:Release>:NDEBUG>)
-
+    if(CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM")
+        add_compile_options(
+            $<$<CONFIG:Debug>:/sdl>
+        )
+    else()
+        add_compile_options(
+            $<$<CONFIG:Debug>:/sdl>
+            $<$<CONFIG:Debug>:/analyze:quiet>
+            $<$<CONFIG:Debug>:/fsanitize=address>
+        )
+        add_link_options($<$<CONFIG:Debug>:/fsanitize=address>)
+    endif()
 else()
     # GCC/Clang
     add_compile_options(
-        -Wall -Wextra -O3
-        -funroll-loops
-        -ffunction-sections
-        -fdata-sections
+        -Wall
+        -Wextra
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:Release>:-funroll-loops>
+        $<$<CONFIG:Release>:-ffunction-sections>
+        $<$<CONFIG:Release>:-fdata-sections>
+        
+        $<$<CONFIG:Debug>:-Wshadow>
+        $<$<CONFIG:Debug>:-Wconversion>
+        $<$<CONFIG:Debug>:-Wsign-conversion>
+        $<$<CONFIG:Debug>:-Wformat=2>
+        $<$<CONFIG:Debug>:-Wnull-dereference>
+        $<$<CONFIG:Debug>:-fno-omit-frame-pointer>
+        $<$<CONFIG:Debug>:-fsanitize=address>
     )
+    add_link_options($<$<CONFIG:Debug>:-fsanitize=address>)
     if(NOT NF_USE_ONEMKL)
         if(NF_TARGET_ARCH STREQUAL "AVX2")
             add_compile_options(-mavx2 -mfma)
@@ -158,7 +180,11 @@ else()
     # second (spin-waiting) thread runtime next to the built-in pool.
 endif()
 
+set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
 
+if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM|Clang")
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "" FORCE)
+endif()
 
 # =============================================================================
 # Optional backends
@@ -375,6 +401,9 @@ add_library(nanoforge_agent STATIC
 )
 target_include_directories(nanoforge_agent PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/model
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/backend
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/api
     ${CMAKE_CURRENT_SOURCE_DIR}/include/agent
 )
 target_link_libraries(nanoforge_agent PRIVATE Threads::Threads)

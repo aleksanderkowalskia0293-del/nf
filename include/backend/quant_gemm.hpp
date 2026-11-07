@@ -38,11 +38,11 @@
 // to the portable dequant path. Tail elements (K % 32) are handled in scalar code.
 // NF_QK_ISA=avx1 forces the AVX1 kernels on an AVX2 machine (testing / benchmarking).
 // =============================================================================
-#include <stdexcept>
-#include <string>
 #include "simd_gemm.hpp"
 #include "stream_gemv.hpp"      // cpu_has_f16c()
 #include "quant.hpp"
+#include <stdexcept>
+#include <string>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>

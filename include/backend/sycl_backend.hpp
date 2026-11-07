@@ -24,9 +24,9 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
 #include <atomic>
 #include <mutex>
+
 #if defined(NF_USE_SYCL)
 #  include <sycl/sycl.hpp>
 #  include "sycl_packed_gemm.hpp"

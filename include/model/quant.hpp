@@ -40,13 +40,13 @@
 //   Zero: any input that rounds to zero -> +0 code; exact -0.0 input -> -0 code where one exists.
 //   Out-of-range values clamp to the largest finite code.  `legacy=true` / NFW v4 writer = pre-D1 behaviour.
 // =============================================================================
+#include "f16c.hpp"
 #include <cstdint>
 #include <cstddef>
 #include <cmath>
 #include <cstring>
 #include <algorithm>
 #include <utility>
-#include "f16c.hpp"
 
 namespace nf {
 

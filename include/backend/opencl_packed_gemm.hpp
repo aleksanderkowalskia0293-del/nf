@@ -3,6 +3,8 @@
 // (coalesced reads of the weight row), local-memory tree reduction.  Meant for M <= ~16 (decode / small batch); larger M
 // should keep using the dequantise path.  Standalone (raw OpenCL C API); build with -lOpenCL.
 #pragma once
+#include "quant.hpp"
+#include "gpu_packed_decode.hpp"
 #include <CL/cl.h>
 #include <cstdint>
 #include <cstdio>
@@ -11,10 +13,9 @@
 #include <string>
 #include <vector>
 #include <map>
-#include "quant.hpp"
-#include "gpu_packed_decode.hpp"
 
-namespace nf { namespace backend {
+namespace nf { 
+namespace backend {
 
 inline const char* kPackedCl = R"CLC(
 #ifndef MT
@@ -266,4 +267,6 @@ private:
         cl_kernel k = clCreateKernel(p, "qgemm", &e); NF_CL_CHECK(e); kernels_[key] = {k, p}; return k;
     }
 };
-}} // namespace nf::backend
+
+} // namespace backend
+} // namespace nf

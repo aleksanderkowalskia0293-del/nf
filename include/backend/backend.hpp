@@ -6,9 +6,6 @@
 // GPU backends provide the same interface over OpenCL/SYCL.
 // =============================================================================
 #include "ibackend.hpp"
-#if defined(NF_USE_OPENCL)
-#  include "opencl_packed_gemm.hpp"
-#endif
 #include <sstream>
 #include <unordered_map>
 #include <memory>
@@ -30,6 +27,9 @@
 // library implementations don't tolerate. See ibackend.hpp's header comment.
 #if defined(NF_USE_OPENCL)
 #  include "opencl_kernel_manager.hpp"
+#endif
+#if defined(NF_USE_OPENCL)
+#  include "opencl_packed_gemm.hpp"
 #endif
 
 #if defined(NF_USE_SYCL)

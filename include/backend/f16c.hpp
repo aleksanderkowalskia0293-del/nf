@@ -18,15 +18,29 @@
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #  define NF_F16C_X86 1
 #  include <immintrin.h>
+#  if defined(_WIN32) || defined(_MSC_VER)
+#    include <intrin.h>
+#  else
+#    include <cpuid.h>
+inline void __cpuid (int cpuInfo[4], int function_id) {
+    __get_cpuid (
+        static_cast<unsigned int>(function_id),
+        reinterpret_cast<unsigned int*>(&cpuInfo[0]),
+        reinterpret_cast<unsigned int*>(&cpuInfo[1]),
+        reinterpret_cast<unsigned int*>(&cpuInfo[2]),
+        reinterpret_cast<unsigned int*>(&cpuInfo[3])
+    );
+}
+#  endif
 #else
 #  define NF_F16C_X86 0
 #endif
-
 #if defined(__GNUC__) || defined(__clang__)
 #  define NF_F16C_TARGET __attribute__((target("avx,f16c")))
 #else
 #  define NF_F16C_TARGET
 #endif
+
 
 namespace nf {
 namespace simd {

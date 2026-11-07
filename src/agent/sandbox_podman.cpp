@@ -2,7 +2,7 @@
 // NanoForge — Podman Sandbox implementation  (sandbox_podman.cpp)
 // Linux-only (compiled when NF_AGENT_USE_PODMAN is defined).
 // =============================================================================
-#include "../../include/agent/sandbox_podman.hpp"
+#include "sandbox_podman.hpp"
 #include <sstream>
 #include <fstream>
 #include <random>

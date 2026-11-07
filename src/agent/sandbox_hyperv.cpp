@@ -7,8 +7,8 @@
 // hand; the full sequence wired up here has not been run start-to-finish
 // yet, and Copy-VMFile specifically has not been tried by hand at all).
 // =============================================================================
-#include "../../include/agent/sandbox_hyperv.hpp"
-#include "../../include/agent/tiny_json.hpp"
+#include "sandbox_hyperv.hpp"
+#include "tiny_json.hpp"
 #include <sstream>
 #include <fstream>
 #include <random>

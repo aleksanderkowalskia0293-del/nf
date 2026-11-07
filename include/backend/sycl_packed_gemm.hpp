@@ -3,6 +3,8 @@
 // Uses sycl::buffer (not USM) so it also runs on devices without USM support (e.g. the Intel OpenCL CPU runtime).
 // NOT compiled in the authoring sandbox (no SYCL compiler): validate with `gpu_packed_test sycl` on a SYCL device.
 #pragma once
+#include "quant.hpp"
+#include "gpu_packed_decode.hpp"
 #include <sycl/sycl.hpp>
 #include <chrono>
 #include <cstdio>
@@ -11,10 +13,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include "quant.hpp"
-#include "gpu_packed_decode.hpp"
 
-namespace nf { namespace backend {
+namespace nf { 
+namespace backend {
 
 template <int KIND, int SFMT> class nf_packed_gemm_kernel;
 template <int KIND, int SFMT> class nf_packed_gemm_usm_kernel;   // same algorithm on raw USM pointers
@@ -300,4 +301,6 @@ public:
                " subgroup_sizes=" + [&] { std::string s; for (auto v : d.get_info<sycl::info::device::sub_group_sizes>()) s += std::to_string(v) + " "; return s; }();
     }
 };
-}} // namespace nf::backend
+
+} // namespace backend
+} // namespace nf
