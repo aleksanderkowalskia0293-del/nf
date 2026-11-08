@@ -241,6 +241,30 @@ static void test_odd_groups() {            // D5: bounds-checked (build with -fs
     CHECK(!simd::qk_supported(NFW_DTYPE_INT8, 12, 64));          // G % 8 != 0 still uses the portable path
 }
 
+// XML Phase 1: scalar / SIMD agreement for K = 1..40 (K=1000 is covered by the D3 sweep). Exact-size buffers for ASan.
+static void test_k_sweep() {
+    int combos = 0;
+    for (uint8_t dt : kQ) for (uint8_t sf : {SFMT_F16, SFMT_POW2}) for (int G : {32, 16}) for (int K = 1; K <= 40; ++K) for (int M : {1, 3}) {
+        QW q = make_qw(dt, sf, 7, K, G, 900 + K); auto A = rand_a(M, K, 5 + K);
+        std::vector<double> ref, mag; ref_gemm(q, A, M, ref, mag);
+        for (int isa : {0, 1}) {
+            if (!fused_ok()) break;
+            std::vector<float> C; CHECK(run_fused(q, A, M, isa, C));
+            for (size_t i = 0; i < C.size(); ++i) {
+                const double err = std::fabs(C[i] - ref[i]) / std::max(mag[i], 1e-30);
+                CHECKM(err < 5e-6, "%s sf=%d G=%d K=%d M=%d isa=%d err=%.3g", dtype_name(dt), sf, G, K, M, isa, err);
+            }
+        }
+        std::vector<float> a(7 * (size_t)K), b(7 * (size_t)K);
+        quant::dequant_rows(dt, q.codes.data(), q.sc.data(), K, G, 0, 7, a.data(), sf);
+        simd::dequant_rows_fast(dt, q.codes.data(), q.sc.data(), K, G, 0, 7, b.data(), sf);
+        bool same = true; for (size_t i = 0; i < a.size(); ++i) same &= bits(a[i]) == bits(b[i]);
+        CHECKM(same, "dequant_rows_fast != scalar for %s sf=%d G=%d K=%d", dtype_name(dt), sf, G, K);
+        ++combos;
+    }
+    std::printf("  K=1..40: %d (dtype,sfmt,G,K,M) combinations checked\n", combos);
+}
+
 static long ulp_gap(float a, float b) { int32_t x = (int32_t)bits(a), y = (int32_t)bits(b); if (x < 0) x = INT32_MIN - x; if (y < 0) y = INT32_MIN - y; return std::labs((long)x - y); }
 static void test_path_tolerances() {       // D3
     const int Ks[] = {1, 31, 32, 33, 1000, 4096}, Ms[] = {1, 2, 8, 9, 64};
@@ -402,6 +426,7 @@ int real_main(int argc, char** argv) {
     std::printf("[D2] scale range\n");               test_scale_range();
     std::printf("[D4] special codes\n");             test_special_codes();
     std::printf("[D5] odd groups / small K\n");      test_odd_groups();
+    std::printf("[K1-40] scalar/SIMD agreement sweep\n");      test_k_sweep();
     std::printf("[D3] path tolerances\n");           test_path_tolerances();
     std::printf("[D6] software f16\n");              test_f16_software(exh);
     std::printf("[P3] dispatch config\n");           test_dispatch_config();
