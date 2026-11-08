@@ -1,6 +1,6 @@
 # Everything that can be validated on the i3 laptop (AVX1, HD 4000 OpenCL 1.2, Intel OpenCL 3.0 CPU runtime).
 #   powershell -ExecutionPolicy Bypass -File scripts\run_i3_validation.ps1 [-Model C:\...\model.nfw] [-Tok C:\...\x.nft]
-#                                  [-BaselineDir C:\path\to\ORIGINAL\nanoforge] [-Quick] [-Asan]
+#                                  [-BaselineDir C:\path\to\ORIGINAL\nanoforge] [-Sde C:\path\to\sde\sde.exe] [-Quick] [-Asan]
 # Run it from C:\Engines\nanoforge in a shell where the oneAPI environment is loaded (setvars.bat) if you want the compile steps
 # (before/after benchmark, ASan). Everything else works without it. Typical run time: ~25-35 minutes (-Quick: ~8 minutes).
 param(
@@ -8,6 +8,7 @@ param(
     [string]$Model = "",
     [string]$Tok = "",
     [string]$BaselineDir = "",
+    [string]$Sde = "",
     [switch]$Quick,
     [switch]$Asan
 )
@@ -35,6 +36,27 @@ Step "06_test_quant_direct" { Run-Exe (& $ex "test_quant") }
 if (Have-PythonNumpy) {
     Step "07_python_cpp_parity" { Run-Exe "python" @("tools\converter\test_quant_parity.py", (& $ex "test_qformat"), (& $ex "test_quant")) }
 } else { Step "07_python_cpp_parity" { "python + numpy not found: install them (pip install numpy) to run the Python <-> C++ parity test"; "[exit code 2]" } }
+
+# ---- Intel SDE: run the AVX2+FMA / AVX-VNNI code paths of the Windows build in emulation (correctness only; timings are meaningless) ----
+# Standalone CPU-only binaries are compiled with icx-cl (no SYCL/OpenCL DLLs under the emulator); falls back to the CMake binaries.
+if ($Sde -and (Test-Path $Sde)) {
+    $cflags = @("/std:c++17", "/O2", "/EHsc", "/arch:AVX", "/DNOMINMAX", "/DWIN32_LEAN_AND_MEAN", "/D_CRT_SECURE_NO_WARNINGS", "/D_USE_MATH_DEFINES", "/nologo", "/Iinclude", "/Iinclude\model", "/Iinclude\backend")
+    $sq = (Resolve-Path (& $ex "test_qformat")).Path; $sk = (Resolve-Path (& $ex "test_quant")).Path
+    if (Get-Command icx-cl -ErrorAction SilentlyContinue) {
+        $oq = Join-Path $script:LogDir "sde_test_qformat.exe"; $ok = Join-Path $script:LogDir "sde_test_quant.exe"
+        Step "08_sde_prepare_standalone_binaries" {
+            Run-Exe "icx-cl" ($cflags + @("tests\test_qformat.cpp", "/Fe:$oq", "/Fo:$($script:LogDir)\sde_q1.obj"))
+            Run-Exe "icx-cl" ($cflags + @("tests\test_quant.cpp", "/Fe:$ok", "/Fo:$($script:LogDir)\sde_q2.obj"))
+        }
+        if (Test-Path $oq) { $sq = $oq }
+        if (Test-Path $ok) { $sk = $ok }
+    }
+    $sdeRuns = @(@("-hsw", $sq), @("-hsw", $sk), @("-adl", $sq), @("-adl", $sk), @("-ivb", $sq))
+    foreach ($r in $sdeRuns) {
+        $chip = $r[0]; $exe = $r[1]; $nm = [IO.Path]::GetFileNameWithoutExtension($exe)
+        Step ("08_sde{0}_{1}" -f $chip, $nm) { Run-Exe $Sde @($chip, "--", $exe) }
+    }
+} else { Step "08_sde_skipped" { "Skipped: pass -Sde <full path to sde.exe> to run the AVX2+FMA / AVX-VNNI paths in emulation."; "[exit code 2]" } }
 
 # ---- benchmarks (tables for the report) ----
 Step "10_bench_qgemm_default" { Measure-Run (& $ex "bench_qgemm") "--full" }
