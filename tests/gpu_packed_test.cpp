@@ -243,6 +243,10 @@ int main(int argc, char** argv) {
             check_gemm("sycl", run, 1e-5); check_codes("sycl", run);
             std::printf("  timing source: %s\n", g.profiling ? "device timestamps" : "HOST clock (device timestamps unavailable on this runtime; includes launch overhead)");
             if (bench) bench_sycl(g);
+            // Report and leave without running the SYCL runtime's teardown: in the 20261115 newer-hardware run this process produced NO stdout
+            // (piped, fully buffered) yet exited 0, so an unflushed result looked like a pass. Flush explicitly, then skip destructors.
+            std::printf("%s: %d outputs checked, %d failures -> %s\n", mode.c_str(), g_chk, g_bad, g_bad ? "FAIL" : "PASS");
+            std::fflush(stdout); std::fflush(stderr); std::_Exit(g_bad ? 1 : 0);
         } catch (const std::exception& e) {
             // Skip destructors: unwinding SYCL buffers/queues after a failed submit can hit R6025 (pure virtual call) inside the runtime.
             std::printf("SYCL unavailable / failed: %s -> UNVALIDATED\n", e.what()); std::fflush(stdout); std::_Exit(2);

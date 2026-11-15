@@ -7,6 +7,7 @@
 #if defined(NF_USE_OPENCL)
 
 #include "opencl_kernels.hpp"
+#include "opencl_gemm_nt.hpp"
 #include <CL/cl.h>
 #include <string>
 #include <vector>
@@ -58,6 +59,8 @@ public:
     //     — M == 1 decode GEMV, weights in model layout (W stored [N, K]);
     //       4 output rows per 64-thread work-group (see opencl_kernels.hpp).
     cl_kernel gemv_kernel();
+    // Opt-in register-blocked C = A * B^T kernel (opencl_gemm_nt.hpp); bm = 32 (small M) or 64. nullptr if the build fails.
+    cl_kernel gemm_nt_kernel(int bm);
     // Ring depth the GEMM kernel was built with (3 = triple buffered,
     // 2 = double buffered fallback). 0 until gemm_kernel() has been called.
     int gemm_buffering() const { return gemm_nbuf_; }
@@ -91,6 +94,8 @@ private:
 
     int gemm_nbuf_{0};
 
+    cl_program gemm_nt_program_[2]{nullptr, nullptr};
+    cl_kernel  gemm_nt_kernel_[2]{nullptr, nullptr};
     cl_program gemv_program_{nullptr};
     cl_kernel  gemv_kernel_{nullptr};
     cl_program softmax_program_{nullptr};
@@ -114,6 +119,7 @@ inline KernelManager::~KernelManager() {
             if (gemm_variants_[a][b].program) clReleaseProgram(gemm_variants_[a][b].program);
         }
     }
+    for (int i = 0; i < 2; ++i) { if (gemm_nt_kernel_[i]) clReleaseKernel(gemm_nt_kernel_[i]); if (gemm_nt_program_[i]) clReleaseProgram(gemm_nt_program_[i]); }
     if (gemv_kernel_) clReleaseKernel(gemv_kernel_);
     if (gemv_program_) clReleaseProgram(gemv_program_);
     if (softmax_kernel_) clReleaseKernel(softmax_kernel_);
@@ -285,6 +291,12 @@ inline cl_kernel KernelManager::gemm_kernel(bool transA, bool transB) {
         }
     }
     return nullptr;
+}
+
+inline cl_kernel KernelManager::gemm_nt_kernel(int bm) {
+    const int i = bm >= 64 ? 1 : 0;
+    const std::string opts = std::string("-DBM=") + (i ? "64" : "32") + " -DBN=64";
+    return get_or_build(gemm_nt_program_[i], gemm_nt_kernel_[i], std::string(opencl::GEMM_NT_SOURCE), "gemm_nt", opts.c_str());
 }
 
 inline cl_kernel KernelManager::gemv_kernel() {

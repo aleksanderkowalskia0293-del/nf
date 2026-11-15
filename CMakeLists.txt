@@ -502,6 +502,8 @@ if(NF_BUILD_TESTS)
     if(NF_USE_OPENCL)
         add_executable(test_opencl_backend tests/test_opencl_backend.cpp)
         list(APPEND NF_TEST_TARGETS test_opencl_backend)
+        add_executable(test_gemm_nt tests/test_gemm_nt.cpp)         # opt-in OpenCL A*B^T kernel (NF_GPU_GEMM=v2); --bench times it
+        list(APPEND NF_TEST_TARGETS test_gemm_nt)
     endif()
 
     foreach(tgt ${NF_TEST_TARGETS})
@@ -521,6 +523,7 @@ if(NF_BUILD_TESTS)
         set_tests_properties(test_opencl_backend PROPERTIES
             SKIP_RETURN_CODE 77
             LABELS "gpu;opencl")
+        set_tests_properties(test_gemm_nt PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;opencl")
     endif()
 endif()
 

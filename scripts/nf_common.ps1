@@ -25,6 +25,16 @@ function Run-Exe([string]$Exe, [string[]]$ArgList = @(), [hashtable]$EnvVars = @
     "[exit code $code]"
 }
 
+# Like Run-Exe, but a run that prints no result line (PASS/FAIL/UNVALIDATED/checked) is reported as exit code 3 (silent output is never a pass).
+function Run-ExeChecked([string]$Exe, [string[]]$ArgList = @(), [hashtable]$EnvVars = @{}) {
+    $lines = @(Run-Exe $Exe $ArgList $EnvVars)
+    $text = ($lines -join "`n")
+    if ($text -notmatch '(PASS|FAIL|UNVALIDATED|unavailable|not available|outputs checked)') {
+        $lines = @($lines | Where-Object { $_ -notmatch '^\[exit code' }) + @("NO RESULT LINE PRINTED: treating as FAIL (build without the backend, or output lost)", "[exit code 3]")
+    }
+    $lines
+}
+
 # Run a program and record its peak working set (host RAM) and wall time. Returns lines incl. "[peak working set MB: x]" and "[exit code N]".
 function Measure-Run([string]$Exe, [string]$ArgLine = "", [hashtable]$EnvVars = @{}) {
     if (-not (Test-Path $Exe)) { "NOT FOUND: $Exe"; "[exit code 127]"; return }

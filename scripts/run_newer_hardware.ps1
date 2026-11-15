@@ -19,25 +19,25 @@ $oa = @("opencl") + ($OpenclArgs -split "\s+" | Where-Object { $_ })
 Step "00_system_info" { Get-SystemInfo }
 Step "01_build" { Run-Exe "cmake" @("--build", $Build) }
 Step "02_ctest_all" { Run-Exe "ctest" @("--test-dir", $Build, "--output-on-failure", "--timeout", "900") }
-Step "03_gpu_packed_correctness_sycl" { Run-Exe (& $ex "gpu_packed_test") $sa }
-Step "04_gpu_packed_correctness_opencl" { Run-Exe (& $ex "gpu_packed_test") $oa }
+Step "03_gpu_packed_correctness_sycl" { Run-ExeChecked (& $ex "gpu_packed_test") $sa }
+Step "04_gpu_packed_correctness_opencl" { Run-ExeChecked (& $ex "gpu_packed_test") $oa }
 
 # ---- correctness: engine path vs double reference, per mode / work-group size / columns-per-group ----
 foreach ($be in "sycl", "opencl") {
     $b = $be
-    Step ("10_validate_{0}_default" -f $b) { Run-Exe (& $ex "gpu_validate") @($b) }
-    Step ("11_validate_{0}_packed_small_M" -f $b) { Run-Exe (& $ex "gpu_validate") @($b) @{NF_GPU_PACKED = "1"} }
+    Step ("10_validate_{0}_default" -f $b) { Run-ExeChecked (& $ex "gpu_validate") @($b) }
+    Step ("11_validate_{0}_packed_small_M" -f $b) { Run-ExeChecked (& $ex "gpu_validate") @($b) @{NF_GPU_PACKED = "1"} }
 }
-Step "12_validate_sycl_FULL_packed_no_f32_copy" { Run-Exe (& $ex "gpu_validate") @("sycl") @{NF_GPU_WEIGHTS = "packed"} }
-Step "13_validate_sycl_FULL_packed_max_m_1" { Run-Exe (& $ex "gpu_validate") @("sycl") @{NF_GPU_WEIGHTS = "packed"; NF_GPU_PACKED_MAX_M = "1"} }
+Step "12_validate_sycl_FULL_packed_no_f32_copy" { Run-ExeChecked (& $ex "gpu_validate") @("sycl") @{NF_GPU_WEIGHTS = "packed"} }
+Step "13_validate_sycl_FULL_packed_max_m_1" { Run-ExeChecked (& $ex "gpu_validate") @("sycl") @{NF_GPU_WEIGHTS = "packed"; NF_GPU_PACKED_MAX_M = "1"} }
 if (-not $Quick) {
-    foreach ($ls in 16, 32, 64, 128) { $l = $ls; Step ("14_validate_opencl_packed_LS{0}" -f $l) { Run-Exe (& $ex "gpu_validate") @("opencl") @{NF_GPU_PACKED = "1"; NF_GPU_PACKED_LS = "$l"} } }
-    foreach ($nc in 1, 2, 4, 8) { $n = $nc; Step ("15_validate_opencl_packed_NC{0}" -f $n) { Run-Exe (& $ex "gpu_validate") @("opencl") @{NF_GPU_PACKED = "1"; NF_GPU_PACKED_NC = "$n"} } }
+    foreach ($ls in 16, 32, 64, 128) { $l = $ls; Step ("14_validate_opencl_packed_LS{0}" -f $l) { Run-ExeChecked (& $ex "gpu_validate") @("opencl") @{NF_GPU_PACKED = "1"; NF_GPU_PACKED_LS = "$l"} } }
+    foreach ($nc in 1, 2, 4, 8) { $n = $nc; Step ("15_validate_opencl_packed_NC{0}" -f $n) { Run-ExeChecked (& $ex "gpu_validate") @("opencl") @{NF_GPU_PACKED = "1"; NF_GPU_PACKED_NC = "$n"} } }
 }
 
 # ---- isolated kernel benchmarks (packed vs f32 of identical work decomposition; device timestamps where available) ----
-Step "20_kernel_bench_sycl" { Run-Exe (& $ex "gpu_packed_test") ($sa + @("--bench")) }
-Step "21_kernel_bench_opencl" { Run-Exe (& $ex "gpu_packed_test") ($oa + @("--bench")) }
+Step "20_kernel_bench_sycl" { Run-ExeChecked (& $ex "gpu_packed_test") ($sa + @("--bench")) }
+Step "21_kernel_bench_opencl" { Run-ExeChecked (& $ex "gpu_packed_test") ($oa + @("--bench")) }
 
 # ---- engine-level benchmark: f32 weights vs packed vs (SYCL) full packed; peak HOST memory is recorded for each ----
 if (-not $Quick) {
@@ -47,7 +47,14 @@ if (-not $Quick) {
         Step ("31_bench_{0}_packed_small_M" -f $b) { Measure-Run (& $ex "bench_qgemm") "--full --gpu $b" @{NF_GPU_PACKED = "1"} }
     }
     Step "32_bench_sycl_FULL_packed" { Measure-Run (& $ex "bench_qgemm") "--full --gpu sycl" @{NF_GPU_WEIGHTS = "packed"} }
+    # M up to 64 through the packed kernels (default limit is 16): is packed faster than the slow tiled f32 GEMM for prompt-sized batches?
+    foreach ($be in "sycl", "opencl") { $b = $be; Step ("33_bench_{0}_packed_M_up_to_64" -f $b) { Measure-Run (& $ex "bench_qgemm") "--full --gpu $b" @{NF_GPU_PACKED = "1"; NF_GPU_PACKED_MAX_M = "64"} } }
+    # Opt-in register-blocked OpenCL GEMM (NF_GPU_GEMM=v2) vs the default tiled kernel: compare with 30_bench_opencl_f32_weights (M >= 2 rows).
+    Step "34_bench_opencl_gemm_v2" { Measure-Run (& $ex "bench_qgemm") "--full --gpu opencl" @{NF_GPU_GEMM = "v2"} }
 }
+Step "05_gemm_nt_correctness_opencl" { Run-ExeChecked (& $ex "test_gemm_nt") @() }
+if (-not $Quick) { Step "22_gemm_nt_bench_opencl" { Run-ExeChecked (& $ex "test_gemm_nt") @("--bench") } }
+Step "35_validate_opencl_gemm_v2" { Run-ExeChecked (& $ex "gpu_validate") @("opencl") @{NF_GPU_GEMM = "v2"} }
 
 # ---- real model end to end ----
 if ($Model -and (Test-Path $Model)) {
@@ -56,6 +63,7 @@ if ($Model -and (Test-Path $Model)) {
     else {
         $mdir = Join-Path $script:LogDir "models"; New-Item -ItemType Directory -Force -Path $mdir | Out-Null
         $mp = $Model
+        if (-not (Have-PythonNumpy)) { Step "40_WARNING_no_numpy" { "python + numpy not found: the model runs below use the ORIGINAL model file. For an f16 model the packed-weight modes (NF_GPU_PACKED / NF_GPU_WEIGHTS=packed) do nothing; install numpy (pip install numpy) and rerun."; "[exit code 2]" } }
         if (Have-PythonNumpy) {
             $dst = Join-Path $mdir "int8.nfw"
             Step "40_quantize_int8" { Run-Exe "python" @("tools\converter\quantize_nfw.py", $Model, $dst, "--quant", "int8") }
@@ -68,6 +76,12 @@ if ($Model -and (Test-Path $Model)) {
             Step ("42_cli_{0}_packed" -f $b) { Measure-Run (& $ex "nf_cli") $cli @{NF_GPU_PACKED = "1"} }
         }
         $cli = "run --model `"$mp`" --tok `"$tok`" --prompt `"Hello, my name is`" --tokens 48 --greedy --backend sycl"
+        # Peak-RAM breakdown: where do 3.4 GB go for a 0.7 GB model? NF_MEM_REPORT=1 prints the host f32 weight copies at exit.
+        $clo = "run --model `"$mp`" --tok `"$tok`" --prompt `"Hello, my name is`" --tokens 16 --greedy --backend opencl"
+        Step "44_mem_opencl_baseline" { Measure-Run (& $ex "nf_cli") $clo @{NF_MEM_REPORT = "1"} }
+        Step "45_mem_opencl_kv_f16" { Measure-Run (& $ex "nf_cli") ($clo + " --kv-cache f16") @{NF_MEM_REPORT = "1"} }
+        Step "46_mem_opencl_ctx2048" { Measure-Run (& $ex "nf_cli") ($clo + " --ctx 2048") @{NF_MEM_REPORT = "1"} }
+        Step "47_mem_cpu_ctx2048" { Measure-Run (& $ex "nf_cli") ("run --model `"$mp`" --tok `"$tok`" --prompt `"Hello, my name is`" --tokens 16 --greedy --ctx 2048") @{NF_MEM_REPORT = "1"} }
         Step "43_cli_sycl_FULL_packed" { Measure-Run (& $ex "nf_cli") $cli @{NF_GPU_WEIGHTS = "packed"} }
     }
 }

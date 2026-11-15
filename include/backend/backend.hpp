@@ -304,6 +304,9 @@ private:
         // GEMV kernel can't be built or dispatched.
         if (M == 1 && !tA && tB && dispatch_gemv(A, B, C, alpha, beta, b_is_weight)) return true;
 
+        // Opt-in (NF_GPU_GEMM=v2): register-blocked A*B^T kernel for the weight layout. Unmeasured on GPUs; falls through to the tiled kernel on any failure.
+        if (!tA && tB && M > 1 && gemm_v2_enabled() && dispatch_gemm_nt(A, B, C, alpha, beta, M, N, K, b_is_weight)) return true;
+
         cl_kernel k = kernel_manager_.gemm_kernel(tA, tB);
         cl_context ctx = kernel_manager_.context();
         cl_command_queue q = kernel_manager_.queue();
@@ -355,6 +358,42 @@ private:
             ok = (err == CL_SUCCESS);
         }
 
+        clReleaseMemObject(bufA);
+        if (!b_is_weight) clReleaseMemObject(bufB);
+        clReleaseMemObject(bufC);
+        return ok;
+    }
+
+    static bool gemm_v2_enabled() {
+        static const bool on = [] { const char* e = std::getenv("NF_GPU_GEMM"); return e && std::string(e) == "v2"; }();
+        return on;
+    }
+
+    bool dispatch_gemm_nt(Tensor const& A, Tensor const& B, Tensor& C, float alpha, float beta, int M, int N, int K, bool b_is_weight) const {
+        cl_kernel k = kernel_manager_.gemm_nt_kernel(M <= 32 ? 32 : 64);
+        cl_context ctx = kernel_manager_.context();
+        cl_command_queue q = kernel_manager_.queue();
+        if (!k || !ctx || !q) return false;
+        const int BM = M <= 32 ? 32 : 64, BN = 64;
+        cl_int err = CL_SUCCESS;
+        cl_mem bufA = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, A.numel() * sizeof(float), const_cast<float*>(A.data_ptr()), &err);
+        cl_mem bufB = b_is_weight ? weight_buffer(B, ctx)
+                                  : clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, B.numel() * sizeof(float), const_cast<float*>(B.data_ptr()), &err);
+        cl_mem bufC = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, C.numel() * sizeof(float), C.data_ptr(), &err);
+        if (!bufA || !bufB || !bufC) {
+            if (bufA) clReleaseMemObject(bufA);
+            if (bufB && !b_is_weight) clReleaseMemObject(bufB);
+            if (bufC) clReleaseMemObject(bufC);
+            return false;
+        }
+        clSetKernelArg(k, 0, sizeof(int), &M); clSetKernelArg(k, 1, sizeof(int), &N); clSetKernelArg(k, 2, sizeof(int), &K);
+        clSetKernelArg(k, 3, sizeof(float), &alpha); clSetKernelArg(k, 4, sizeof(float), &beta);
+        clSetKernelArg(k, 5, sizeof(cl_mem), &bufA); clSetKernelArg(k, 6, sizeof(cl_mem), &bufB); clSetKernelArg(k, 7, sizeof(cl_mem), &bufC);
+        size_t local[2] = {16, 16};
+        size_t global[2] = {((size_t(N) + BN - 1) / BN) * 16, ((size_t(M) + BM - 1) / BM) * 16};
+        err = clEnqueueNDRangeKernel(q, k, 2, nullptr, global, local, 0, nullptr, nullptr);
+        bool ok = (err == CL_SUCCESS);
+        if (ok) { err = clEnqueueReadBuffer(q, bufC, CL_TRUE, 0, C.numel() * sizeof(float), C.data_ptr(), 0, nullptr, nullptr); ok = (err == CL_SUCCESS); }
         clReleaseMemObject(bufA);
         if (!b_is_weight) clReleaseMemObject(bufB);
         clReleaseMemObject(bufC);

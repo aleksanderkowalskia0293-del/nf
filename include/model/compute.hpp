@@ -28,6 +28,9 @@
 #include <unordered_map>
 #include <memory>
 #include <mutex>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 
 namespace nf {
 namespace compute {
@@ -63,6 +66,16 @@ inline Tensor matmul(Tensor const& A, Tensor const& B) {
 // transposed copy of W (single-threaded, strided writes, fresh zeroed
 // allocation) on EVERY call — i.e. every weight matrix, every token.
 namespace detail {
+// Memory accounting for the persistent host f32 copies below. NF_MEM_REPORT=1 prints the total when the process exits
+// (diagnostic for "why is peak RAM 3.5 GB for a 0.7 GB model": compare with the KV cache size printed by nf_cli).
+inline void gpu_f32_weight_account(size_t bytes) {
+    struct Report {
+        std::atomic<size_t> total{0}; std::atomic<size_t> count{0};
+        ~Report() { if (const char* e = std::getenv("NF_MEM_REPORT")) if (e[0] == '1')
+            std::fprintf(stderr, "[mem] gpu_f32_weight: %zu host f32 weight copies, %.1f MB\n", count.load(), total.load() / 1048576.0); }
+    };
+    static Report r; r.total += bytes; ++r.count;
+}
 // GPU backends only understand f32. Half weights are expanded ONCE and the f32
 // copy is kept (keyed by the weight's storage object, validated through a
 // weak_ptr so a recycled address can never alias a dead tensor).
@@ -77,6 +90,7 @@ inline Tensor const& gpu_f32_weight(Tensor const& W) {
     for (auto i = cache.begin(); i != cache.end();)          // drop dead entries
         i = i->second.owner.expired() ? cache.erase(i) : std::next(i);
     Entry e{W.storage, W.to_f32()};
+    gpu_f32_weight_account(e.f32.numel() * sizeof(float));
     return (cache[W.storage.get()] = std::move(e)).f32;
 }
 } // namespace detail
