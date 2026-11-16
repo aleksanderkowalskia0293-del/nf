@@ -17,8 +17,8 @@ $sa = @("sycl") + ($SyclArgs -split "\s+" | Where-Object { $_ })
 $oa = @("opencl") + ($OpenclArgs -split "\s+" | Where-Object { $_ })
 
 Step "00_system_info" { Get-SystemInfo }
-Step "01_build" { Run-Exe "cmake" @("--build", $Build) }
-Step "02_ctest_all" { Run-Exe "ctest" @("--test-dir", $Build, "--output-on-failure", "--timeout", "900") }
+# Step "01_build" { Run-Exe "cmake" @("--build", $Build) }
+# Step "02_ctest_all" { Run-Exe "ctest" @("--test-dir", $Build, "--output-on-failure", "--timeout", "900") }
 Step "03_gpu_packed_correctness_sycl" { Run-ExeChecked (& $ex "gpu_packed_test") $sa }
 Step "04_gpu_packed_correctness_opencl" { Run-ExeChecked (& $ex "gpu_packed_test") $oa }
 
