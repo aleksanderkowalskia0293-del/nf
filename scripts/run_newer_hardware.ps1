@@ -55,6 +55,9 @@ if (-not $Quick) {
 Step "05_gemm_nt_correctness_opencl" { Run-ExeChecked (& $ex "test_gemm_nt") @() }
 if (-not $Quick) { Step "22_gemm_nt_bench_opencl" { Run-ExeChecked (& $ex "test_gemm_nt") @("--bench") } }
 Step "35_validate_opencl_gemm_v2" { Run-ExeChecked (& $ex "gpu_validate") @("opencl") @{NF_GPU_GEMM = "v2"} }
+# Correctness of the packed kernels for prompt-sized batches (M up to 64): needed before the default limit of 16 can be raised.
+Step "36_validate_opencl_packed_M64" { Run-ExeChecked (& $ex "gpu_validate") @("opencl") @{NF_GPU_PACKED = "1"; NF_GPU_PACKED_MAX_M = "64"} }
+Step "36_validate_sycl_packed_M64" { Run-ExeChecked (& $ex "gpu_validate") @("sycl") @{NF_GPU_PACKED = "1"; NF_GPU_PACKED_MAX_M = "64"} }
 
 # ---- real model end to end ----
 if ($Model -and (Test-Path $Model)) {
@@ -81,7 +84,7 @@ if ($Model -and (Test-Path $Model)) {
         Step "44_mem_opencl_baseline" { Measure-Run (& $ex "nf_cli") $clo @{NF_MEM_REPORT = "1"} }
         Step "45_mem_opencl_kv_f16" { Measure-Run (& $ex "nf_cli") ($clo + " --kv-cache f16") @{NF_MEM_REPORT = "1"} }
         Step "46_mem_opencl_ctx2048" { Measure-Run (& $ex "nf_cli") ($clo + " --ctx 2048") @{NF_MEM_REPORT = "1"} }
-        Step "47_mem_cpu_ctx2048" { Measure-Run (& $ex "nf_cli") ("run --model `"$mp`" --tok `"$tok`" --prompt `"Hello, my name is`" --tokens 16 --greedy --ctx 2048") @{NF_MEM_REPORT = "1"} }
+        Step "47_mem_cpu_ctx2048" { Measure-Run (& $ex "nf_cli") ("run --model `"$mp`" --tok `"$tok`" --prompt `"Hello, my name is`" --tokens 16 --greedy --ctx 2048 --backend cpu") @{NF_MEM_REPORT = "1"} }
         Step "43_cli_sycl_FULL_packed" { Measure-Run (& $ex "nf_cli") $cli @{NF_GPU_WEIGHTS = "packed"} }
     }
 }
