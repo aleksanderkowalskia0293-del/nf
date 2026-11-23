@@ -5,7 +5,9 @@
 // a GPU is UNMEASURED: enable with NF_GPU_GEMM=v2 and compare with bench_qgemm --full --gpu opencl.
 #pragma once
 #include <string>
-namespace nf { namespace backend { namespace opencl {
+namespace nf {
+namespace backend {
+namespace opencl {
 // Build options: -DBM=32|64 -DBN=64. 16x16 work-items, each computes (BM/16) x (BN/16) outputs. BK = 16.
 static constexpr char GEMM_NT_SOURCE[] =
     "#define BK 16\n"
@@ -64,4 +66,6 @@ static constexpr char GEMM_NT_SOURCE[] =
     "        }\n"
     "    }\n"
     "}\n";
-}}}
+}
+}
+}

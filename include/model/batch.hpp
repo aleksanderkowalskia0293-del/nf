@@ -38,29 +38,31 @@ namespace nf {
 // impractical).
 // ---------------------------------------------------------------------------
 struct SequenceState {
-    std::vector<KVCache> kv;      // [n_layers]
-    int                  capacity{0};
+    std::vector<KVCache> kv; // [n_layers]
+    int capacity{0};
 
-    SequenceState() = default;
+    SequenceState () = default;
 
-    SequenceState(ModelConfig const& cfg, int capacity_tokens) {
-        capacity = std::max(1, std::min(capacity_tokens, cfg.max_seq_len));
-        auto dtype = static_cast<KVCacheDType>(cfg.kv_cache_dtype);
-        kv.reserve(cfg.n_layers);
+    SequenceState (ModelConfig const& cfg, int capacity_tokens) {
+        capacity = std::max (1, std::min (capacity_tokens, cfg.max_seq_len));
+        auto dtype = static_cast<KVCacheDType> (cfg.kv_cache_dtype);
+        kv.reserve (cfg.n_layers);
         for (int l = 0; l < cfg.n_layers; ++l)
-            kv.emplace_back(capacity, cfg.n_kv_heads, cfg.d_head(), dtype);
+            kv.emplace_back (capacity, cfg.n_kv_heads, cfg.d_head (), dtype);
     }
 
     // Tokens currently stored (identical across layers by construction).
-    int used() const { return kv.empty() ? 0 : kv[0].used; }
+    int used () const { return kv.empty () ? 0 : kv[0].used; }
 
-    int64_t bytes() const {
+    int64_t bytes () const {
         int64_t t = 0;
-        for (auto const& c : kv) t += c.bytes();
+        for (auto const& c : kv) t += c.bytes ();
         return t;
     }
 
-    void reset() { for (auto& c : kv) c.reset(); }
+    void reset () {
+        for (auto& c : kv) c.reset ();
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -69,9 +71,9 @@ struct SequenceState {
 // span order; span i owns the next `len` of them.
 // ---------------------------------------------------------------------------
 struct BatchSpan {
-    SequenceState* seq{nullptr};   // not owned; must be distinct per span
-    int            len{0};         // tokens of this sequence in this pass (> 0)
-    bool           want_logits{true};  // compute next-token logits for this span?
+    SequenceState* seq{nullptr}; // not owned; must be distinct per span
+    int len{0};                  // tokens of this sequence in this pass (> 0)
+    bool want_logits{true};      // compute next-token logits for this span?
 };
 
 // ---------------------------------------------------------------------------
@@ -79,7 +81,7 @@ struct BatchSpan {
 // ---------------------------------------------------------------------------
 struct BatchRequest {
     std::vector<int> prompt_ids;
-    GenerationConfig gc;           // per-request sampling, stop strings, callback
+    GenerationConfig gc; // per-request sampling, stop strings, callback
 };
 
 struct BatchOptions {
@@ -97,10 +99,10 @@ struct BatchOptions {
 };
 
 struct BatchStats {
-    int64_t steps{0};              // batched forward passes executed
-    int64_t prefill_tokens{0};     // prompt tokens processed
-    int64_t decode_tokens{0};      // tokens generated
-    int     peak_batch{0};         // max sequences active in one step
+    int64_t steps{0};          // batched forward passes executed
+    int64_t prefill_tokens{0}; // prompt tokens processed
+    int64_t decode_tokens{0};  // tokens generated
+    int peak_batch{0};         // max sequences active in one step
 };
 
 } // namespace nf

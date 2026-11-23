@@ -57,25 +57,25 @@ namespace opencl {
 
 static constexpr unsigned char XOR_KEY = 0xA5u;
 
-constexpr unsigned char xor_char(unsigned char value) {
-    return static_cast<unsigned char>(value ^ XOR_KEY);
+constexpr unsigned char xor_char (unsigned char value) {
+    return static_cast<unsigned char> (value ^ XOR_KEY);
 }
 
 template <size_t N>
-inline std::array<unsigned char, N> xor_encrypt(const char (&text)[N]) {
+inline std::array<unsigned char, N> xor_encrypt (const char (&text)[N]) {
     std::array<unsigned char, N> result{};
     for (size_t i = 0; i < N; ++i) {
-        result[i] = xor_char(static_cast<unsigned char>(text[i]));
+        result[i] = xor_char (static_cast<unsigned char> (text[i]));
     }
     return result;
 }
 
 template <size_t N>
-inline std::string decrypt_kernel(const std::array<unsigned char, N>& data) {
+inline std::string decrypt_kernel (const std::array<unsigned char, N>& data) {
     std::string out;
-    out.reserve(N - 1);
+    out.reserve (N - 1);
     for (size_t i = 0; i < N - 1; ++i) {
-        out.push_back(static_cast<char>(xor_char(data[i])));
+        out.push_back (static_cast<char> (xor_char (data[i])));
     }
     return out;
 }
@@ -567,63 +567,49 @@ static constexpr char GEMV_SOURCE_PLAIN[] =
     "    }\n"
     "}\n";
 
-static const auto GEMM_SOURCE_ENC             = xor_encrypt(GEMM_SOURCE_PLAIN);
-static const auto GEMV_SOURCE_ENC             = xor_encrypt(GEMV_SOURCE_PLAIN);
-static const auto SOFTMAX_SOURCE_ENC          = xor_encrypt(SOFTMAX_SOURCE_PLAIN);
-static const auto ATTENTION_SOURCE_ENC        = xor_encrypt(ATTENTION_SOURCE_PLAIN);
-static const auto FLASH_ATTENTION_SOURCE_ENC  = xor_encrypt(FLASH_ATTENTION_SOURCE_PLAIN);
-static const auto LAYER_NORM_SOURCE_ENC       = xor_encrypt(LAYER_NORM_SOURCE_PLAIN);
-static const auto GELU_SOURCE_ENC             = xor_encrypt(GELU_SOURCE_PLAIN);
-static const auto ADD_INPLACE_SOURCE_ENC      = xor_encrypt(ADD_INPLACE_SOURCE_PLAIN);
+static const auto GEMM_SOURCE_ENC = xor_encrypt (GEMM_SOURCE_PLAIN);
+static const auto GEMV_SOURCE_ENC = xor_encrypt (GEMV_SOURCE_PLAIN);
+static const auto SOFTMAX_SOURCE_ENC = xor_encrypt (SOFTMAX_SOURCE_PLAIN);
+static const auto ATTENTION_SOURCE_ENC = xor_encrypt (ATTENTION_SOURCE_PLAIN);
+static const auto FLASH_ATTENTION_SOURCE_ENC = xor_encrypt (FLASH_ATTENTION_SOURCE_PLAIN);
+static const auto LAYER_NORM_SOURCE_ENC = xor_encrypt (LAYER_NORM_SOURCE_PLAIN);
+static const auto GELU_SOURCE_ENC = xor_encrypt (GELU_SOURCE_PLAIN);
+static const auto ADD_INPLACE_SOURCE_ENC = xor_encrypt (ADD_INPLACE_SOURCE_PLAIN);
 
-inline std::string gemm_kernel_source() {
-    return decrypt_kernel(GEMM_SOURCE_ENC);
+inline std::string gemm_kernel_source () {
+    return decrypt_kernel (GEMM_SOURCE_ENC);
 }
 
-inline std::string gemv_kernel_source() {
-    return decrypt_kernel(GEMV_SOURCE_ENC);
+inline std::string gemv_kernel_source () {
+    return decrypt_kernel (GEMV_SOURCE_ENC);
 }
 
-inline std::string softmax_kernel_source() {
-    return decrypt_kernel(SOFTMAX_SOURCE_ENC);
+inline std::string softmax_kernel_source () {
+    return decrypt_kernel (SOFTMAX_SOURCE_ENC);
 }
 
-inline std::string attention_kernel_source() {
-    return decrypt_kernel(ATTENTION_SOURCE_ENC);
+inline std::string attention_kernel_source () {
+    return decrypt_kernel (ATTENTION_SOURCE_ENC);
 }
 
-inline std::string flash_attention_kernel_source() {
-    return decrypt_kernel(FLASH_ATTENTION_SOURCE_ENC);
+inline std::string flash_attention_kernel_source () {
+    return decrypt_kernel (FLASH_ATTENTION_SOURCE_ENC);
 }
 
-inline std::string layer_norm_kernel_source() {
-    return decrypt_kernel(LAYER_NORM_SOURCE_ENC);
+inline std::string layer_norm_kernel_source () {
+    return decrypt_kernel (LAYER_NORM_SOURCE_ENC);
 }
 
-inline std::string gelu_kernel_source() {
-    return decrypt_kernel(GELU_SOURCE_ENC);
+inline std::string gelu_kernel_source () {
+    return decrypt_kernel (GELU_SOURCE_ENC);
 }
 
-inline std::string add_inplace_kernel_source() {
-    return decrypt_kernel(ADD_INPLACE_SOURCE_ENC);
+inline std::string add_inplace_kernel_source () {
+    return decrypt_kernel (ADD_INPLACE_SOURCE_ENC);
 }
 
-inline std::string combined_kernel_source() {
-    return gemm_kernel_source()
-        + "\n"
-        + gemv_kernel_source()
-        + "\n"
-        + softmax_kernel_source()
-        + "\n"
-        + attention_kernel_source()
-        + "\n"
-        + flash_attention_kernel_source()
-        + "\n"
-        + layer_norm_kernel_source()
-        + "\n"
-        + gelu_kernel_source()
-        + "\n"
-        + add_inplace_kernel_source();
+inline std::string combined_kernel_source () {
+    return gemm_kernel_source () + "\n" + gemv_kernel_source () + "\n" + softmax_kernel_source () + "\n" + attention_kernel_source () + "\n" + flash_attention_kernel_source () + "\n" + layer_norm_kernel_source () + "\n" + gelu_kernel_source () + "\n" + add_inplace_kernel_source ();
 }
 
 } // namespace opencl

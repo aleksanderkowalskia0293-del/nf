@@ -33,9 +33,9 @@ enum class ToolKind {
     WriteFile,
     ReadFile,
     Finish,
-    Unknown,      // recognized JSON, unrecognized/missing "tool" field
-    NoToolCall,   // no JSON tool-call block found in the text at all
-    ParseError,   // looked like a tool-call block but JSON was malformed
+    Unknown,    // recognized JSON, unrecognized/missing "tool" field
+    NoToolCall, // no JSON tool-call block found in the text at all
+    ParseError, // looked like a tool-call block but JSON was malformed
 };
 
 struct ToolCall {
@@ -46,14 +46,14 @@ struct ToolCall {
 
     // WriteFile / ReadFile
     std::string path;
-    std::string content;      // WriteFile only
+    std::string content; // WriteFile only
 
     // Finish
     std::string summary;
 
     // Diagnostics
-    std::string raw_json;     // the exact JSON block that was parsed
-    std::string error;        // set when kind == ParseError or Unknown
+    std::string raw_json; // the exact JSON block that was parsed
+    std::string error;    // set when kind == ParseError or Unknown
 };
 
 // Scans `model_output` for the first JSON tool-call object (optionally
@@ -61,14 +61,14 @@ struct ToolCall {
 // found at all, returns a ToolCall with kind == NoToolCall — this is the
 // normal case for a turn where the model just produced prose/code without
 // requesting a tool.
-ToolCall parse_tool_call(std::string const& model_output);
+ToolCall parse_tool_call (std::string const& model_output);
 
 // Serializes a tool result back into the small text block appended to the
 // running transcript before the next generate() call. Kept as plain
 // labeled text (not JSON) on the way *back* to the model, since it's much
 // less likely to be misparsed as a nested tool call than round-tripping
 // JSON-in-JSON.
-std::string format_tool_result_for_context(ToolKind kind,
+std::string format_tool_result_for_context (ToolKind kind,
                                             bool success,
                                             std::string const& output,
                                             std::string const& error);

@@ -51,20 +51,20 @@
 #include <random>
 #include <vector>
 
-std::wstring utf8_to_wide(std::string const& s) {
-    if (s.empty()) return std::wstring();
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring w((size_t)len, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), len);
+std::wstring utf8_to_wide (std::string const& s) {
+    if (s.empty ()) return std::wstring ();
+    int len = MultiByteToWideChar (CP_UTF8, 0, s.data (), (int) s.size (), nullptr, 0);
+    std::wstring w ((size_t) len, L'\0');
+    MultiByteToWideChar (CP_UTF8, 0, s.data (), (int) s.size (), w.data (), len);
     return w;
 }
 
-std::string wide_to_utf8(PCWSTR w) {
+std::string wide_to_utf8 (PCWSTR w) {
     if (!w || !*w) return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    int len = WideCharToMultiByte (CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
     if (len <= 0) return {};
-    std::string s((size_t)len - 1, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), len, nullptr, nullptr);
+    std::string s ((size_t) len - 1, '\0');
+    WideCharToMultiByte (CP_UTF8, 0, w, -1, s.data (), len, nullptr, nullptr);
     return s;
 }
 
@@ -77,29 +77,36 @@ std::string wide_to_utf8(PCWSTR w) {
 // NanoForge tree already had this via json_escape() — this probe was
 // wrongly simplified to skip it. Every path embedded in the document
 // below now goes through this first.
-std::string json_escape(std::string const& s) {
+std::string json_escape (std::string const& s) {
     std::string out;
-    out.reserve(s.size() + 8);
+    out.reserve (s.size () + 8);
     for (char c : s) {
-        if (c == '\\') out += "\\\\";
-        else if (c == '"') out += "\\\"";
-        else if (c == '\n') out += "\\n";
-        else out += c;
+        if (c == '\\')
+            out += "\\\\";
+        else if (c == '"')
+            out += "\\\"";
+        else if (c == '\n')
+            out += "\\n";
+        else
+            out += c;
     }
     return out;
 }
 
-HRESULT wait_op(HCS_OPERATION op, DWORD timeout_ms, std::string* out) {
+HRESULT wait_op (HCS_OPERATION op, DWORD timeout_ms, std::string* out) {
     PWSTR r = nullptr;
-    HRESULT hr = HcsWaitForOperationResult(op, timeout_ms, &r);
-    if (r) { if (out) *out = wide_to_utf8(r); LocalFree(r); }
+    HRESULT hr = HcsWaitForOperationResult (op, timeout_ms, &r);
+    if (r) {
+        if (out) *out = wide_to_utf8 (r);
+        LocalFree (r);
+    }
     return hr;
 }
 
-void print_hr(char const* label, HRESULT hr, std::string const& result_json) {
+void print_hr (char const* label, HRESULT hr, std::string const& result_json) {
     std::cout << label << ": hr=0x" << std::hex << hr << std::dec
-        << (SUCCEEDED(hr) ? " (OK)" : " (FAILED)") << "\n";
-    if (!result_json.empty()) std::cout << "  result: " << result_json << "\n";
+              << (SUCCEEDED (hr) ? " (OK)" : " (FAILED)") << "\n";
+    if (!result_json.empty ()) std::cout << "  result: " << result_json << "\n";
 }
 
 // Minimal, non-general "find a top-level string field" extractor -- good
@@ -110,20 +117,24 @@ void print_hr(char const* label, HRESULT hr, std::string const& result_json) {
 // parser used in sandbox_hyperv.cpp / agent_config.cpp) since pulling in
 // that header here would mean linking more of the NanoForge tree into
 // what's meant to be a single self-contained probe file.
-std::string extract_json_string_field(std::string const& json, std::string const& key) {
+std::string extract_json_string_field (std::string const& json, std::string const& key) {
     std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
+    size_t pos = json.find (needle);
     if (pos == std::string::npos) return {};
-    pos = json.find(':', pos + needle.size());
+    pos = json.find (':', pos + needle.size ());
     if (pos == std::string::npos) return {};
-    pos = json.find('"', pos);
+    pos = json.find ('"', pos);
     if (pos == std::string::npos) return {};
     ++pos;
     std::string out;
-    while (pos < json.size() && json[pos] != '"') {
-        if (json[pos] == '\\' && pos + 1 < json.size()) {
+    while (pos < json.size () && json[pos] != '"') {
+        if (json[pos] == '\\' && pos + 1 < json.size ()) {
             char next = json[pos + 1];
-            if (next == '\\' || next == '"') { out += next; pos += 2; continue; }
+            if (next == '\\' || next == '"') {
+                out += next;
+                pos += 2;
+                continue;
+            }
         }
         out += json[pos];
         ++pos;
@@ -134,11 +145,13 @@ std::string extract_json_string_field(std::string const& json, std::string const
 // Same PowerShell single-quoted-literal quoting as sandbox_hyperv.cpp's
 // ps_quote() -- see that file's comment for why single-quoting is used
 // (no backtick/escape ambiguity; only a literal ' needs doubling).
-std::string ps_quote(std::string const& s) {
+std::string ps_quote (std::string const& s) {
     std::string out = "'";
     for (char c : s) {
-        if (c == '\'') out += "''";
-        else out += c;
+        if (c == '\'')
+            out += "''";
+        else
+            out += c;
     }
     out += "'";
     return out;
@@ -147,30 +160,31 @@ std::string ps_quote(std::string const& s) {
 // Same UTF-16LE base64 encoding as sandbox_hyperv.cpp's
 // base64_encode_utf16le() -- required format for powershell.exe
 // -EncodedCommand (base64'd UTF-16LE, NOT UTF-8).
-std::string base64_encode_utf16le(std::wstring const& w) {
+std::string base64_encode_utf16le (std::wstring const& w) {
     static const char* kAlphabet =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::vector<unsigned char> bytes(w.size() * 2);
-    for (size_t i = 0; i < w.size(); ++i) {
-        bytes[i * 2] = static_cast<unsigned char>(w[i] & 0xFF);
-        bytes[i * 2 + 1] = static_cast<unsigned char>((w[i] >> 8) & 0xFF);
+    std::vector<unsigned char> bytes (w.size () * 2);
+    for (size_t i = 0; i < w.size (); ++i) {
+        bytes[i * 2] = static_cast<unsigned char> (w[i] & 0xFF);
+        bytes[i * 2 + 1] = static_cast<unsigned char> ((w[i] >> 8) & 0xFF);
     }
     std::string out;
     size_t i = 0;
-    for (; i + 2 < bytes.size(); i += 3) {
+    for (; i + 2 < bytes.size (); i += 3) {
         unsigned int n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
         out += kAlphabet[(n >> 18) & 0x3F];
         out += kAlphabet[(n >> 12) & 0x3F];
         out += kAlphabet[(n >> 6) & 0x3F];
         out += kAlphabet[n & 0x3F];
     }
-    size_t remaining = bytes.size() - i;
+    size_t remaining = bytes.size () - i;
     if (remaining == 1) {
         unsigned int n = bytes[i] << 16;
         out += kAlphabet[(n >> 18) & 0x3F];
         out += kAlphabet[(n >> 12) & 0x3F];
         out += "==";
-    } else if (remaining == 2) {
+    }
+    else if (remaining == 2) {
         unsigned int n = (bytes[i] << 16) | (bytes[i + 1] << 8);
         out += kAlphabet[(n >> 18) & 0x3F];
         out += kAlphabet[(n >> 12) & 0x3F];
@@ -180,14 +194,14 @@ std::string base64_encode_utf16le(std::wstring const& w) {
     return out;
 }
 
-int main(int argc, char** argv) {
+int main (int argc, char** argv) {
     if (argc != 5) {
         std::cerr << "usage: hcs_probe.exe <base.vhdx> <host-workspace-dir> <guest-username> <guest-password>\n"
-            "  Username/password are required: this probe runs the guest command\n"
-            "  via PowerShell Direct (Invoke-Command -VMId), which needs an\n"
-            "  authenticated guest logon. A blank guest password will be\n"
-            "  rejected -- set one first with `net user <name> *` inside the\n"
-            "  guest if it doesn't have one.\n";
+                     "  Username/password are required: this probe runs the guest command\n"
+                     "  via PowerShell Direct (Invoke-Command -VMId), which needs an\n"
+                     "  authenticated guest logon. A blank guest password will be\n"
+                     "  rejected -- set one first with `net user <name> *` inside the\n"
+                     "  guest if it doesn't have one.\n";
         return 1;
     }
     std::string base_vhd = argv[1];
@@ -195,21 +209,21 @@ int main(int argc, char** argv) {
     std::string guest_user = argv[3];
     std::string guest_pass = argv[4];
 
-    if (!PathFileExistsA(base_vhd.c_str())) {
+    if (!PathFileExistsA (base_vhd.c_str ())) {
         std::cerr << "base VHDX not found: " << base_vhd << "\n";
         return 1;
     }
-    if (!PathFileExistsA(workspace.c_str())) {
+    if (!PathFileExistsA (workspace.c_str ())) {
         std::cerr << "workspace dir not found: " << workspace << "\n";
         return 1;
     }
 
     // 1) Create a differencing disk so we never touch the base image.
-    std::mt19937_64 rng{ std::random_device{}() };
+    std::mt19937_64 rng{std::random_device{}()};
     std::ostringstream idoss;
-    idoss << "hcs-probe-" << std::hex << rng();
-    std::string session_id = idoss.str();
-    std::string diff_vhd = base_vhd.substr(0, base_vhd.find_last_of("\\/") + 1) + session_id + ".vhdx";
+    idoss << "hcs-probe-" << std::hex << rng ();
+    std::string session_id = idoss.str ();
+    std::string diff_vhd = base_vhd.substr (0, base_vhd.find_last_of ("\\/") + 1) + session_id + ".vhdx";
 
     // Uses pwsh.exe (PowerShell 7+), not powershell.exe (Windows
     // PowerShell 5.1) -- confirmed by hand that powershell.exe's own
@@ -233,7 +247,7 @@ int main(int argc, char** argv) {
     cmd << "pwsh.exe -NoProfile -NonInteractive -Command "
         << "\"New-VHD -Differencing -Path '" << diff_vhd << "' -ParentPath '" << base_vhd << "'\"";
     std::cout << "Creating differencing disk...\n";
-    int rc = std::system(cmd.str().c_str());
+    int rc = std::system (cmd.str ().c_str ());
     if (rc != 0) {
         std::cerr << "New-VHD failed, exit " << rc << "\n";
         return 1;
@@ -257,46 +271,47 @@ int main(int argc, char** argv) {
         << "},"
         << "\"Devices\":{"
         << "\"Scsi\":{\"boot\":{\"Attachments\":{\"0\":{\"Type\":\"VirtualDisk\",\"Path\":\""
-        << json_escape(diff_vhd) << "\"}}}},"
+        << json_escape (diff_vhd) << "\"}}}},"
         << "\"VirtualSmb\":{\"Shares\":[{\"Name\":\"workspace\",\"Path\":\""
-        << json_escape(workspace) << "\",\"Options\":{\"ReadOnly\":false}}]}"
+        << json_escape (workspace) << "\",\"Options\":{\"ReadOnly\":false}}]}"
         << "}"
         << "}"
         << "}";
 
-    std::wstring id_w = utf8_to_wide(session_id);
-    std::wstring doc_w = utf8_to_wide(doc.str());
+    std::wstring id_w = utf8_to_wide (session_id);
+    std::wstring doc_w = utf8_to_wide (doc.str ());
 
-    std::cout << "\nCompute system document:\n" << doc.str() << "\n\n";
+    std::cout << "\nCompute system document:\n"
+              << doc.str () << "\n\n";
 
     HCS_SYSTEM system_handle = nullptr;
-    HCS_OPERATION op = HcsCreateOperation(nullptr, nullptr);
-    HRESULT hr = HcsCreateComputeSystem(id_w.c_str(), doc_w.c_str(), op, nullptr, &system_handle);
+    HCS_OPERATION op = HcsCreateOperation (nullptr, nullptr);
+    HRESULT hr = HcsCreateComputeSystem (id_w.c_str (), doc_w.c_str (), op, nullptr, &system_handle);
     std::string result_json;
-    HRESULT wait_hr = wait_op(op, INFINITE, &result_json);
-    HcsCloseOperation(op);
-    print_hr("HcsCreateComputeSystem", FAILED(hr) ? hr : wait_hr, result_json);
-    if (FAILED(hr) || FAILED(wait_hr)) {
+    HRESULT wait_hr = wait_op (op, INFINITE, &result_json);
+    HcsCloseOperation (op);
+    print_hr ("HcsCreateComputeSystem", FAILED (hr) ? hr : wait_hr, result_json);
+    if (FAILED (hr) || FAILED (wait_hr)) {
         std::cerr << "\nSTOP HERE: the compute system document was rejected. If the error\n"
-            "mentions 'invalid JSON document', check for an unescaped backslash\n"
-            "or quote in one of the paths printed above. Otherwise this means the\n"
-            "schema needs adjusting (field names/casing) for your exact Windows\n"
-            "Server 2022 build.\n";
-        DeleteFileA(diff_vhd.c_str());
+                     "mentions 'invalid JSON document', check for an unescaped backslash\n"
+                     "or quote in one of the paths printed above. Otherwise this means the\n"
+                     "schema needs adjusting (field names/casing) for your exact Windows\n"
+                     "Server 2022 build.\n";
+        DeleteFileA (diff_vhd.c_str ());
         return 1;
     }
 
-    op = HcsCreateOperation(nullptr, nullptr);
-    hr = HcsStartComputeSystem(system_handle, op, nullptr);
-    result_json.clear();
-    wait_hr = wait_op(op, INFINITE, &result_json);
-    HcsCloseOperation(op);
-    print_hr("HcsStartComputeSystem", FAILED(hr) ? hr : wait_hr, result_json);
-    if (FAILED(hr) || FAILED(wait_hr)) {
+    op = HcsCreateOperation (nullptr, nullptr);
+    hr = HcsStartComputeSystem (system_handle, op, nullptr);
+    result_json.clear ();
+    wait_hr = wait_op (op, INFINITE, &result_json);
+    HcsCloseOperation (op);
+    print_hr ("HcsStartComputeSystem", FAILED (hr) ? hr : wait_hr, result_json);
+    if (FAILED (hr) || FAILED (wait_hr)) {
         std::cerr << "\nSTOP HERE: the VM was created but wouldn't start. Check\n"
-            "Event Viewer -> Applications and Services Logs -> Microsoft ->\n"
-            "Windows -> Hyper-V-Compute for the real underlying reason.\n";
-        HcsCloseComputeSystem(system_handle);
+                     "Event Viewer -> Applications and Services Logs -> Microsoft ->\n"
+                     "Windows -> Hyper-V-Compute for the real underlying reason.\n";
+        HcsCloseComputeSystem (system_handle);
         return 1;
     }
 
@@ -309,9 +324,9 @@ int main(int argc, char** argv) {
     // shrink it once you've confirmed your specific guest's real boot
     // time.
     std::cout << "\nWaiting 90s for the guest OS to finish booting before trying\n"
-        "PowerShell Direct (this guest was observed taking well over a\n"
-        "minute in prior testing)...\n";
-    Sleep(90000);
+                 "PowerShell Direct (this guest was observed taking well over a\n"
+                 "minute in prior testing)...\n";
+    Sleep (90000);
 
     // Look up the compute system's actual runtime VM GUID.
     // PowerShell Direct (Invoke-Command -VMId) needs THIS value, not
@@ -322,33 +337,35 @@ int main(int argc, char** argv) {
     // properties JSON isn't pinned down by SDK header comments, so this
     // tries a few likely candidates and prints the raw JSON either way
     // so you can see the real field name if all guesses miss.
-    op = HcsCreateOperation(nullptr, nullptr);
-    hr = HcsGetComputeSystemProperties(system_handle, op, nullptr);
-    result_json.clear();
-    wait_hr = wait_op(op, 10000, &result_json);
-    HcsCloseOperation(op);
-    print_hr("HcsGetComputeSystemProperties", FAILED(hr) ? hr : wait_hr, result_json);
+    op = HcsCreateOperation (nullptr, nullptr);
+    hr = HcsGetComputeSystemProperties (system_handle, op, nullptr);
+    result_json.clear ();
+    wait_hr = wait_op (op, 10000, &result_json);
+    HcsCloseOperation (op);
+    print_hr ("HcsGetComputeSystemProperties", FAILED (hr) ? hr : wait_hr, result_json);
 
-    std::string runtime_guid = extract_json_string_field(result_json, "RuntimeId");
-    if (runtime_guid.empty()) runtime_guid = extract_json_string_field(result_json, "Id");
-    if (runtime_guid.empty()) runtime_guid = extract_json_string_field(result_json, "SystemId");
-    if (runtime_guid.empty()) {
+    std::string runtime_guid = extract_json_string_field (result_json, "RuntimeId");
+    if (runtime_guid.empty ()) runtime_guid = extract_json_string_field (result_json, "Id");
+    if (runtime_guid.empty ()) runtime_guid = extract_json_string_field (result_json, "SystemId");
+    if (runtime_guid.empty ()) {
         std::cerr << "\nSTOP HERE: could not find a GUID field (tried RuntimeId, Id,\n"
-            "SystemId) in the properties JSON printed above. Look at that JSON by\n"
-            "eye for whatever field actually holds the VM GUID, or cross-check\n"
-            "with `hcsdiag list` run from a second window while this probe is\n"
-            "waiting (the compute system shows there as \"" << session_id << "\"\n"
-            "with some GUID next to it -- that GUID is what PowerShell Direct\n"
-            "needs). Once you know the right field name, fix extract_json_string_field's\n"
-            "call sites above (and the matching lookup in sandbox_hyperv.cpp's\n"
-            "create()).\n";
-    } else {
+                     "SystemId) in the properties JSON printed above. Look at that JSON by\n"
+                     "eye for whatever field actually holds the VM GUID, or cross-check\n"
+                     "with `hcsdiag list` run from a second window while this probe is\n"
+                     "waiting (the compute system shows there as \""
+                  << session_id << "\"\n"
+                                   "with some GUID next to it -- that GUID is what PowerShell Direct\n"
+                                   "needs). Once you know the right field name, fix extract_json_string_field's\n"
+                                   "call sites above (and the matching lookup in sandbox_hyperv.cpp's\n"
+                                   "create()).\n";
+    }
+    else {
         std::cout << "  -> runtime VM GUID: " << runtime_guid << "\n";
     }
 
-    if (!runtime_guid.empty()) {
+    if (!runtime_guid.empty ()) {
         std::cout << "\nRunning a command in the guest via PowerShell Direct "
-            "(Invoke-Command -VMId)...\n";
+                     "(Invoke-Command -VMId)...\n";
 
         // Remote script: list `net use` mappings and try `dir \\workspace\`,
         // same probe command as before, just executed via PowerShell
@@ -363,12 +380,12 @@ int main(int argc, char** argv) {
 
         std::ostringstream driver;
         driver << "$ErrorActionPreference = 'Stop';"
-               << "$sec = ConvertTo-SecureString " << ps_quote(guest_pass) << " -AsPlainText -Force;"
+               << "$sec = ConvertTo-SecureString " << ps_quote (guest_pass) << " -AsPlainText -Force;"
                << "$cred = New-Object System.Management.Automation.PSCredential("
-               << ps_quote(guest_user) << ", $sec);"
-               << "$sb = [ScriptBlock]::Create(" << ps_quote(remote_script) << ");"
+               << ps_quote (guest_user) << ", $sec);"
+               << "$sb = [ScriptBlock]::Create(" << ps_quote (remote_script) << ");"
                << "try {"
-               << "  $r = Invoke-Command -VMId " << ps_quote(runtime_guid)
+               << "  $r = Invoke-Command -VMId " << ps_quote (runtime_guid)
                << " -Credential $cred -ScriptBlock $sb -ErrorAction Stop;"
                << "  Write-Output $r"
                << "} catch {"
@@ -376,13 +393,13 @@ int main(int argc, char** argv) {
                << "    | ConvertTo-Json -Compress | Write-Output"
                << "}";
 
-        std::wstring script_w = utf8_to_wide(driver.str());
-        std::string encoded = base64_encode_utf16le(script_w);
+        std::wstring script_w = utf8_to_wide (driver.str ());
+        std::string encoded = base64_encode_utf16le (script_w);
         std::string cmdline_str = "pwsh.exe -NoProfile -NonInteractive -EncodedCommand " + encoded;
 
         std::cout << "(this runs as a HOST-side powershell.exe subprocess, driving the\n"
-            "guest via PowerShell Direct -- not another HCS call. If this hangs,\n"
-            "it's most likely still waiting on the guest to finish booting.)\n\n";
+                     "guest via PowerShell Direct -- not another HCS call. If this hangs,\n"
+                     "it's most likely still waiting on the guest to finish booting.)\n\n";
 
         // std::system() is fine here (unlike the real sandbox_hyperv.cpp's
         // exec(), which needs precise output capture + a timeout via
@@ -394,19 +411,19 @@ int main(int argc, char** argv) {
         // probe's small script, but if the remote_script above grows
         // much larger, switch to CreateProcessW directly (as
         // sandbox_hyperv.cpp's exec() already does) to avoid that cap.
-        int ps_rc = std::system(cmdline_str.c_str());
+        int ps_rc = std::system (cmdline_str.c_str ());
         std::cout << "\n(powershell.exe driver exited with code " << ps_rc << ")\n";
     }
 
     std::cout << "\nPress Enter to tear down the compute system...\n";
-    std::cin.get();
+    std::cin.get ();
 
-    op = HcsCreateOperation(nullptr, nullptr);
-    HcsTerminateComputeSystem(system_handle, op, nullptr);
-    wait_op(op, 30000, nullptr);
-    HcsCloseOperation(op);
-    HcsCloseComputeSystem(system_handle);
-    DeleteFileA(diff_vhd.c_str());
+    op = HcsCreateOperation (nullptr, nullptr);
+    HcsTerminateComputeSystem (system_handle, op, nullptr);
+    wait_op (op, 30000, nullptr);
+    HcsCloseOperation (op);
+    HcsCloseComputeSystem (system_handle);
+    DeleteFileA (diff_vhd.c_str ());
 
     std::cout << "Torn down and differencing disk deleted.\n";
     return 0;

@@ -27,10 +27,15 @@ namespace agent {
 namespace json {
 
 struct Value;
-using Array  = std::vector<Value>;
+using Array = std::vector<Value>;
 using Object = std::vector<std::pair<std::string, Value>>; // preserves insertion order
 
-enum class Type { Null, Bool, Number, String, Array, Object };
+enum class Type { Null,
+                  Bool,
+                  Number,
+                  String,
+                  Array,
+                  Object };
 
 struct Value {
     Type type = Type::Null;
@@ -40,30 +45,30 @@ struct Value {
     std::shared_ptr<Array> arr;
     std::shared_ptr<Object> obj;
 
-    bool is_null()   const { return type == Type::Null; }
-    bool is_object() const { return type == Type::Object; }
-    bool is_array()  const { return type == Type::Array; }
-    bool is_string() const { return type == Type::String; }
+    bool is_null () const { return type == Type::Null; }
+    bool is_object () const { return type == Type::Object; }
+    bool is_array () const { return type == Type::Array; }
+    bool is_string () const { return type == Type::String; }
 
     // Object lookup; returns a Null Value (not a throw) if the object
     // doesn't have the key or this Value isn't an object, so callers can
     // chain .get("a").get("b") without null-checking every hop.
-    Value const& get(std::string const& key) const;
+    Value const& get (std::string const& key) const;
 
-    std::string as_string(std::string const& fallback = "") const {
+    std::string as_string (std::string const& fallback = "") const {
         return type == Type::String ? str : fallback;
     }
-    double as_number(double fallback = 0.0) const {
+    double as_number (double fallback = 0.0) const {
         return type == Type::Number ? num : fallback;
     }
-    bool as_bool(bool fallback = false) const {
+    bool as_bool (bool fallback = false) const {
         return type == Type::Bool ? b : fallback;
     }
 };
 
 // Parses a full JSON document from `text`. Throws std::runtime_error with
 // a position-annotated message on malformed input.
-Value parse(std::string const& text);
+Value parse (std::string const& text);
 
 // Finds and parses the first top-level JSON object in `text`, tolerating
 // a surrounding ```json ... ``` or ``` ... ``` fence and leading/trailing
@@ -72,7 +77,7 @@ Value parse(std::string const& text);
 // Throws std::runtime_error only if a `{...}` span was found but failed
 // to parse as valid JSON (this is surfaced by tool_protocol.cpp as
 // ToolKind::ParseError instead of propagating the exception).
-Value find_and_parse_first_object(std::string const& text);
+Value find_and_parse_first_object (std::string const& text);
 
 } // namespace json
 } // namespace agent

@@ -16,15 +16,15 @@
 #include <thread>
 
 #ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#   define WIN32_LEAN_AND_MEAN
-#  endif
-#  ifndef NOMINMAX
-#   define NOMINMAX
-#  endif
-#  include <windows.h>
-#  include <shlwapi.h>
-#  pragma comment(lib, "shlwapi.lib")
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shlwapi.h>
+#pragma comment(lib, "shlwapi.lib")
 #endif
 
 namespace nf {
@@ -32,11 +32,11 @@ namespace agent {
 
 namespace {
 
-std::string make_session_id() {
+std::string make_session_id () {
     static std::mt19937_64 rng{std::random_device{}()};
     std::ostringstream oss;
-    oss << "nf-agent-" << std::hex << rng();
-    return oss.str();
+    oss << "nf-agent-" << std::hex << rng ();
+    return oss.str ();
 }
 
 // Fixed guest-side workspace directory that write_file()/read_file()
@@ -59,20 +59,20 @@ constexpr char kGuestWorkspaceDir[] = "C:\\nf_workspace";
 // utf8_to_wide in case future changes to this file need it back rather
 // than re-deriving MultiByteToWideChar/WideCharToMultiByte boilerplate
 // again.
-std::wstring utf8_to_wide(std::string const& s) {
-    if (s.empty()) return std::wstring();
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), len);
+std::wstring utf8_to_wide (std::string const& s) {
+    if (s.empty ()) return std::wstring ();
+    int len = MultiByteToWideChar (CP_UTF8, 0, s.data (), static_cast<int> (s.size ()), nullptr, 0);
+    std::wstring w (static_cast<size_t> (len), L'\0');
+    MultiByteToWideChar (CP_UTF8, 0, s.data (), static_cast<int> (s.size ()), w.data (), len);
     return w;
 }
 
-std::string wide_to_utf8(PCWSTR w) {
-    if (!w || !*w) return std::string();
-    int len = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return std::string();
-    std::string s(static_cast<size_t>(len - 1), '\0'); // len includes the null terminator
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), len, nullptr, nullptr);
+std::string wide_to_utf8 (PCWSTR w) {
+    if (!w || !*w) return std::string ();
+    int len = WideCharToMultiByte (CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return std::string ();
+    std::string s (static_cast<size_t> (len - 1), '\0'); // len includes the null terminator
+    WideCharToMultiByte (CP_UTF8, 0, w, -1, s.data (), len, nullptr, nullptr);
     return s;
 }
 
@@ -80,11 +80,13 @@ std::string wide_to_utf8(PCWSTR w) {
 // ('...'), the only quoting style with no backtick/escape-character
 // ambiguity in PowerShell -- the sole special case inside a single-
 // quoted literal is a literal single quote, escaped by doubling it.
-std::string ps_quote(std::string const& s) {
+std::string ps_quote (std::string const& s) {
     std::string out = "'";
     for (char c : s) {
-        if (c == '\'') out += "''";
-        else out += c;
+        if (c == '\'')
+            out += "''";
+        else
+            out += c;
     }
     out += "'";
     return out;
@@ -95,34 +97,35 @@ std::string ps_quote(std::string const& s) {
 // sequence, NOT UTF-8 -- this is a well-documented but easy-to-miss
 // PowerShell quirk; base64-encoding UTF-8 bytes here would make
 // powershell.exe silently misinterpret the script).
-std::string base64_encode_utf16le(std::wstring const& w) {
+std::string base64_encode_utf16le (std::wstring const& w) {
     static const char* kAlphabet =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     // wchar_t is UTF-16LE-compatible in practice on Windows (LE-native
     // platform), so we can treat each wchar_t as two raw bytes directly
     // rather than doing a separate UTF-16LE serialization pass.
-    std::vector<unsigned char> bytes(w.size() * 2);
-    for (size_t i = 0; i < w.size(); ++i) {
-        bytes[i * 2] = static_cast<unsigned char>(w[i] & 0xFF);
-        bytes[i * 2 + 1] = static_cast<unsigned char>((w[i] >> 8) & 0xFF);
+    std::vector<unsigned char> bytes (w.size () * 2);
+    for (size_t i = 0; i < w.size (); ++i) {
+        bytes[i * 2] = static_cast<unsigned char> (w[i] & 0xFF);
+        bytes[i * 2 + 1] = static_cast<unsigned char> ((w[i] >> 8) & 0xFF);
     }
     std::string out;
-    out.reserve(((bytes.size() + 2) / 3) * 4);
+    out.reserve (((bytes.size () + 2) / 3) * 4);
     size_t i = 0;
-    for (; i + 2 < bytes.size(); i += 3) {
+    for (; i + 2 < bytes.size (); i += 3) {
         unsigned int n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
         out += kAlphabet[(n >> 18) & 0x3F];
         out += kAlphabet[(n >> 12) & 0x3F];
         out += kAlphabet[(n >> 6) & 0x3F];
         out += kAlphabet[n & 0x3F];
     }
-    size_t remaining = bytes.size() - i;
+    size_t remaining = bytes.size () - i;
     if (remaining == 1) {
         unsigned int n = bytes[i] << 16;
         out += kAlphabet[(n >> 18) & 0x3F];
         out += kAlphabet[(n >> 12) & 0x3F];
         out += "==";
-    } else if (remaining == 2) {
+    }
+    else if (remaining == 2) {
         unsigned int n = (bytes[i] << 16) | (bytes[i + 1] << 8);
         out += kAlphabet[(n >> 18) & 0x3F];
         out += kAlphabet[(n >> 12) & 0x3F];
@@ -139,8 +142,8 @@ std::string base64_encode_utf16le(std::wstring const& w) {
 // UTF-16LE-specific encoding base64_encode_utf16le above produces --
 // different purpose, different input shape, so a separate function
 // rather than trying to generalize one into the other.
-std::string base64_decode(std::string const& in) {
-    auto decode_char = [](char c) -> int {
+std::string base64_decode (std::string const& in) {
+    auto decode_char = [] (char c) -> int {
         if (c >= 'A' && c <= 'Z') return c - 'A';
         if (c >= 'a' && c <= 'z') return c - 'a' + 26;
         if (c >= '0' && c <= '9') return c - '0' + 52;
@@ -149,16 +152,16 @@ std::string base64_decode(std::string const& in) {
         return -1; // '=' padding or invalid -- both handled by caller skipping
     };
     std::string out;
-    out.reserve(in.size() / 4 * 3 + 3);
+    out.reserve (in.size () / 4 * 3 + 3);
     int val = 0, bits = -8;
     for (char c : in) {
         if (c == '=' || c == '\r' || c == '\n' || c == ' ') continue;
-        int d = decode_char(c);
+        int d = decode_char (c);
         if (d < 0) continue; // skip anything unexpected rather than throwing
         val = (val << 6) + d;
         bits += 6;
         if (bits >= 0) {
-            out += static_cast<char>((val >> bits) & 0xFF);
+            out += static_cast<char> ((val >> bits) & 0xFF);
             bits -= 8;
         }
     }
@@ -178,26 +181,26 @@ std::string base64_decode(std::string const& in) {
 // Factored out of what was originally duplicated inline in exec()'s
 // first version, once create() needed the exact same
 // launch+capture+timeout pattern for its own New-VM driver script.
-bool run_pwsh_capture(std::string const& script, DWORD timeout_ms,
+bool run_pwsh_capture (std::string const& script, DWORD timeout_ms,
                        std::string& out_captured, bool* out_timed_out = nullptr) {
     if (out_timed_out) *out_timed_out = false;
 
     SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
+    sa.nLength = sizeof (sa);
     sa.bInheritHandle = TRUE;
     HANDLE stdout_read = nullptr, stdout_write = nullptr;
-    if (!CreatePipe(&stdout_read, &stdout_write, &sa, 0)) {
+    if (!CreatePipe (&stdout_read, &stdout_write, &sa, 0)) {
         return false;
     }
-    SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation (stdout_read, HANDLE_FLAG_INHERIT, 0);
 
     STARTUPINFOW si{};
-    si.cb = sizeof(si);
+    si.cb = sizeof (si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = stdout_write;
     si.hStdError = stdout_write; // merged; simpler than a second pipe
-                                  // for a value this codebase doesn't
-                                  // otherwise need split.
+                                 // for a value this codebase doesn't
+                                 // otherwise need split.
     si.hStdInput = nullptr;
     PROCESS_INFORMATION pi{};
 
@@ -207,18 +210,18 @@ bool run_pwsh_capture(std::string const& script, DWORD timeout_ms,
     // -EncodedCommand sidesteps a second, painful layer of host-shell
     // quoting entirely by passing the whole script as one opaque base64
     // blob with no shell-metacharacter surface at all.
-    std::wstring script_w = utf8_to_wide(script);
-    std::string encoded = base64_encode_utf16le(script_w);
+    std::wstring script_w = utf8_to_wide (script);
+    std::string encoded = base64_encode_utf16le (script_w);
     std::string cmdline_str = "pwsh.exe -NoProfile -NonInteractive -EncodedCommand " + encoded;
-    std::wstring cmdline_w = utf8_to_wide(cmdline_str);
-    std::vector<wchar_t> cmdline_buf(cmdline_w.begin(), cmdline_w.end());
-    cmdline_buf.push_back(L'\0');
+    std::wstring cmdline_w = utf8_to_wide (cmdline_str);
+    std::vector<wchar_t> cmdline_buf (cmdline_w.begin (), cmdline_w.end ());
+    cmdline_buf.push_back (L'\0');
 
-    BOOL created = CreateProcessW(nullptr, cmdline_buf.data(), nullptr, nullptr,
+    BOOL created = CreateProcessW (nullptr, cmdline_buf.data (), nullptr, nullptr,
                                    TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CloseHandle(stdout_write);
+    CloseHandle (stdout_write);
     if (!created) {
-        CloseHandle(stdout_read);
+        CloseHandle (stdout_read);
         return false;
     }
 
@@ -227,30 +230,30 @@ bool run_pwsh_capture(std::string const& script, DWORD timeout_ms,
     // deadlock this thread by filling the pipe buffer before
     // WaitForSingleObject returns.
     std::string captured;
-    std::thread reader([&]() {
+    std::thread reader ([&] () {
         char buf[4096];
         DWORD n = 0;
-        while (ReadFile(stdout_read, buf, sizeof(buf), &n, nullptr) && n > 0) {
-            captured.append(buf, n);
+        while (ReadFile (stdout_read, buf, sizeof (buf), &n, nullptr) && n > 0) {
+            captured.append (buf, n);
         }
     });
 
-    DWORD wait_rc = WaitForSingleObject(pi.hProcess, timeout_ms);
+    DWORD wait_rc = WaitForSingleObject (pi.hProcess, timeout_ms);
     bool timed_out = false;
     if (wait_rc == WAIT_TIMEOUT) {
         timed_out = true;
-        TerminateProcess(pi.hProcess, 1);
-        WaitForSingleObject(pi.hProcess, 5000);
+        TerminateProcess (pi.hProcess, 1);
+        WaitForSingleObject (pi.hProcess, 5000);
     }
     // reader's ReadFile loop unblocks on its own via EOF once the
     // process (and its inherited copy of stdout_write, already closed
     // on our side above) has no more open write handles -- true whether
     // the process exited normally or was just terminated above, so
     // join() here is always safe to call unconditionally.
-    reader.join();
-    CloseHandle(stdout_read);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    reader.join ();
+    CloseHandle (stdout_read);
+    CloseHandle (pi.hThread);
+    CloseHandle (pi.hProcess);
 
     out_captured = captured;
     if (out_timed_out) *out_timed_out = timed_out;
@@ -260,17 +263,17 @@ bool run_pwsh_capture(std::string const& script, DWORD timeout_ms,
 
 } // namespace
 
-HyperVSandbox::HyperVSandbox(std::string base_vhd_path, std::string guest_username, std::string guest_password)
-    : base_vhd_path_(std::move(base_vhd_path)),
-      guest_username_(std::move(guest_username)),
-      guest_password_(std::move(guest_password)) {}
+HyperVSandbox::HyperVSandbox (std::string base_vhd_path, std::string guest_username, std::string guest_password)
+    : base_vhd_path_ (std::move (base_vhd_path)),
+      guest_username_ (std::move (guest_username)),
+      guest_password_ (std::move (guest_password)) {}
 
-HyperVSandbox::~HyperVSandbox() {
-    if (created_) destroy();
+HyperVSandbox::~HyperVSandbox () {
+    if (created_) destroy ();
 }
 
-std::string HyperVSandbox::resolve_workspace_path(std::string const& workspace_root,
-                                                    std::string const& relative_path) {
+std::string HyperVSandbox::resolve_workspace_path (std::string const& workspace_root,
+                                                   std::string const& relative_path) {
     // Same contract/logic family as PodmanSandbox::resolve_workspace_path:
     // reject absolute paths and any ".." path component outright (this
     // check alone is sufficient and doesn't require realpath-style
@@ -280,32 +283,33 @@ std::string HyperVSandbox::resolve_workspace_path(std::string const& workspace_r
     // itself to be created fresh per-session with no pre-existing
     // reparse points, enforced by create() below rather than here).
 #ifndef _WIN32
-    (void)workspace_root; (void)relative_path;
+    (void) workspace_root;
+    (void) relative_path;
     return {}; // this backend only compiles/runs on Windows
 #else
-    if (relative_path.empty()) return {};
-    if (relative_path.size() >= 2 && relative_path[1] == ':') return {}; // "C:\..." absolute
-    if (relative_path.front() == '\\' || relative_path.front() == '/') return {};
+    if (relative_path.empty ()) return {};
+    if (relative_path.size () >= 2 && relative_path[1] == ':') return {}; // "C:\..." absolute
+    if (relative_path.front () == '\\' || relative_path.front () == '/') return {};
 
-    std::istringstream iss(relative_path);
+    std::istringstream iss (relative_path);
     std::string component;
-    char sep = (relative_path.find('\\') != std::string::npos) ? '\\' : '/';
-    while (std::getline(iss, component, sep)) {
+    char sep = (relative_path.find ('\\') != std::string::npos) ? '\\' : '/';
+    while (std::getline (iss, component, sep)) {
         if (component == "..") return {};
     }
 
     std::string root = workspace_root;
-    if (!root.empty() && root.back() != '\\' && root.back() != '/') root += '\\';
+    if (!root.empty () && root.back () != '\\' && root.back () != '/') root += '\\';
     std::string normalized_rel = relative_path;
-    for (auto& c : normalized_rel) if (c == '/') c = '\\';
+    for (auto& c : normalized_rel)
+        if (c == '/') c = '\\';
     return root + normalized_rel;
 #endif
 }
 
-bool HyperVSandbox::create_differencing_disk() {
+bool HyperVSandbox::create_differencing_disk () {
 #ifdef _WIN32
-    differencing_vhd_path_ = base_vhd_path_.substr(0, base_vhd_path_.find_last_of("\\/") + 1)
-                              + compute_system_id_ + ".vhdx";
+    differencing_vhd_path_ = base_vhd_path_.substr (0, base_vhd_path_.find_last_of ("\\/") + 1) + compute_system_id_ + ".vhdx";
     // Created via PowerShell (New-VHD -Differencing) rather than the
     // VirtDisk COM API (IVhdImage/OpenVirtualDisk) to keep the Win32
     // surface this file depends on smaller; PowerShell's Hyper-V module
@@ -326,9 +330,9 @@ bool HyperVSandbox::create_differencing_disk() {
     cmd << "pwsh.exe -NoProfile -NonInteractive -Command "
         << "\"New-VHD -Differencing -Path '" << differencing_vhd_path_
         << "' -ParentPath '" << base_vhd_path_ << "'\"";
-    int rc = std::system(cmd.str().c_str());
+    int rc = std::system (cmd.str ().c_str ());
     if (rc != 0) {
-        last_error_ = "New-VHD differencing disk creation failed (exit " + std::to_string(rc) + ")";
+        last_error_ = "New-VHD differencing disk creation failed (exit " + std::to_string (rc) + ")";
         return false;
     }
     return true;
@@ -337,34 +341,35 @@ bool HyperVSandbox::create_differencing_disk() {
 #endif
 }
 
-void HyperVSandbox::delete_differencing_disk() {
+void HyperVSandbox::delete_differencing_disk () {
 #ifdef _WIN32
-    if (!differencing_vhd_path_.empty()) {
-        DeleteFileA(differencing_vhd_path_.c_str());
+    if (!differencing_vhd_path_.empty ()) {
+        DeleteFileA (differencing_vhd_path_.c_str ());
     }
 #endif
 }
 
-bool HyperVSandbox::create(std::string const& workspace_host_dir, SandboxLimits const& limits) {
+bool HyperVSandbox::create (std::string const& workspace_host_dir, SandboxLimits const& limits) {
 #ifndef _WIN32
-    (void)workspace_host_dir; (void)limits;
+    (void) workspace_host_dir;
+    (void) limits;
     last_error_ = "HyperVSandbox is only supported on Windows";
     return false;
 #else
     workspace_host_dir_ = workspace_host_dir;
     limits_ = limits;
-    compute_system_id_ = make_session_id();
+    compute_system_id_ = make_session_id ();
 
-    if (!PathFileExistsA(workspace_host_dir_.c_str())) {
+    if (!PathFileExistsA (workspace_host_dir_.c_str ())) {
         last_error_ = "workspace_host_dir does not exist: " + workspace_host_dir_;
         return false;
     }
-    if (!PathFileExistsA(base_vhd_path_.c_str())) {
+    if (!PathFileExistsA (base_vhd_path_.c_str ())) {
         last_error_ = "hyperv_base_vhd not found: " + base_vhd_path_;
         return false;
     }
 
-    if (!create_differencing_disk()) return false;
+    if (!create_differencing_disk ()) return false;
 
     // One PowerShell script does New-VM (registers with VMMS, unlike the
     // old HcsCreateComputeSystem approach -- see header comment for why
@@ -389,14 +394,14 @@ bool HyperVSandbox::create(std::string const& workspace_host_dir, SandboxLimits 
     std::ostringstream script;
     script << "$ErrorActionPreference='Stop';"
            << "try {"
-           << "  New-VM -Name " << ps_quote(compute_system_id_)
-           << " -Generation 2 -MemoryStartupBytes " << (static_cast<int64_t>(limits.memory_mb) * 1024 * 1024)
-           << " -VHDPath " << ps_quote(differencing_vhd_path_)
-           << (limits.network_enabled ? std::string(" -SwitchName 'Default Switch'") : std::string())
+           << "  New-VM -Name " << ps_quote (compute_system_id_)
+           << " -Generation 2 -MemoryStartupBytes " << (static_cast<int64_t> (limits.memory_mb) * 1024 * 1024)
+           << " -VHDPath " << ps_quote (differencing_vhd_path_)
+           << (limits.network_enabled ? std::string (" -SwitchName 'Default Switch'") : std::string ())
            << " | Out-Null;"
-           << "  Set-VMProcessor -VMName " << ps_quote(compute_system_id_)
+           << "  Set-VMProcessor -VMName " << ps_quote (compute_system_id_)
            << " -Count " << limits.cpu_count << ";"
-           << "  Set-VMFirmware -VMName " << ps_quote(compute_system_id_) << " -EnableSecureBoot Off;"
+           << "  Set-VMFirmware -VMName " << ps_quote (compute_system_id_) << " -EnableSecureBoot Off;"
            // Secure Boot disabled: the differencing disk's parent
            // (base_vhd_path_) was validated in earlier manual testing
            // with Secure Boot ON and it worked, but that was against the
@@ -404,7 +409,7 @@ bool HyperVSandbox::create(std::string const& workspace_host_dir, SandboxLimits 
            // it off here removes one more variable from a
            // not-yet-fully-tested path. Revisit if the base image
            // actually requires Secure Boot to boot correctly.
-           << "  Get-VMIntegrationService -VMName " << ps_quote(compute_system_id_)
+           << "  Get-VMIntegrationService -VMName " << ps_quote (compute_system_id_)
            << " | Where-Object { $_.Id -like '*6C09BB55-D683-4DA0-8931-C9BF705F6480*' }"
            << " | Enable-VMIntegrationService;"
            // Matched by the Guest Service Interface's fixed service GUID
@@ -426,36 +431,37 @@ bool HyperVSandbox::create(std::string const& workspace_host_dir, SandboxLimits 
            // guest image from an earlier manual fix) are two separate
            // settings, which is why this is needed even though the
            // guest side was already fixed.
-           << "  Start-VM -Name " << ps_quote(compute_system_id_) << ";"
-           << "  $vm = Get-VM -Name " << ps_quote(compute_system_id_) << ";"
+           << "  Start-VM -Name " << ps_quote (compute_system_id_) << ";"
+           << "  $vm = Get-VM -Name " << ps_quote (compute_system_id_) << ";"
            << "  [PSCustomObject]@{ ok=$true; vm_id=$vm.Id.ToString(); error=$null } | ConvertTo-Json -Compress"
            << "} catch {"
            << "  [PSCustomObject]@{ ok=$false; vm_id=$null; error=$_.Exception.Message } | ConvertTo-Json -Compress"
            << "}";
 
     std::string create_result_json;
-    if (!run_pwsh_capture(script.str(), 120000, create_result_json)) {
+    if (!run_pwsh_capture (script.str (), 120000, create_result_json)) {
         last_error_ = "create(): failed to launch pwsh.exe driver for New-VM";
-        delete_differencing_disk();
+        delete_differencing_disk ();
         return false;
     }
 
     bool ok = false;
     std::string vm_id, err;
     try {
-        json::Value parsed = json::find_and_parse_first_object(create_result_json);
-        ok = parsed.get("ok").as_bool();
-        vm_id = parsed.get("vm_id").as_string();
-        err = parsed.get("error").as_string();
-    } catch (std::exception const& e) {
-        last_error_ = std::string("create(): could not parse New-VM driver output: ") + e.what() +
+        json::Value parsed = json::find_and_parse_first_object (create_result_json);
+        ok = parsed.get ("ok").as_bool ();
+        vm_id = parsed.get ("vm_id").as_string ();
+        err = parsed.get ("error").as_string ();
+    }
+    catch (std::exception const& e) {
+        last_error_ = std::string ("create(): could not parse New-VM driver output: ") + e.what () +
                       "; raw output: " + create_result_json;
-        delete_differencing_disk();
+        delete_differencing_disk ();
         return false;
     }
 
-    if (!ok || vm_id.empty()) {
-        last_error_ = "create(): New-VM/Start-VM failed: " + (err.empty() ? create_result_json : err);
+    if (!ok || vm_id.empty ()) {
+        last_error_ = "create(): New-VM/Start-VM failed: " + (err.empty () ? create_result_json : err);
         // Best-effort cleanup: New-VM may have partially registered the
         // VM even if a later step (Set-VMProcessor, Start-VM, ...)
         // failed inside the same try block -- Remove-VM here prevents an
@@ -465,9 +471,9 @@ bool HyperVSandbox::create(std::string const& workspace_host_dir, SandboxLimits 
         // return value is ignored) since create() is already returning
         // failure regardless.
         std::string cleanup_result;
-        run_pwsh_capture("Remove-VM -Name " + ps_quote(compute_system_id_) + " -Force -ErrorAction SilentlyContinue",
+        run_pwsh_capture ("Remove-VM -Name " + ps_quote (compute_system_id_) + " -Force -ErrorAction SilentlyContinue",
                           15000, cleanup_result);
-        delete_differencing_disk();
+        delete_differencing_disk ();
         return false;
     }
 
@@ -485,31 +491,35 @@ bool HyperVSandbox::create(std::string const& workspace_host_dir, SandboxLimits 
     // one still gets a real chance rather than a hardcoded timeout that
     // might be wrong for a different host/guest combination.
     {
-        const int max_poll_attempts = 24;      // 24 * 10s = 240s ceiling
+        const int max_poll_attempts = 24; // 24 * 10s = 240s ceiling
         bool ready = false;
         for (int attempt = 0; attempt < max_poll_attempts; ++attempt) {
             std::ostringstream probe;
             probe << "$ErrorActionPreference='Stop';"
                   << "try {"
-                  << "  $sec = ConvertTo-SecureString " << ps_quote(guest_password_) << " -AsPlainText -Force;"
+                  << "  $sec = ConvertTo-SecureString " << ps_quote (guest_password_) << " -AsPlainText -Force;"
                   << "  $cred = New-Object System.Management.Automation.PSCredential("
-                  << ps_quote(guest_username_) << ", $sec);"
-                  << "  Invoke-Command -VMId " << ps_quote(runtime_vm_guid_)
+                  << ps_quote (guest_username_) << ", $sec);"
+                  << "  Invoke-Command -VMId " << ps_quote (runtime_vm_guid_)
                   << " -Credential $cred -ScriptBlock { $true } -ErrorAction Stop | Out-Null;"
                   << "  [PSCustomObject]@{ ready=$true } | ConvertTo-Json -Compress"
                   << "} catch {"
                   << "  [PSCustomObject]@{ ready=$false } | ConvertTo-Json -Compress"
                   << "}";
             std::string probe_result;
-            run_pwsh_capture(probe.str(), 15000, probe_result);
+            run_pwsh_capture (probe.str (), 15000, probe_result);
             try {
-                json::Value parsed = json::find_and_parse_first_object(probe_result);
-                if (parsed.get("ready").as_bool()) { ready = true; break; }
-            } catch (std::exception const&) {
+                json::Value parsed = json::find_and_parse_first_object (probe_result);
+                if (parsed.get ("ready").as_bool ()) {
+                    ready = true;
+                    break;
+                }
+            }
+            catch (std::exception const&) {
                 // Treat a parse failure as "not ready yet" and keep polling
                 // rather than aborting create() over a transient hiccup.
             }
-            Sleep(10000);
+            Sleep (10000);
         }
         if (!ready) {
             last_error_ = "create(): VM started but PowerShell Direct never became reachable "
@@ -531,10 +541,10 @@ bool HyperVSandbox::create(std::string const& workspace_host_dir, SandboxLimits 
 #endif
 }
 
-ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
+ExecResult HyperVSandbox::exec (std::vector<std::string> const& argv) {
     ExecResult result;
 #ifndef _WIN32
-    (void)argv;
+    (void) argv;
     last_error_ = "HyperVSandbox is only supported on Windows";
     return result;
 #else
@@ -542,20 +552,20 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
         last_error_ = "exec() called before create() succeeded";
         return result;
     }
-    if (runtime_vm_guid_.empty()) {
+    if (runtime_vm_guid_.empty ()) {
         last_error_ = "exec() unavailable: runtime VM GUID was not determined during "
-                       "create() (see that method's last_error_ for why)";
+                      "create() (see that method's last_error_ for why)";
         return result;
     }
-    if (guest_username_.empty()) {
+    if (guest_username_.empty ()) {
         last_error_ = "exec() requires hyperv_guest_username/hyperv_guest_password to be "
-                       "set in agent config -- PowerShell Direct needs an authenticated "
-                       "guest logon, and a blank-password guest account will be rejected "
-                       "the same way (confirmed by hand: `net user <name> *` to set a real "
-                       "password fixed an identical rejection during manual testing)";
+                      "set in agent config -- PowerShell Direct needs an authenticated "
+                      "guest logon, and a blank-password guest account will be rejected "
+                      "the same way (confirmed by hand: `net user <name> *` to set a real "
+                      "password fixed an identical rejection during manual testing)";
         return result;
     }
-    if (argv.empty()) {
+    if (argv.empty ()) {
         last_error_ = "exec() called with empty argv (need at least an executable name)";
         return result;
     }
@@ -575,7 +585,7 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
     // that also captures stdout/stderr/exit code together the way this
     // needs.
     std::ostringstream script_args_decl;
-    for (size_t i = 0; i < argv.size(); ++i) {
+    for (size_t i = 0; i < argv.size (); ++i) {
         if (i) script_args_decl << ',';
         script_args_decl << "$a" << i;
     }
@@ -589,7 +599,7 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
     // exactly 3 characters before the space -- e.g. it would instead cut
     // into "$a10").
     std::ostringstream script_rest_args;
-    for (size_t i = 1; i < argv.size(); ++i) {
+    for (size_t i = 1; i < argv.size (); ++i) {
         if (i > 1) script_rest_args << ',';
         script_rest_args << "$a" << i;
     }
@@ -605,26 +615,29 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
     // first command if no write_file() call has happened yet to
     // implicitly create it via Copy-VMFile's -CreateFullPath.
     std::string remote_script =
-        "param(" + script_args_decl.str() + ")\n"
-        "$ErrorActionPreference = 'Continue'\n"
-        "$cwdErr = $null\n"
-        "try {\n"
-        "  New-Item -ItemType Directory -Force -Path '" + std::string(kGuestWorkspaceDir) + "' | Out-Null\n"
-        "  Set-Location '" + std::string(kGuestWorkspaceDir) + "'\n"
-        "} catch { $cwdErr = $_.Exception.Message }\n"
-        "$stdout = $null; $stderr = $null; $exitCode = -1\n"
-        "try {\n"
-        "  $psi = New-Object System.Diagnostics.ProcessStartInfo\n"
-        "  $psi.FileName = $a0\n"
-        "  $restArgs = @(" + script_rest_args.str() + ")\n"
-        "  $psi.Arguments = ($restArgs | ForEach-Object { '\"' + ($_ -replace '\"','\\\"') + '\"' }) -join ' '\n"
-        "  $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true\n"
-        "  $psi.UseShellExecute = $false\n"
-        "  $p = [System.Diagnostics.Process]::Start($psi)\n"
-        "  $stdout = $p.StandardOutput.ReadToEnd(); $stderr = $p.StandardError.ReadToEnd()\n"
-        "  $p.WaitForExit(); $exitCode = $p.ExitCode\n"
-        "} catch { $stderr = $_.Exception.Message; $exitCode = -1 }\n"
-        "[PSCustomObject]@{ stdout = $stdout; stderr = $stderr; exit_code = $exitCode; cwd_error = $cwdErr } | ConvertTo-Json -Compress\n";
+        "param(" + script_args_decl.str () + ")\n"
+                                             "$ErrorActionPreference = 'Continue'\n"
+                                             "$cwdErr = $null\n"
+                                             "try {\n"
+                                             "  New-Item -ItemType Directory -Force -Path '" +
+        std::string (kGuestWorkspaceDir) + "' | Out-Null\n"
+                                           "  Set-Location '" +
+        std::string (kGuestWorkspaceDir) + "'\n"
+                                           "} catch { $cwdErr = $_.Exception.Message }\n"
+                                           "$stdout = $null; $stderr = $null; $exitCode = -1\n"
+                                           "try {\n"
+                                           "  $psi = New-Object System.Diagnostics.ProcessStartInfo\n"
+                                           "  $psi.FileName = $a0\n"
+                                           "  $restArgs = @(" +
+        script_rest_args.str () + ")\n"
+                                  "  $psi.Arguments = ($restArgs | ForEach-Object { '\"' + ($_ -replace '\"','\\\"') + '\"' }) -join ' '\n"
+                                  "  $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true\n"
+                                  "  $psi.UseShellExecute = $false\n"
+                                  "  $p = [System.Diagnostics.Process]::Start($psi)\n"
+                                  "  $stdout = $p.StandardOutput.ReadToEnd(); $stderr = $p.StandardError.ReadToEnd()\n"
+                                  "  $p.WaitForExit(); $exitCode = $p.ExitCode\n"
+                                  "} catch { $stderr = $_.Exception.Message; $exitCode = -1 }\n"
+                                  "[PSCustomObject]@{ stdout = $stdout; stderr = $stderr; exit_code = $exitCode; cwd_error = $cwdErr } | ConvertTo-Json -Compress\n";
 
     // The host-side driver script: build the credential, dot-source the
     // remote script into an Invoke-Command call, print ONLY the inner
@@ -633,18 +646,18 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
     // the one line this side actually parses).
     std::ostringstream driver;
     driver << "$ErrorActionPreference = 'Stop';"
-           << "$sec = ConvertTo-SecureString " << ps_quote(guest_password_) << " -AsPlainText -Force;"
+           << "$sec = ConvertTo-SecureString " << ps_quote (guest_password_) << " -AsPlainText -Force;"
            << "$cred = New-Object System.Management.Automation.PSCredential("
-           << ps_quote(guest_username_) << ", $sec);"
-           << "$sb = [ScriptBlock]::Create(" << ps_quote(remote_script) << ");"
-           << "$argList = @(" ;
-    for (size_t i = 0; i < argv.size(); ++i) {
+           << ps_quote (guest_username_) << ", $sec);"
+           << "$sb = [ScriptBlock]::Create(" << ps_quote (remote_script) << ");"
+           << "$argList = @(";
+    for (size_t i = 0; i < argv.size (); ++i) {
         if (i) driver << ',';
-        driver << ps_quote(argv[i]);
+        driver << ps_quote (argv[i]);
     }
     driver << ");"
            << "try {"
-           << "  $r = Invoke-Command -VMId " << ps_quote(runtime_vm_guid_)
+           << "  $r = Invoke-Command -VMId " << ps_quote (runtime_vm_guid_)
            << " -Credential $cred -ScriptBlock $sb -ArgumentList $argList -ErrorAction Stop;"
            << "  Write-Output $r"
            << "} catch {"
@@ -652,25 +665,27 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
            << "    | ConvertTo-Json -Compress | Write-Output"
            << "}";
 
-    std::string driver_script = driver.str();
+    std::string driver_script = driver.str ();
 
     // Run the driver via the shared helper (factored out after create()
     // needed the identical launch+capture+timeout pattern for its own
     // New-VM driver script -- see run_pwsh_capture's doc comment).
     std::string captured_stdout;
     bool timed_out = false;
-    DWORD wait_ms = static_cast<DWORD>(limits_.timeout_sec) * 1000;
-    if (!run_pwsh_capture(driver_script, wait_ms, captured_stdout, &timed_out)) {
+    DWORD wait_ms = static_cast<DWORD> (limits_.timeout_sec) * 1000;
+    if (!run_pwsh_capture (driver_script, wait_ms, captured_stdout, &timed_out)) {
         if (timed_out) {
             result.timed_out = true;
-            last_error_ = "exec(): command exceeded timeout_sec=" + std::to_string(limits_.timeout_sec) +
+            last_error_ = "exec(): command exceeded timeout_sec=" + std::to_string (limits_.timeout_sec) +
                           " (host-side deadline on the pwsh.exe/Invoke-Command driver -- "
                           "this remains the primary timeout enforcement, same as the old "
                           "HcsCreateProcess path's rationale, since PowerShell Direct has no "
                           "built-in per-invocation timeout of its own either)";
-        } else {
+        }
+        else {
             last_error_ = "exec(): failed to launch host-side pwsh.exe driver, "
-                          "GetLastError=" + std::to_string(GetLastError());
+                          "GetLastError=" +
+                          std::to_string (GetLastError ());
         }
         return result;
     }
@@ -681,25 +696,26 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
     // document parse, since -EncodedCommand + -NoProfile suppresses most
     // but not guaranteed all extraneous output.
     try {
-        json::Value parsed = json::find_and_parse_first_object(captured_stdout);
-        if (parsed.is_null()) {
+        json::Value parsed = json::find_and_parse_first_object (captured_stdout);
+        if (parsed.is_null ()) {
             last_error_ = "exec(): could not find a JSON result object in the driver's output: " +
                           captured_stdout;
             return result;
         }
-        result.stdout_text = parsed.get("stdout").as_string();
-        result.stderr_text = parsed.get("stderr").as_string();
-        result.exit_code = static_cast<int>(parsed.get("exit_code").as_number(-1));
-        std::string cwd_error = parsed.get("cwd_error").as_string();
-        if (!cwd_error.empty()) {
+        result.stdout_text = parsed.get ("stdout").as_string ();
+        result.stderr_text = parsed.get ("stderr").as_string ();
+        result.exit_code = static_cast<int> (parsed.get ("exit_code").as_number (-1));
+        std::string cwd_error = parsed.get ("cwd_error").as_string ();
+        if (!cwd_error.empty ()) {
             // Surfaced but not fatal: the command may still have run in
             // whatever the guest's default cwd was. See remote_script's
             // comment above on why \\workspace\ is unverified.
             result.stderr_text = "[cwd warning: " + cwd_error + "] " + result.stderr_text;
         }
         result.launched = true;
-    } catch (std::exception const& e) {
-        last_error_ = std::string("exec(): failed to parse driver output as JSON: ") + e.what() +
+    }
+    catch (std::exception const& e) {
+        last_error_ = std::string ("exec(): failed to parse driver output as JSON: ") + e.what () +
                       "; raw output: " + captured_stdout;
     }
 
@@ -707,13 +723,14 @@ ExecResult HyperVSandbox::exec(std::vector<std::string> const& argv) {
 #endif
 }
 
-bool HyperVSandbox::write_file(std::string const& relative_path, std::string const& content) {
+bool HyperVSandbox::write_file (std::string const& relative_path, std::string const& content) {
 #ifndef _WIN32
-    (void)relative_path; (void)content;
+    (void) relative_path;
+    (void) content;
     last_error_ = "HyperVSandbox is only supported on Windows";
     return false;
 #else
-    if (!created_ || runtime_vm_guid_.empty()) {
+    if (!created_ || runtime_vm_guid_.empty ()) {
         last_error_ = "write_file() called before create() succeeded";
         return false;
     }
@@ -723,8 +740,8 @@ bool HyperVSandbox::write_file(std::string const& relative_path, std::string con
     // still reason about relative_path the same way, even though the
     // actual write now happens through a temp host file + Copy-VMFile
     // rather than a direct write into workspace_host_dir_.
-    std::string resolved_host_check = resolve_workspace_path(workspace_host_dir_, relative_path);
-    if (resolved_host_check.empty()) {
+    std::string resolved_host_check = resolve_workspace_path (workspace_host_dir_, relative_path);
+    if (resolved_host_check.empty ()) {
         last_error_ = "write_file: path escapes workspace or is invalid: " + relative_path;
         return false;
     }
@@ -736,20 +753,20 @@ bool HyperVSandbox::write_file(std::string const& relative_path, std::string con
     // control) rather than the system temp dir, purely so cleanup is one
     // DeleteFileA call using a path we already validated.
     std::string temp_host_path = workspace_host_dir_;
-    if (!temp_host_path.empty() && temp_host_path.back() != '\\' && temp_host_path.back() != '/') {
+    if (!temp_host_path.empty () && temp_host_path.back () != '\\' && temp_host_path.back () != '/') {
         temp_host_path += '\\';
     }
     temp_host_path += "._nf_write_staging.tmp";
     {
-        std::ofstream f(temp_host_path, std::ios::binary | std::ios::trunc);
+        std::ofstream f (temp_host_path, std::ios::binary | std::ios::trunc);
         if (!f) {
             last_error_ = "write_file: could not create staging file: " + temp_host_path;
             return false;
         }
-        f.write(content.data(), static_cast<std::streamsize>(content.size()));
+        f.write (content.data (), static_cast<std::streamsize> (content.size ()));
         if (!f) {
             last_error_ = "write_file: failed writing staging file: " + temp_host_path;
-            DeleteFileA(temp_host_path.c_str());
+            DeleteFileA (temp_host_path.c_str ());
             return false;
         }
     }
@@ -760,8 +777,9 @@ bool HyperVSandbox::write_file(std::string const& relative_path, std::string con
     // the guest, mirroring how the old VSMB approach preserved relative
     // structure under \\workspace\.
     std::string guest_rel = relative_path;
-    for (auto& c : guest_rel) if (c == '/') c = '\\';
-    std::string guest_dest = std::string(kGuestWorkspaceDir) + "\\" + guest_rel;
+    for (auto& c : guest_rel)
+        if (c == '/') c = '\\';
+    std::string guest_dest = std::string (kGuestWorkspaceDir) + "\\" + guest_rel;
 
     std::ostringstream script;
     script << "$ErrorActionPreference='Stop';"
@@ -770,9 +788,9 @@ bool HyperVSandbox::write_file(std::string const& relative_path, std::string con
            // "Cannot find a parameter matching parameter name 'VMId'"),
            // unlike Invoke-Command which supports both -VMId and
            // -VMName. Use -VMName (compute_system_id_) here instead.
-           << "  Copy-VMFile -VMName " << ps_quote(compute_system_id_)
-           << " -SourcePath " << ps_quote(temp_host_path)
-           << " -DestinationPath " << ps_quote(guest_dest)
+           << "  Copy-VMFile -VMName " << ps_quote (compute_system_id_)
+           << " -SourcePath " << ps_quote (temp_host_path)
+           << " -DestinationPath " << ps_quote (guest_dest)
            << " -FileSource Host -CreateFullPath -Force;"
            << "  [PSCustomObject]@{ ok=$true; error=$null } | ConvertTo-Json -Compress"
            << "} catch {"
@@ -780,48 +798,51 @@ bool HyperVSandbox::write_file(std::string const& relative_path, std::string con
            << "}";
 
     std::string captured;
-    bool ok_launch = run_pwsh_capture(script.str(), 30000, captured);
-    DeleteFileA(temp_host_path.c_str()); // staging file cleanup either way
+    bool ok_launch = run_pwsh_capture (script.str (), 30000, captured);
+    DeleteFileA (temp_host_path.c_str ()); // staging file cleanup either way
 
     if (!ok_launch) {
         last_error_ = "write_file(): failed to launch pwsh.exe driver for Copy-VMFile";
         return false;
     }
     try {
-        json::Value parsed = json::find_and_parse_first_object(captured);
-        bool ok = parsed.get("ok").as_bool();
+        json::Value parsed = json::find_and_parse_first_object (captured);
+        bool ok = parsed.get ("ok").as_bool ();
         if (!ok) {
-            last_error_ = "write_file(): Copy-VMFile failed: " + parsed.get("error").as_string();
+            last_error_ = "write_file(): Copy-VMFile failed: " + parsed.get ("error").as_string ();
             return false;
         }
         return true;
-    } catch (std::exception const& e) {
-        last_error_ = std::string("write_file(): could not parse Copy-VMFile driver output: ") +
-                      e.what() + "; raw output: " + captured;
+    }
+    catch (std::exception const& e) {
+        last_error_ = std::string ("write_file(): could not parse Copy-VMFile driver output: ") +
+                      e.what () + "; raw output: " + captured;
         return false;
     }
 #endif
 }
 
-bool HyperVSandbox::read_file(std::string const& relative_path, std::string& out_content) {
+bool HyperVSandbox::read_file (std::string const& relative_path, std::string& out_content) {
 #ifndef _WIN32
-    (void)relative_path; (void)out_content;
+    (void) relative_path;
+    (void) out_content;
     last_error_ = "HyperVSandbox is only supported on Windows";
     return false;
 #else
-    if (!created_ || runtime_vm_guid_.empty()) {
+    if (!created_ || runtime_vm_guid_.empty ()) {
         last_error_ = "read_file() called before create() succeeded";
         return false;
     }
-    std::string resolved_host_check = resolve_workspace_path(workspace_host_dir_, relative_path);
-    if (resolved_host_check.empty()) {
+    std::string resolved_host_check = resolve_workspace_path (workspace_host_dir_, relative_path);
+    if (resolved_host_check.empty ()) {
         last_error_ = "read_file: path escapes workspace or is invalid: " + relative_path;
         return false;
     }
 
     std::string guest_rel = relative_path;
-    for (auto& c : guest_rel) if (c == '/') c = '\\';
-    std::string guest_src = std::string(kGuestWorkspaceDir) + "\\" + guest_rel;
+    for (auto& c : guest_rel)
+        if (c == '/') c = '\\';
+    std::string guest_src = std::string (kGuestWorkspaceDir) + "\\" + guest_rel;
 
     // Copy-VMFile has NO guest-to-host direction on this Hyper-V version
     // at all -- confirmed by hand: "-FileSource Guest" is rejected
@@ -837,45 +858,46 @@ bool HyperVSandbox::read_file(std::string const& relative_path, std::string& out
     // arbitrary binary content too, not just text files.
     std::ostringstream script;
     script << "$ErrorActionPreference='Stop';"
-           << "$sec = ConvertTo-SecureString " << ps_quote(guest_password_) << " -AsPlainText -Force;"
+           << "$sec = ConvertTo-SecureString " << ps_quote (guest_password_) << " -AsPlainText -Force;"
            << "$cred = New-Object System.Management.Automation.PSCredential("
-           << ps_quote(guest_username_) << ", $sec);"
+           << ps_quote (guest_username_) << ", $sec);"
            << "try {"
-           << "  $r = Invoke-Command -VMId " << ps_quote(runtime_vm_guid_)
+           << "  $r = Invoke-Command -VMId " << ps_quote (runtime_vm_guid_)
            << " -Credential $cred -ScriptBlock {"
            << "    param($p);"
            << "    $bytes = [System.IO.File]::ReadAllBytes($p);"
            << "    [Convert]::ToBase64String($bytes)"
-           << "  } -ArgumentList " << ps_quote(guest_src) << " -ErrorAction Stop;"
+           << "  } -ArgumentList " << ps_quote (guest_src) << " -ErrorAction Stop;"
            << "  [PSCustomObject]@{ ok=$true; data_b64=$r; error=$null } | ConvertTo-Json -Compress"
            << "} catch {"
            << "  [PSCustomObject]@{ ok=$false; data_b64=$null; error=$_.Exception.Message } | ConvertTo-Json -Compress"
            << "}";
 
     std::string captured;
-    if (!run_pwsh_capture(script.str(), 30000, captured)) {
+    if (!run_pwsh_capture (script.str (), 30000, captured)) {
         last_error_ = "read_file(): failed to launch pwsh.exe driver for Invoke-Command";
         return false;
     }
     try {
-        json::Value parsed = json::find_and_parse_first_object(captured);
-        bool ok = parsed.get("ok").as_bool();
+        json::Value parsed = json::find_and_parse_first_object (captured);
+        bool ok = parsed.get ("ok").as_bool ();
         if (!ok) {
-            last_error_ = "read_file(): could not read file from guest: " + parsed.get("error").as_string();
+            last_error_ = "read_file(): could not read file from guest: " + parsed.get ("error").as_string ();
             return false;
         }
-        std::string data_b64 = parsed.get("data_b64").as_string();
-        out_content = base64_decode(data_b64);
+        std::string data_b64 = parsed.get ("data_b64").as_string ();
+        out_content = base64_decode (data_b64);
         return true;
-    } catch (std::exception const& e) {
-        last_error_ = std::string("read_file(): could not parse Invoke-Command driver output: ") +
-                      e.what() + "; raw output: " + captured;
+    }
+    catch (std::exception const& e) {
+        last_error_ = std::string ("read_file(): could not parse Invoke-Command driver output: ") +
+                      e.what () + "; raw output: " + captured;
         return false;
     }
 #endif
 }
 
-void HyperVSandbox::destroy() {
+void HyperVSandbox::destroy () {
 #ifdef _WIN32
     if (created_) {
         // Stop-VM -TurnOff (not the default graceful shutdown): mirrors
@@ -884,11 +906,11 @@ void HyperVSandbox::destroy() {
         // matters for a differencing disk that's about to be deleted
         // regardless of clean shutdown state.
         std::string result_json;
-        run_pwsh_capture(
-            "Stop-VM -Name " + ps_quote(compute_system_id_) + " -TurnOff -Force -ErrorAction SilentlyContinue; " +
-            "Remove-VM -Name " + ps_quote(compute_system_id_) + " -Force -ErrorAction SilentlyContinue",
+        run_pwsh_capture (
+            "Stop-VM -Name " + ps_quote (compute_system_id_) + " -TurnOff -Force -ErrorAction SilentlyContinue; " +
+                "Remove-VM -Name " + ps_quote (compute_system_id_) + " -Force -ErrorAction SilentlyContinue",
             30000, result_json);
-        delete_differencing_disk();
+        delete_differencing_disk ();
         created_ = false;
     }
 #endif

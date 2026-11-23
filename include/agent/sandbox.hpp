@@ -38,9 +38,9 @@ namespace agent {
 // Result of a single command execution inside the sandbox.
 // ---------------------------------------------------------------------------
 struct ExecResult {
-    bool        launched = false;   // false if the sandbox couldn't even start the process
-    int         exit_code = -1;     // process exit code (meaningless if !launched or timed_out)
-    bool        timed_out = false;
+    bool launched = false; // false if the sandbox couldn't even start the process
+    int exit_code = -1;    // process exit code (meaningless if !launched or timed_out)
+    bool timed_out = false;
     std::string stdout_text;
     std::string stderr_text;
 
@@ -48,7 +48,7 @@ struct ExecResult {
     // marker appended when truncation happened. Kept separate from the
     // untruncated fields above so callers can log the full output while
     // only feeding the truncated version back to the model's context.
-    std::string truncated_for_model(size_t max_bytes) const;
+    std::string truncated_for_model (size_t max_bytes) const;
 };
 
 // ---------------------------------------------------------------------------
@@ -59,11 +59,11 @@ struct ExecResult {
 // sandbox rather than silently ignore the limit.
 // ---------------------------------------------------------------------------
 struct SandboxLimits {
-    int      cpu_count      = 2;
-    int64_t  memory_mb      = 2048;
-    int      timeout_sec    = 60;     // per-command wall clock timeout
-    int64_t  disk_quota_mb  = 4096;   // workspace size cap, 0 = backend default
-    bool     network_enabled = false; // default deny; agent tasks rarely need it
+    int cpu_count = 2;
+    int64_t memory_mb = 2048;
+    int timeout_sec = 60;         // per-command wall clock timeout
+    int64_t disk_quota_mb = 4096; // workspace size cap, 0 = backend default
+    bool network_enabled = false; // default deny; agent tasks rarely need it
 };
 
 // ---------------------------------------------------------------------------
@@ -77,12 +77,12 @@ struct SandboxLimits {
 // ---------------------------------------------------------------------------
 class ISandbox {
 public:
-    virtual ~ISandbox() = default;
+    virtual ~ISandbox () = default;
 
     // Bring the sandbox up: create the container/VM, mount the workspace.
     // workspace_host_dir must already exist on the host. Returns false on
     // failure (check last_error()).
-    virtual bool create(std::string const& workspace_host_dir,
+    virtual bool create (std::string const& workspace_host_dir,
                          SandboxLimits const& limits) = 0;
 
     // Run a command inside the sandbox, cwd'd to the mounted workspace.
@@ -91,31 +91,31 @@ public:
     // features (pipes, globs) the agent loop wraps it as
     // {"/bin/sh", "-c", command_string} explicitly and visibly — see
     // agent_loop.cpp build_exec_argv().
-    virtual ExecResult exec(std::vector<std::string> const& argv) = 0;
+    virtual ExecResult exec (std::vector<std::string> const& argv) = 0;
 
     // Write a file into the workspace. path is relative to the workspace
     // root; backends must reject (return false) any path that escapes the
     // workspace (e.g. via "..", absolute paths, or symlink tricks).
-    virtual bool write_file(std::string const& relative_path,
+    virtual bool write_file (std::string const& relative_path,
                              std::string const& content) = 0;
 
     // Read a file back out of the workspace, subject to the same path
     // confinement as write_file(). Returns false if the path is invalid,
     // escapes the workspace, or the file doesn't exist.
-    virtual bool read_file(std::string const& relative_path,
+    virtual bool read_file (std::string const& relative_path,
                             std::string& out_content) = 0;
 
     // Tear down the container/VM. Safe to call multiple times.
-    virtual void destroy() = 0;
+    virtual void destroy () = 0;
 
     // Human-readable identifier of the concrete backend, e.g.
     // "podman" or "hyperv". Used for logging and for the
     // `{"tool":"exec", ...}` responses' "backend" field.
-    virtual const char* backend_name() const = 0;
+    virtual const char* backend_name () const = 0;
 
     // Last human-readable error, valid after any method above returns
     // false / a !launched ExecResult.
-    virtual std::string const& last_error() const = 0;
+    virtual std::string const& last_error () const = 0;
 };
 
 } // namespace agent

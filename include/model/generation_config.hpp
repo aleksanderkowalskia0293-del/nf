@@ -11,11 +11,11 @@
 namespace nf {
 
 struct GenerationConfig {
-    int   max_new_tokens = 128;
-    float temperature    = 0.8f;
-    float top_p          = 0.9f;
-    int   top_k          = 50;
-    bool  do_sample      = true;
+    int max_new_tokens = 128;
+    float temperature = 0.8f;
+    float top_p = 0.9f;
+    int top_k = 50;
+    bool do_sample = true;
 
     // ---- Repetition control ------------------------------------------------
     // Applied to raw logits, before temperature/top-k/top-p, in this order:
@@ -41,8 +41,8 @@ struct GenerationConfig {
     //     new tokens rather than suppressing repeats proportionally. Typical
     //     range 0.0–2.0.
     float repetition_penalty = 1.0f;
-    float frequency_penalty  = 0.0f;
-    float presence_penalty   = 0.0f;
+    float frequency_penalty = 0.0f;
+    float presence_penalty = 0.0f;
 
     // Blocks any repeat of an n-gram that has already occurred among the
     // generated tokens (checked against the last no_repeat_ngram_size-1
@@ -91,12 +91,12 @@ struct GenerationConfig {
     // output DISTRIBUTION (rejection sampling) but not the same RNG stream.
     // Ignored (plain decoding is used) when a GPU backend is active.
     int spec_draft_tokens = 0;
-    int spec_ngram_max    = 3;
-    int spec_ngram_min    = 2;
+    int spec_ngram_max = 3;
+    int spec_ngram_min = 2;
 
     // Optional streaming callback: called after each new token is sampled.
     // Returning false stops generation early.
-    std::function<bool(int /*token_id*/)> on_token;
+    std::function<bool (int /*token_id*/)> on_token;
 };
 
 } // namespace nf

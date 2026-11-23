@@ -86,23 +86,23 @@ public:
     // why this replaced HcsCreateProcess). The guest account must have a
     // non-blank password -- PowerShell Direct rejects blank-password
     // accounts.
-    HyperVSandbox(std::string base_vhd_path, std::string guest_username, std::string guest_password);
-    ~HyperVSandbox() override;
+    HyperVSandbox (std::string base_vhd_path, std::string guest_username, std::string guest_password);
+    ~HyperVSandbox () override;
 
-    bool create(std::string const& workspace_host_dir, SandboxLimits const& limits) override;
-    ExecResult exec(std::vector<std::string> const& argv) override;
-    bool write_file(std::string const& relative_path, std::string const& content) override;
-    bool read_file(std::string const& relative_path, std::string& out_content) override;
-    void destroy() override;
-    const char* backend_name() const override { return "hyperv"; }
-    std::string const& last_error() const override { return last_error_; }
+    bool create (std::string const& workspace_host_dir, SandboxLimits const& limits) override;
+    ExecResult exec (std::vector<std::string> const& argv) override;
+    bool write_file (std::string const& relative_path, std::string const& content) override;
+    bool read_file (std::string const& relative_path, std::string& out_content) override;
+    void destroy () override;
+    const char* backend_name () const override { return "hyperv"; }
+    std::string const& last_error () const override { return last_error_; }
 
     // Same path-confinement contract as PodmanSandbox::resolve_workspace_path
     // (".." / absolute-path / symlink-escape rejection); duplicated rather
     // than shared across the Windows/Linux compile boundary since the two
     // backends are never linked into the same TU guard.
-    static std::string resolve_workspace_path(std::string const& workspace_root,
-                                                std::string const& relative_path);
+    static std::string resolve_workspace_path (std::string const& workspace_root,
+                                               std::string const& relative_path);
 
 private:
     std::string base_vhd_path_;
@@ -127,8 +127,8 @@ private:
     bool created_ = false;
     mutable std::string last_error_;
 
-    bool create_differencing_disk();
-    void delete_differencing_disk();
+    bool create_differencing_disk ();
+    void delete_differencing_disk ();
 };
 
 } // namespace agent

@@ -14,7 +14,7 @@
 #include <vector>
 #include <map>
 
-namespace nf { 
+namespace nf {
 namespace backend {
 
 inline const char* kPackedCl = R"CLC(
@@ -155,116 +155,234 @@ void qgemm(__global const uchar* codes, __global const ushort* scales, __global 
 }
 )CLC";
 
-#define NF_CL_CHECK(x) do { cl_int e_ = (x); if (e_ != CL_SUCCESS) throw std::runtime_error(std::string(#x) + " failed: " + std::to_string(e_)); } while (0)
+#define NF_CL_CHECK(x)                                                                                         \
+    do {                                                                                                       \
+        cl_int e_ = (x);                                                                                       \
+        if (e_ != CL_SUCCESS) throw std::runtime_error (std::string (#x) + " failed: " + std::to_string (e_)); \
+    } while (0)
 
-struct PackedWeightCL { cl_mem codes{nullptr}, scales{nullptr}; int kind{0}, sfmt{0}, N{0}, K{0}, G{0}; int64_t rb{0}, nb{0}, bytes{0}; };
+struct PackedWeightCL {
+    cl_mem codes{nullptr}, scales{nullptr};
+    int kind{0}, sfmt{0}, N{0}, K{0}, G{0};
+    int64_t rb{0}, nb{0}, bytes{0};
+};
 
 class OpenCLPackedGemm {
 public:
-    cl_platform_id plat{}; cl_device_id dev{}; cl_context ctx{}; cl_command_queue q{};
+    cl_platform_id plat{};
+    cl_device_id dev{};
+    cl_context ctx{};
+    cl_command_queue q{};
     std::string device_name;
     bool owns_{true};
-    int ls_{64};                       // lanes per work-group used by kernels built after set_ls()
-    void set_ls(int v) { ls_ = v; }
-    int m1_nc_{0};                     // output columns per work-group for M == 1 (activation load shared across them); 0 = auto:
-                                       // 4 for int4 (measured win on Intel HD 4000), 1 otherwise (fp8/fp4/nf4 lose to register pressure at NC=4)
-    void set_m1_nc(int v) { m1_nc_ = v; }
+    int ls_{64}; // lanes per work-group used by kernels built after set_ls()
+    void set_ls (int v) { ls_ = v; }
+    int m1_nc_{0}; // output columns per work-group for M == 1 (activation load shared across them); 0 = auto:
+                   // 4 for int4 (measured win on Intel HD 4000), 1 otherwise (fp8/fp4/nf4 lose to register pressure at NC=4)
+    void set_m1_nc (int v) { m1_nc_ = v; }
     // Borrow an existing context/queue/device (used by OpenCLBackend); nothing is released on destruction except kernels.
-    OpenCLPackedGemm(cl_context c, cl_command_queue queue, cl_device_id d) : dev(d), ctx(c), q(queue), owns_(false) {
-        char nm[256] = {}; clGetDeviceInfo(dev, CL_DEVICE_NAME, sizeof nm, nm, nullptr); device_name = nm;
+    OpenCLPackedGemm (cl_context c, cl_command_queue queue, cl_device_id d) : dev (d), ctx (c), q (queue), owns_ (false) {
+        char nm[256] = {};
+        clGetDeviceInfo (dev, CL_DEVICE_NAME, sizeof nm, nm, nullptr);
+        device_name = nm;
     }
-    OpenCLPackedGemm(int platform_idx = 0, int device_idx = 0) {
-        cl_uint np = 0; NF_CL_CHECK(clGetPlatformIDs(0, nullptr, &np)); std::vector<cl_platform_id> ps(np); NF_CL_CHECK(clGetPlatformIDs(np, ps.data(), nullptr));
-        if (platform_idx >= (int)np) throw std::runtime_error("no such OpenCL platform");
+    OpenCLPackedGemm (int platform_idx = 0, int device_idx = 0) {
+        cl_uint np = 0;
+        NF_CL_CHECK (clGetPlatformIDs (0, nullptr, &np));
+        std::vector<cl_platform_id> ps (np);
+        NF_CL_CHECK (clGetPlatformIDs (np, ps.data (), nullptr));
+        if (platform_idx >= (int) np) throw std::runtime_error ("no such OpenCL platform");
         plat = ps[platform_idx];
-        cl_uint nd = 0; NF_CL_CHECK(clGetDeviceIDs(plat, CL_DEVICE_TYPE_ALL, 0, nullptr, &nd)); std::vector<cl_device_id> ds(nd); NF_CL_CHECK(clGetDeviceIDs(plat, CL_DEVICE_TYPE_ALL, nd, ds.data(), nullptr));
-        if (device_idx >= (int)nd) throw std::runtime_error("no such OpenCL device");
-        dev = ds[device_idx]; cl_int e;
-        ctx = clCreateContext(nullptr, 1, &dev, nullptr, nullptr, &e); NF_CL_CHECK(e);
-        q = clCreateCommandQueue(ctx, dev, CL_QUEUE_PROFILING_ENABLE, &e); NF_CL_CHECK(e);
-        char nm[256] = {}; clGetDeviceInfo(dev, CL_DEVICE_NAME, sizeof nm, nm, nullptr); device_name = nm;
+        cl_uint nd = 0;
+        NF_CL_CHECK (clGetDeviceIDs (plat, CL_DEVICE_TYPE_ALL, 0, nullptr, &nd));
+        std::vector<cl_device_id> ds (nd);
+        NF_CL_CHECK (clGetDeviceIDs (plat, CL_DEVICE_TYPE_ALL, nd, ds.data (), nullptr));
+        if (device_idx >= (int) nd) throw std::runtime_error ("no such OpenCL device");
+        dev = ds[device_idx];
+        cl_int e;
+        ctx = clCreateContext (nullptr, 1, &dev, nullptr, nullptr, &e);
+        NF_CL_CHECK (e);
+        q = clCreateCommandQueue (ctx, dev, CL_QUEUE_PROFILING_ENABLE, &e);
+        NF_CL_CHECK (e);
+        char nm[256] = {};
+        clGetDeviceInfo (dev, CL_DEVICE_NAME, sizeof nm, nm, nullptr);
+        device_name = nm;
     }
-    ~OpenCLPackedGemm() { for (auto& kv : kernels_) { clReleaseKernel(kv.second.first); clReleaseProgram(kv.second.second); } if (owns_) { clReleaseCommandQueue(q); clReleaseContext(ctx); } }
+    ~OpenCLPackedGemm () {
+        for (auto& kv : kernels_) {
+            clReleaseKernel (kv.second.first);
+            clReleaseProgram (kv.second.second);
+        }
+        if (owns_) {
+            clReleaseCommandQueue (q);
+            clReleaseContext (ctx);
+        }
+    }
 
-    struct DevInfo { int p{0}, d{0}; cl_device_type type{0}; std::string name, version; };
+    struct DevInfo {
+        int p{0}, d{0};
+        cl_device_type type{0};
+        std::string name, version;
+    };
     // All OpenCL platforms/devices on this machine (indices usable as `gpu_packed_test opencl <platform> <device>`).
-    static std::vector<DevInfo> enumerate() {
-        std::vector<DevInfo> out; cl_uint np = 0;
-        if (clGetPlatformIDs(0, nullptr, &np) != CL_SUCCESS || np == 0) return out;
-        std::vector<cl_platform_id> ps(np); clGetPlatformIDs(np, ps.data(), nullptr);
+    static std::vector<DevInfo> enumerate () {
+        std::vector<DevInfo> out;
+        cl_uint np = 0;
+        if (clGetPlatformIDs (0, nullptr, &np) != CL_SUCCESS || np == 0) return out;
+        std::vector<cl_platform_id> ps (np);
+        clGetPlatformIDs (np, ps.data (), nullptr);
         for (cl_uint p = 0; p < np; ++p) {
-            cl_uint nd = 0; if (clGetDeviceIDs(ps[p], CL_DEVICE_TYPE_ALL, 0, nullptr, &nd) != CL_SUCCESS || nd == 0) continue;
-            std::vector<cl_device_id> ds(nd); clGetDeviceIDs(ps[p], CL_DEVICE_TYPE_ALL, nd, ds.data(), nullptr);
+            cl_uint nd = 0;
+            if (clGetDeviceIDs (ps[p], CL_DEVICE_TYPE_ALL, 0, nullptr, &nd) != CL_SUCCESS || nd == 0) continue;
+            std::vector<cl_device_id> ds (nd);
+            clGetDeviceIDs (ps[p], CL_DEVICE_TYPE_ALL, nd, ds.data (), nullptr);
             for (cl_uint d = 0; d < nd; ++d) {
-                DevInfo i; i.p = (int)p; i.d = (int)d; char b[256] = {};
-                clGetDeviceInfo(ds[d], CL_DEVICE_TYPE, sizeof i.type, &i.type, nullptr);
-                clGetDeviceInfo(ds[d], CL_DEVICE_NAME, sizeof b, b, nullptr); i.name = b;
-                char v[128] = {}; clGetDeviceInfo(ds[d], CL_DEVICE_VERSION, sizeof v, v, nullptr); i.version = v; out.push_back(i);
+                DevInfo i;
+                i.p = (int) p;
+                i.d = (int) d;
+                char b[256] = {};
+                clGetDeviceInfo (ds[d], CL_DEVICE_TYPE, sizeof i.type, &i.type, nullptr);
+                clGetDeviceInfo (ds[d], CL_DEVICE_NAME, sizeof b, b, nullptr);
+                i.name = b;
+                char v[128] = {};
+                clGetDeviceInfo (ds[d], CL_DEVICE_VERSION, sizeof v, v, nullptr);
+                i.version = v;
+                out.push_back (i);
             }
         }
         return out;
     }
-    static int kind_of(uint8_t dt) {
-        switch (dt) { case NFW_DTYPE_INT8: return pk::K_INT8; case NFW_DTYPE_INT4: return pk::K_INT4; case NFW_DTYPE_FP8_E4M3: return pk::K_E4M3;
-                      case NFW_DTYPE_FP8_E5M2: return pk::K_E5M2; case NFW_DTYPE_FP4_E2M1: return pk::K_FP4; default: return pk::K_NF4; }
+    static int kind_of (uint8_t dt) {
+        switch (dt) {
+            case NFW_DTYPE_INT8: return pk::K_INT8;
+            case NFW_DTYPE_INT4: return pk::K_INT4;
+            case NFW_DTYPE_FP8_E4M3: return pk::K_E4M3;
+            case NFW_DTYPE_FP8_E5M2: return pk::K_E5M2;
+            case NFW_DTYPE_FP4_E2M1: return pk::K_FP4;
+            default: return pk::K_NF4;
+        }
     }
-    PackedWeightCL upload(uint8_t dt, uint8_t sfmt, int G, int N, int K, const uint8_t* codes, const uint16_t* scales) {
-        PackedWeightCL w; w.kind = kind_of(dt); w.sfmt = sfmt; w.N = N; w.K = K; w.G = G;
-        w.rb = quant::row_bytes(dt, K); w.nb = quant::blocks_per_row(K, G);
-        const size_t cb = (size_t)(w.rb * N), sb = (size_t)(w.nb * N) * 2; cl_int e;
-        w.codes  = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, cb, (void*)codes, &e);  NF_CL_CHECK(e);
-        w.scales = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sb, (void*)scales, &e); NF_CL_CHECK(e);
-        w.bytes = (int64_t)(cb + sb); return w;
+    PackedWeightCL upload (uint8_t dt, uint8_t sfmt, int G, int N, int K, const uint8_t* codes, const uint16_t* scales) {
+        PackedWeightCL w;
+        w.kind = kind_of (dt);
+        w.sfmt = sfmt;
+        w.N = N;
+        w.K = K;
+        w.G = G;
+        w.rb = quant::row_bytes (dt, K);
+        w.nb = quant::blocks_per_row (K, G);
+        const size_t cb = (size_t) (w.rb * N), sb = (size_t) (w.nb * N) * 2;
+        cl_int e;
+        w.codes = clCreateBuffer (ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, cb, (void*) codes, &e);
+        NF_CL_CHECK (e);
+        w.scales = clCreateBuffer (ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sb, (void*) scales, &e);
+        NF_CL_CHECK (e);
+        w.bytes = (int64_t) (cb + sb);
+        return w;
     }
-    void release(PackedWeightCL& w) { if (w.codes) clReleaseMemObject(w.codes); if (w.scales) clReleaseMemObject(w.scales); w = {}; }
+    void release (PackedWeightCL& w) {
+        if (w.codes) clReleaseMemObject (w.codes);
+        if (w.scales) clReleaseMemObject (w.scales);
+        w = {};
+    }
 
     // Y[M,N] (host) = X[M,K] (host) * W^T.  Returns kernel time in ms (device profiling).
-    double run(const PackedWeightCL& w, const float* X, int M, float* Y) {
-        cl_int e; cl_mem bx = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(float) * (size_t)M * w.K, (void*)X, &e); NF_CL_CHECK(e);
-        cl_mem by = clCreateBuffer(ctx, CL_MEM_WRITE_ONLY, sizeof(float) * (size_t)M * w.N, nullptr, &e); NF_CL_CHECK(e);
-        double ms = launch(w, bx, M, by);
-        NF_CL_CHECK(clEnqueueReadBuffer(q, by, CL_TRUE, 0, sizeof(float) * (size_t)M * w.N, Y, 0, nullptr, nullptr));
-        clReleaseMemObject(bx); clReleaseMemObject(by); return ms;
+    double run (const PackedWeightCL& w, const float* X, int M, float* Y) {
+        cl_int e;
+        cl_mem bx = clCreateBuffer (ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof (float) * (size_t) M * w.K, (void*) X, &e);
+        NF_CL_CHECK (e);
+        cl_mem by = clCreateBuffer (ctx, CL_MEM_WRITE_ONLY, sizeof (float) * (size_t) M * w.N, nullptr, &e);
+        NF_CL_CHECK (e);
+        double ms = launch (w, bx, M, by);
+        NF_CL_CHECK (clEnqueueReadBuffer (q, by, CL_TRUE, 0, sizeof (float) * (size_t) M * w.N, Y, 0, nullptr, nullptr));
+        clReleaseMemObject (bx);
+        clReleaseMemObject (by);
+        return ms;
     }
     // Kernel only, device buffers already resident (for benchmarking).
-    double launch(const PackedWeightCL& w, cl_mem bx, int M, cl_mem by) {
-        const int mt = (M == 1) ? 1 : pk::MT, nc = (M == 1) ? (m1_nc_ > 0 ? m1_nc_ : (w.kind == pk::K_INT4 ? 4 : 1)) : 1;     // M == 1: one row, several columns per work-group
-        cl_kernel k = kernel(w.kind, w.sfmt, mt, nc);
-        int Mi = M, Ki = w.K, Ni = w.N, Gi = w.G, rb = (int)w.rb, nb = (int)w.nb;
-        NF_CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem), &w.codes)); NF_CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_mem), &w.scales));
-        NF_CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_mem), &bx));      NF_CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_mem), &by));
-        NF_CL_CHECK(clSetKernelArg(k, 4, 4, &Mi)); NF_CL_CHECK(clSetKernelArg(k, 5, 4, &Ki)); NF_CL_CHECK(clSetKernelArg(k, 6, 4, &Ni));
-        NF_CL_CHECK(clSetKernelArg(k, 7, 4, &Gi)); NF_CL_CHECK(clSetKernelArg(k, 8, 4, &rb));  NF_CL_CHECK(clSetKernelArg(k, 9, 4, &nb));
-        size_t gs[2] = {(size_t)((w.N + nc - 1) / nc) * (size_t)ls_, (size_t)((M + mt - 1) / mt)}, ls[2] = {(size_t)ls_, 1}; cl_event ev;
-        NF_CL_CHECK(clEnqueueNDRangeKernel(q, k, 2, nullptr, gs, ls, 0, nullptr, &ev)); NF_CL_CHECK(clWaitForEvents(1, &ev));
-        cl_ulong t0, t1; clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, 8, &t0, nullptr); clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, 8, &t1, nullptr);
-        clReleaseEvent(ev); return (double)(t1 - t0) * 1e-6;
+    double launch (const PackedWeightCL& w, cl_mem bx, int M, cl_mem by) {
+        const int mt = (M == 1) ? 1 : pk::MT, nc = (M == 1) ? (m1_nc_ > 0 ? m1_nc_ : (w.kind == pk::K_INT4 ? 4 : 1)) : 1; // M == 1: one row, several columns per work-group
+        cl_kernel k = kernel (w.kind, w.sfmt, mt, nc);
+        int Mi = M, Ki = w.K, Ni = w.N, Gi = w.G, rb = (int) w.rb, nb = (int) w.nb;
+        NF_CL_CHECK (clSetKernelArg (k, 0, sizeof (cl_mem), &w.codes));
+        NF_CL_CHECK (clSetKernelArg (k, 1, sizeof (cl_mem), &w.scales));
+        NF_CL_CHECK (clSetKernelArg (k, 2, sizeof (cl_mem), &bx));
+        NF_CL_CHECK (clSetKernelArg (k, 3, sizeof (cl_mem), &by));
+        NF_CL_CHECK (clSetKernelArg (k, 4, 4, &Mi));
+        NF_CL_CHECK (clSetKernelArg (k, 5, 4, &Ki));
+        NF_CL_CHECK (clSetKernelArg (k, 6, 4, &Ni));
+        NF_CL_CHECK (clSetKernelArg (k, 7, 4, &Gi));
+        NF_CL_CHECK (clSetKernelArg (k, 8, 4, &rb));
+        NF_CL_CHECK (clSetKernelArg (k, 9, 4, &nb));
+        size_t gs[2] = {(size_t) ((w.N + nc - 1) / nc) * (size_t) ls_, (size_t) ((M + mt - 1) / mt)}, ls[2] = {(size_t) ls_, 1};
+        cl_event ev;
+        NF_CL_CHECK (clEnqueueNDRangeKernel (q, k, 2, nullptr, gs, ls, 0, nullptr, &ev));
+        NF_CL_CHECK (clWaitForEvents (1, &ev));
+        cl_ulong t0, t1;
+        clGetEventProfilingInfo (ev, CL_PROFILING_COMMAND_START, 8, &t0, nullptr);
+        clGetEventProfilingInfo (ev, CL_PROFILING_COMMAND_END, 8, &t1, nullptr);
+        clReleaseEvent (ev);
+        return (double) (t1 - t0) * 1e-6;
     }
     // Capabilities worth reporting per device (Phase-4 requirement)
-    std::string caps() const {
-        char buf[512]; size_t wg = 0; cl_ulong lm = 0; cl_uint cu = 0; char ext[4096] = {};
-        clGetDeviceInfo(dev, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof wg, &wg, nullptr); clGetDeviceInfo(dev, CL_DEVICE_LOCAL_MEM_SIZE, sizeof lm, &lm, nullptr);
-        clGetDeviceInfo(dev, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof cu, &cu, nullptr); clGetDeviceInfo(dev, CL_DEVICE_EXTENSIONS, sizeof ext - 1, ext, nullptr);
-        std::snprintf(buf, sizeof buf, "CUs=%u max_wg=%zu local_mem=%llu KB fp16=%s subgroups=%s", cu, wg, (unsigned long long)(lm / 1024),
-                      std::strstr(ext, "cl_khr_fp16") ? "yes" : "no", std::strstr(ext, "cl_khr_subgroups") || std::strstr(ext, "cl_intel_subgroups") ? "yes" : "no");
+    std::string caps () const {
+        char buf[512];
+        size_t wg = 0;
+        cl_ulong lm = 0;
+        cl_uint cu = 0;
+        char ext[4096] = {};
+        clGetDeviceInfo (dev, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof wg, &wg, nullptr);
+        clGetDeviceInfo (dev, CL_DEVICE_LOCAL_MEM_SIZE, sizeof lm, &lm, nullptr);
+        clGetDeviceInfo (dev, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof cu, &cu, nullptr);
+        clGetDeviceInfo (dev, CL_DEVICE_EXTENSIONS, sizeof ext - 1, ext, nullptr);
+        std::snprintf (buf, sizeof buf, "CUs=%u max_wg=%zu local_mem=%llu KB fp16=%s subgroups=%s", cu, wg, (unsigned long long) (lm / 1024),
+                       std::strstr (ext, "cl_khr_fp16") ? "yes" : "no", std::strstr (ext, "cl_khr_subgroups") || std::strstr (ext, "cl_intel_subgroups") ? "yes" : "no");
         return buf;
     }
-    std::string kernel_info(int kind, int sfmt, int mt = pk::MT, int nc = 1) {   // register / local-memory use as reported by the driver
-        cl_kernel k = kernel(kind, sfmt, mt, nc); size_t wg = 0; cl_ulong lm = 0, pm = 0; char b[256];
-        clGetKernelWorkGroupInfo(k, dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof wg, &wg, nullptr); clGetKernelWorkGroupInfo(k, dev, CL_KERNEL_LOCAL_MEM_SIZE, sizeof lm, &lm, nullptr);
-        clGetKernelWorkGroupInfo(k, dev, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof pm, &pm, nullptr);
-        std::snprintf(b, sizeof b, "kernel max_wg=%zu local=%llu B private=%llu B", wg, (unsigned long long)lm, (unsigned long long)pm); return b;
+    std::string kernel_info (int kind, int sfmt, int mt = pk::MT, int nc = 1) { // register / local-memory use as reported by the driver
+        cl_kernel k = kernel (kind, sfmt, mt, nc);
+        size_t wg = 0;
+        cl_ulong lm = 0, pm = 0;
+        char b[256];
+        clGetKernelWorkGroupInfo (k, dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof wg, &wg, nullptr);
+        clGetKernelWorkGroupInfo (k, dev, CL_KERNEL_LOCAL_MEM_SIZE, sizeof lm, &lm, nullptr);
+        clGetKernelWorkGroupInfo (k, dev, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof pm, &pm, nullptr);
+        std::snprintf (b, sizeof b, "kernel max_wg=%zu local=%llu B private=%llu B", wg, (unsigned long long) lm, (unsigned long long) pm);
+        return b;
     }
+
 private:
     std::map<long long, std::pair<cl_kernel, cl_program>> kernels_;
-    cl_kernel kernel(int kind, int sfmt, int mt = pk::MT, int nc = 1) {
-        const long long key = (long long)(kind * 2 + sfmt) | ((long long)ls_ << 8) | ((long long)mt << 24) | ((long long)nc << 32); auto it = kernels_.find(key); if (it != kernels_.end()) return it->second.first;
-        std::string nf4; { char b[64]; const float* t = quant::nf4_table(); for (int i = 0; i < 16; ++i) { std::snprintf(b, sizeof b, "%.9ef%s", t[i], i < 15 ? "," : ""); nf4 += b; } }
-        std::string opts = "-cl-std=CL1.2 -DKIND=" + std::to_string(kind) + " -DSFMT=" + std::to_string(sfmt) + " -DMT=" + std::to_string(mt) + " -DNC=" + std::to_string(nc) + " -DLS=" + std::to_string(ls_) + " -DNF4_TABLE=" + nf4;
-        const char* src = kPackedCl; cl_int e; cl_program p = clCreateProgramWithSource(ctx, 1, &src, nullptr, &e); NF_CL_CHECK(e);
-        e = clBuildProgram(p, 1, &dev, opts.c_str(), nullptr, nullptr);
-        if (e != CL_SUCCESS) { size_t n = 0; clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &n); std::string log(n, 0); clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, n, &log[0], nullptr); throw std::runtime_error("OpenCL build failed:\n" + log); }
-        cl_kernel k = clCreateKernel(p, "qgemm", &e); NF_CL_CHECK(e); kernels_[key] = {k, p}; return k;
+    cl_kernel kernel (int kind, int sfmt, int mt = pk::MT, int nc = 1) {
+        const long long key = (long long) (kind * 2 + sfmt) | ((long long) ls_ << 8) | ((long long) mt << 24) | ((long long) nc << 32);
+        auto it = kernels_.find (key);
+        if (it != kernels_.end ()) return it->second.first;
+        std::string nf4;
+        {
+            char b[64];
+            const float* t = quant::nf4_table ();
+            for (int i = 0; i < 16; ++i) {
+                std::snprintf (b, sizeof b, "%.9ef%s", t[i], i < 15 ? "," : "");
+                nf4 += b;
+            }
+        }
+        std::string opts = "-cl-std=CL1.2 -DKIND=" + std::to_string (kind) + " -DSFMT=" + std::to_string (sfmt) + " -DMT=" + std::to_string (mt) + " -DNC=" + std::to_string (nc) + " -DLS=" + std::to_string (ls_) + " -DNF4_TABLE=" + nf4;
+        const char* src = kPackedCl;
+        cl_int e;
+        cl_program p = clCreateProgramWithSource (ctx, 1, &src, nullptr, &e);
+        NF_CL_CHECK (e);
+        e = clBuildProgram (p, 1, &dev, opts.c_str (), nullptr, nullptr);
+        if (e != CL_SUCCESS) {
+            size_t n = 0;
+            clGetProgramBuildInfo (p, dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &n);
+            std::string log (n, 0);
+            clGetProgramBuildInfo (p, dev, CL_PROGRAM_BUILD_LOG, n, &log[0], nullptr);
+            throw std::runtime_error ("OpenCL build failed:\n" + log);
+        }
+        cl_kernel k = clCreateKernel (p, "qgemm", &e);
+        NF_CL_CHECK (e);
+        kernels_[key] = {k, p};
+        return k;
     }
 };
 

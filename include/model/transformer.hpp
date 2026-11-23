@@ -43,10 +43,10 @@ namespace nf {
 // ---------------------------------------------------------------------------
 namespace sampler {
 
-inline int argmax(Tensor const& logits) {
-    float const* p = logits.data_ptr();
-    int n = (int)logits.numel();
-    return (int)(std::max_element(p, p + n) - p);
+inline int argmax (Tensor const& logits) {
+    float const* p = logits.data_ptr ();
+    int n = (int) logits.numel ();
+    return (int) (std::max_element (p, p + n) - p);
 }
 
 // Apply repetition/frequency/presence penalties to raw logits in-place,
@@ -54,18 +54,17 @@ inline int argmax(Tensor const& logits) {
 // GenerationConfig's field comments for why prompt tokens are excluded).
 // Order matches common inference-server convention: multiplicative
 // repetition_penalty first, then additive frequency/presence penalties.
-inline void apply_repetition_penalties(Tensor& logits,
+inline void apply_repetition_penalties (Tensor& logits,
                                         std::vector<int> const& token_counts,
                                         float repetition_penalty,
                                         float frequency_penalty,
-                                        float presence_penalty)
-{
+                                        float presence_penalty) {
     if (repetition_penalty == 1.0f && frequency_penalty == 0.0f && presence_penalty == 0.0f)
         return; // fast path: no-op when all penalties are at their defaults
 
-    float* p = logits.data_ptr();
-    int n = (int)logits.numel();
-    int hist_n = (int)token_counts.size();
+    float* p = logits.data_ptr ();
+    int n = (int) logits.numel ();
+    int hist_n = (int) token_counts.size ();
     for (int id = 0; id < n && id < hist_n; ++id) {
         int count = token_counts[id];
         if (count <= 0) continue;
@@ -75,10 +74,10 @@ inline void apply_repetition_penalties(Tensor& logits,
             // logits by multiplying, so the penalty always pushes the
             // logit DOWN regardless of its sign.
             p[id] = (p[id] > 0.f) ? (p[id] / repetition_penalty)
-                                   : (p[id] * repetition_penalty);
+                                  : (p[id] * repetition_penalty);
         }
         if (frequency_penalty != 0.0f) {
-            p[id] -= frequency_penalty * (float)count;
+            p[id] -= frequency_penalty * (float) count;
         }
         if (presence_penalty != 0.0f) {
             p[id] -= presence_penalty;
@@ -92,32 +91,34 @@ inline void apply_repetition_penalties(Tensor& logits,
 // token that would recreate an n-gram whose first (n-1) tokens match the
 // most recent (n-1) generated tokens. No-op if n <= 0 or not enough tokens
 // have been generated yet to form a window.
-inline void block_repeated_ngrams(Tensor& logits,
+inline void block_repeated_ngrams (Tensor& logits,
                                    std::vector<int> const& generated,
-                                   int n)
-{
+                                   int n) {
     if (n <= 1) return;
-    int gen_n = (int)generated.size();
+    int gen_n = (int) generated.size ();
     if (gen_n < n - 1) return;
 
     // The (n-1)-token suffix that would become the start of a new n-gram
     // if we picked some next token.
-    std::vector<int> suffix(generated.end() - (n - 1), generated.end());
+    std::vector<int> suffix (generated.end () - (n - 1), generated.end ());
 
-    float* p = logits.data_ptr();
-    int vocab_n = (int)logits.numel();
+    float* p = logits.data_ptr ();
+    int vocab_n = (int) logits.numel ();
 
     // Scan every historical n-gram; if its first (n-1) tokens match
     // `suffix`, its last token is now forbidden as the next pick.
     for (int start = 0; start + n <= gen_n; ++start) {
         bool match = true;
         for (int k = 0; k < n - 1; ++k) {
-            if (generated[start + k] != suffix[k]) { match = false; break; }
+            if (generated[start + k] != suffix[k]) {
+                match = false;
+                break;
+            }
         }
         if (!match) continue;
         int forbidden = generated[start + n - 1];
         if (forbidden >= 0 && forbidden < vocab_n) {
-            p[forbidden] = -std::numeric_limits<float>::infinity();
+            p[forbidden] = -std::numeric_limits<float>::infinity ();
         }
     }
 }
@@ -126,10 +127,9 @@ inline void block_repeated_ngrams(Tensor& logits,
 // `logits` holds the probability distribution that sample() draws from.
 // Returns false if the filtered mass collapsed to ~0 (callers then fall back
 // to argmax, exactly as sample() always has). Requires temperature > 0.
-inline bool filter_probs(Tensor& logits, float temperature, float top_p, int top_k)
-{
-    int n = (int)logits.numel();
-    float* p = logits.data_ptr();
+inline bool filter_probs (Tensor& logits, float temperature, float top_p, int top_k) {
+    int n = (int) logits.numel ();
+    float* p = logits.data_ptr ();
 
     // Temperature scaling
     for (int i = 0; i < n; ++i) p[i] /= temperature;
@@ -139,7 +139,7 @@ inline bool filter_probs(Tensor& logits, float temperature, float top_p, int top
     // [vocab_size] vector, run once per generated token, already back on
     // host after the LM-head matmul above — round-tripping it to device and
     // back would add transfer overhead with no parallelism win at this size.
-    ops::softmax_inplace(logits);
+    ops::softmax_inplace (logits);
 
     // Top-k / top-p WITHOUT sorting the whole vocabulary (150k entries * 2 sorts
     // per token before). One reusable index buffer; top-k uses nth_element
@@ -147,32 +147,36 @@ inline bool filter_probs(Tensor& logits, float temperature, float top_p, int top
     // growing the sorted window geometrically. Selection semantics are unchanged.
     if ((top_k > 0 && top_k < n) || top_p < 1.f) {
         static thread_local std::vector<int> idx;
-        idx.resize((size_t)n);
-        std::iota(idx.begin(), idx.end(), 0);
-        auto cmp = [p](int a, int b) { return p[a] > p[b]; };
+        idx.resize ((size_t) n);
+        std::iota (idx.begin (), idx.end (), 0);
+        auto cmp = [p] (int a, int b) { return p[a] > p[b]; };
 
         // Top-k: zero out everything outside the k highest-probability tokens
         if (top_k > 0 && top_k < n) {
-            std::nth_element(idx.begin(), idx.begin() + top_k, idx.end(), cmp);
+            std::nth_element (idx.begin (), idx.begin () + top_k, idx.end (), cmp);
             for (int i = top_k; i < n; ++i) p[idx[i]] = 0.f;
-            idx.resize((size_t)top_k);          // survivors; everything else is already 0
+            idx.resize ((size_t) top_k); // survivors; everything else is already 0
         }
 
         // Top-p (nucleus): keep the smallest set of tokens whose cumulative
         // probability exceeds top_p.
         if (top_p < 1.f) {
-            const size_t m = idx.size();
+            const size_t m = idx.size ();
             size_t sorted = 0, chunk = 64, cut = m;
             float cum = 0.f;
             bool found = false;
             while (sorted < m && !found) {
-                size_t upto = std::min(m, sorted + chunk);
+                size_t upto = std::min (m, sorted + chunk);
                 if (upto < m)
-                    std::nth_element(idx.begin() + sorted, idx.begin() + upto, idx.end(), cmp);
-                std::sort(idx.begin() + sorted, idx.begin() + upto, cmp);
+                    std::nth_element (idx.begin () + sorted, idx.begin () + upto, idx.end (), cmp);
+                std::sort (idx.begin () + sorted, idx.begin () + upto, cmp);
                 for (size_t i = sorted; i < upto; ++i) {
                     cum += p[idx[i]];
-                    if (cum > top_p && i > 0) { cut = i; found = true; break; }
+                    if (cum > top_p && i > 0) {
+                        cut = i;
+                        found = true;
+                        break;
+                    }
                 }
                 sorted = upto;
                 chunk *= 4;
@@ -192,18 +196,17 @@ inline bool filter_probs(Tensor& logits, float temperature, float top_p, int top
 
 // Apply temperature, top-k, top-p filtering, then draw one sample.
 // logits tensor is modified in-place.
-inline int sample(Tensor& logits, float temperature, float top_p, int top_k,
-                  std::mt19937& rng)
-{
-    int n = (int)logits.numel();
-    float* p = logits.data_ptr();
+inline int sample (Tensor& logits, float temperature, float top_p, int top_k,
+                   std::mt19937& rng) {
+    int n = (int) logits.numel ();
+    float* p = logits.data_ptr ();
 
-    if (temperature <= 0.f) return argmax(logits);
-    if (!filter_probs(logits, temperature, top_p, top_k)) return argmax(logits);
+    if (temperature <= 0.f) return argmax (logits);
+    if (!filter_probs (logits, temperature, top_p, top_k)) return argmax (logits);
 
     // Categorical sample
-    std::uniform_real_distribution<float> dist(0.f, 1.f);
-    float u = dist(rng), cum = 0.f;
+    std::uniform_real_distribution<float> dist (0.f, 1.f);
+    float u = dist (rng), cum = 0.f;
     for (int i = 0; i < n; ++i) {
         cum += p[i];
         if (u <= cum) return i;
@@ -227,38 +230,40 @@ inline int sample(Tensor& logits, float temperature, float top_p, int top_k,
 // changes speed, not the output distribution.
 //
 // Returns the token to commit; `accepted` says whether it is the draft.
-inline int speculative_verify(Tensor& logits, int draft_tok, bool greedy,
-                              float temperature, float top_p, int top_k,
-                              std::mt19937& rng, bool& accepted)
-{
-    int n = (int)logits.numel();
+inline int speculative_verify (Tensor& logits, int draft_tok, bool greedy,
+                               float temperature, float top_p, int top_k,
+                               std::mt19937& rng, bool& accepted) {
+    int n = (int) logits.numel ();
 
-    if (greedy || temperature <= 0.f || !filter_probs(logits, temperature, top_p, top_k)) {
+    if (greedy || temperature <= 0.f || !filter_probs (logits, temperature, top_p, top_k)) {
         // Deterministic path (also sample()'s degenerate-mass fallback).
-        int t = argmax(logits);
+        int t = argmax (logits);
         accepted = (t == draft_tok);
         return t;
     }
 
-    float* p = logits.data_ptr();
+    float* p = logits.data_ptr ();
     const bool in_range = draft_tok >= 0 && draft_tok < n;
-    std::uniform_real_distribution<float> dist(0.f, 1.f);
+    std::uniform_real_distribution<float> dist (0.f, 1.f);
 
-    if (in_range && dist(rng) < p[draft_tok]) { accepted = true; return draft_tok; }
+    if (in_range && dist (rng) < p[draft_tok]) {
+        accepted = true;
+        return draft_tok;
+    }
     accepted = false;
 
     // Residual distribution: p with the rejected draft token removed.
     if (in_range) p[draft_tok] = 0.f;
     float sum = 0.f;
     for (int i = 0; i < n; ++i) sum += p[i];
-    if (sum < 1e-9f) return argmax(logits);   // draft held ~all the mass; float edge case
-    float u = dist(rng) * sum, cum = 0.f;
+    if (sum < 1e-9f) return argmax (logits); // draft held ~all the mass; float edge case
+    float u = dist (rng) * sum, cum = 0.f;
     for (int i = 0; i < n; ++i) {
         if (p[i] <= 0.f) continue;
         cum += p[i];
         if (u <= cum) return i;
     }
-    return argmax(logits);
+    return argmax (logits);
 }
 
 } // namespace sampler
@@ -268,25 +273,25 @@ inline int speculative_verify(Tensor& logits, int draft_tok, bool greedy,
 // ---------------------------------------------------------------------------
 class TransformerModel {
 public:
-    ModelConfig                   cfg;
+    ModelConfig cfg;
     std::vector<TransformerBlock> layers;
-    std::vector<KVCache>          kv_caches;
+    std::vector<KVCache> kv_caches;
     // Token ids whose K/V rows currently sit in kv_caches (row i <-> token i).
     // Lets generate() keep the longest common prefix of consecutive prompts
     // (multi-turn chat / agent loops) instead of re-prefilling everything.
-    std::vector<int>              cached_tokens_;
+    std::vector<int> cached_tokens_;
 
     // Raw pointers into wm — valid as long as wm is alive
-    Tensor* embed_w    {nullptr};
-    Tensor* pos_embed_w{nullptr};   // null when using sinusoidal PE
-    Tensor* ln_final_w {nullptr};
-    Tensor* ln_final_b {nullptr};   // null when using RMSNorm
-    Tensor* lm_head_w  {nullptr};   // may alias embed_w when tie_embeddings=true
+    Tensor* embed_w{nullptr};
+    Tensor* pos_embed_w{nullptr}; // null when using sinusoidal PE
+    Tensor* ln_final_w{nullptr};
+    Tensor* ln_final_b{nullptr}; // null when using RMSNorm
+    Tensor* lm_head_w{nullptr};  // may alias embed_w when tie_embeddings=true
 
-    WeightMap    wm;
+    WeightMap wm;
     std::mt19937 rng{42};
 
-    TransformerModel() = default;
+    TransformerModel () = default;
 
     // TransformerModel is move-only (WeightMap itself is move-only — see
     // weights.hpp), but move can't just be the implicit member-wise
@@ -315,50 +320,46 @@ public:
     // if the owning TransformerModel gets relocated mid-use). Cheap:
     // bind_weight_pointers() only does map lookups + pointer arithmetic,
     // no tensor data is copied or reallocated.
-    TransformerModel(TransformerModel&& o) noexcept
-        : cfg(std::move(o.cfg))
-        , kv_caches(std::move(o.kv_caches))
-        , wm(std::move(o.wm))
-        , rng(o.rng)
-    {
-        layers.resize(cfg.n_layers);
-        if (!wm.tensors.empty()) bind_weight_pointers();
+    TransformerModel (TransformerModel&& o) noexcept
+        : cfg (std::move (o.cfg)), kv_caches (std::move (o.kv_caches)), wm (std::move (o.wm)), rng (o.rng) {
+        layers.resize (cfg.n_layers);
+        if (!wm.tensors.empty ()) bind_weight_pointers ();
     }
 
-    TransformerModel& operator=(TransformerModel&& o) noexcept {
+    TransformerModel& operator= (TransformerModel&& o) noexcept {
         if (this == &o) return *this;
-        cfg       = std::move(o.cfg);
-        kv_caches = std::move(o.kv_caches);
-        wm        = std::move(o.wm);
-        rng       = o.rng;
-        layers.clear();
-        layers.resize(cfg.n_layers);
+        cfg = std::move (o.cfg);
+        kv_caches = std::move (o.kv_caches);
+        wm = std::move (o.wm);
+        rng = o.rng;
+        layers.clear ();
+        layers.resize (cfg.n_layers);
         embed_w = pos_embed_w = ln_final_w = ln_final_b = lm_head_w = nullptr;
-        if (!wm.tensors.empty()) bind_weight_pointers();
+        if (!wm.tensors.empty ()) bind_weight_pointers ();
         return *this;
     }
 
-    TransformerModel(TransformerModel const&)            = delete;
-    TransformerModel& operator=(TransformerModel const&) = delete;
+    TransformerModel (TransformerModel const&) = delete;
+    TransformerModel& operator= (TransformerModel const&) = delete;
 
     // -----------------------------------------------------------------------
     // init() — set config, size layer array. Does NOT allocate weights.
     // Follow with:  wm = WeightMap::random_init(cfg)  OR  wm.load(path)
     // then call:    bind_weights()
     // -----------------------------------------------------------------------
-    void init(ModelConfig const& c) {
+    void init (ModelConfig const& c) {
         cfg = c;
-        cfg.check();
-        layers.resize(cfg.n_layers);
-        kv_caches.resize(cfg.n_layers);
+        cfg.check ();
+        layers.resize (cfg.n_layers);
+        kv_caches.resize (cfg.n_layers);
     }
 
     // -----------------------------------------------------------------------
     // bind_weights() — hook weight pointers after wm is populated
     // -----------------------------------------------------------------------
-    void bind_weights() {
-        bind_weight_pointers();
-        reset_kv_cache();
+    void bind_weights () {
+        bind_weight_pointers ();
+        reset_kv_cache ();
     }
 
     // Re-derives every raw pointer this object hands out (embed_w, ln_*_w,
@@ -369,23 +370,23 @@ public:
     // and cfg without discarding kv_caches (which it moves in directly,
     // preserving any tokens already generated) the way calling the
     // KV-cache-resetting bind_weights() would.
-    void bind_weight_pointers() {
-        embed_w    = &wm.get("embed.weight");
-        ln_final_w = &wm.get("ln_final.weight");
+    void bind_weight_pointers () {
+        embed_w = &wm.get ("embed.weight");
+        ln_final_w = &wm.get ("ln_final.weight");
 
         if (!cfg.use_rms_norm)
-            ln_final_b = &wm.get("ln_final.bias");
+            ln_final_b = &wm.get ("ln_final.bias");
 
         if (cfg.pos_embedding == PosEmbedding::LEARNED)
-            pos_embed_w = &wm.get("pos_embed.weight");
+            pos_embed_w = &wm.get ("pos_embed.weight");
 
         lm_head_w = cfg.tie_embeddings
-                  ? embed_w
-                  : &wm.get("lm_head.weight");
+                        ? embed_w
+                        : &wm.get ("lm_head.weight");
 
         for (int l = 0; l < cfg.n_layers; ++l) {
-            std::string prefix = "layers." + std::to_string(l);
-            layers[l].bind(wm, prefix, cfg);
+            std::string prefix = "layers." + std::to_string (l);
+            layers[l].bind (wm, prefix, cfg);
         }
     }
 
@@ -397,28 +398,29 @@ public:
     // context length / KV dtype / head layout changed. The old version
     // re-allocated AND zero-filled max_seq_len * row_dim * 2 * n_layers floats on
     // every call — tens of GB for long-context models.
-    void reset_kv_cache() {
-        auto dtype = static_cast<KVCacheDType>(cfg.kv_cache_dtype);
-        bool same = (int)kv_caches.size() == cfg.n_layers;
+    void reset_kv_cache () {
+        auto dtype = static_cast<KVCacheDType> (cfg.kv_cache_dtype);
+        bool same = (int) kv_caches.size () == cfg.n_layers;
         for (int l = 0; same && l < cfg.n_layers; ++l) {
             auto const& c = kv_caches[l];
             same = c.max_seq_len == cfg.max_seq_len && c.n_kv_heads == cfg.n_kv_heads &&
-                   c.d_head == cfg.d_head() && c.dtype == dtype;
+                   c.d_head == cfg.d_head () && c.dtype == dtype;
         }
         if (same) {
-            for (auto& c : kv_caches) c.reset();
-        } else {
-            kv_caches.resize(cfg.n_layers);
-            for (int l = 0; l < cfg.n_layers; ++l)
-                kv_caches[l] = KVCache(cfg.max_seq_len, cfg.n_kv_heads, cfg.d_head(), dtype);
+            for (auto& c : kv_caches) c.reset ();
         }
-        cached_tokens_.clear();
+        else {
+            kv_caches.resize (cfg.n_layers);
+            for (int l = 0; l < cfg.n_layers; ++l)
+                kv_caches[l] = KVCache (cfg.max_seq_len, cfg.n_kv_heads, cfg.d_head (), dtype);
+        }
+        cached_tokens_.clear ();
     }
 
     // Roll every layer's cache back to its first `n` tokens (O(1)).
-    void truncate_cache(int n) {
-        for (auto& c : kv_caches) c.truncate(n);
-        if ((int)cached_tokens_.size() > n) cached_tokens_.resize((size_t)std::max(n, 0));
+    void truncate_cache (int n) {
+        for (auto& c : kv_caches) c.truncate (n);
+        if ((int) cached_tokens_.size () > n) cached_tokens_.resize ((size_t) std::max (n, 0));
     }
 
     // Prepare the cache for generating from `prompt_ids` and return the token
@@ -427,32 +429,38 @@ public:
     // and leaves the LAST prompt token to be fed by the decode loop — so each
     // prompt token enters the context exactly once (the old code prefilled the
     // whole prompt and then fed prompt.back() a second time).
-    int prepare_prompt(std::vector<int> const& prompt_ids) {
-        if (prompt_ids.empty()) { reset_kv_cache(); return cfg.bos_token_id; }
-        const int n = (int)prompt_ids.size();
+    int prepare_prompt (std::vector<int> const& prompt_ids) {
+        if (prompt_ids.empty ()) {
+            reset_kv_cache ();
+            return cfg.bos_token_id;
+        }
+        const int n = (int) prompt_ids.size ();
         int keep = 0;
-        if (!cached_tokens_.empty() && (int)kv_caches.size() == cfg.n_layers &&
+        if (!cached_tokens_.empty () && (int) kv_caches.size () == cfg.n_layers &&
             kv_caches[0].max_seq_len == cfg.max_seq_len) {
-            const int lim = std::min<int>(n - 1, (int)cached_tokens_.size());
+            const int lim = std::min<int> (n - 1, (int) cached_tokens_.size ());
             while (keep < lim && cached_tokens_[keep] == prompt_ids[keep]) ++keep;
         }
-        if (keep == 0) reset_kv_cache(); else truncate_cache(keep);
+        if (keep == 0)
+            reset_kv_cache ();
+        else
+            truncate_cache (keep);
         if (n - 1 > keep) {
-            std::vector<int> chunk(prompt_ids.begin() + keep, prompt_ids.end() - 1);
-            forward_normed(chunk, true);          // fills K/V only; logits are not needed
+            std::vector<int> chunk (prompt_ids.begin () + keep, prompt_ids.end () - 1);
+            forward_normed (chunk, true); // fills K/V only; logits are not needed
         }
-        return prompt_ids.back();
+        return prompt_ids.back ();
     }
 
     // Total resident bytes across all layers' KV caches at the current dtype.
-    int64_t kv_cache_bytes() const {
+    int64_t kv_cache_bytes () const {
         int64_t total = 0;
-        for (auto const& c : kv_caches) total += c.bytes();
+        for (auto const& c : kv_caches) total += c.bytes ();
         return total;
     }
 
-    int context_used() const {
-        return kv_caches.empty() ? 0 : kv_caches[0].used;
+    int context_used () const {
+        return kv_caches.empty () ? 0 : kv_caches[0].used;
     }
 
     // -----------------------------------------------------------------------
@@ -466,41 +474,47 @@ public:
     // embedding, positional encoding, all layers (+ KV append). Returns the
     // normalised hidden states [T, d_model]. forward() and forward_all() are
     // the two LM-head front-ends over it (last row only vs. every row).
-    Tensor forward_normed(std::vector<int> const& token_ids, bool use_cache = true) {
-        int T = (int)token_ids.size();
-        if (T == 0) throw std::runtime_error("TransformerModel::forward: empty input");
+    Tensor forward_normed (std::vector<int> const& token_ids, bool use_cache = true) {
+        int T = (int) token_ids.size ();
+        if (T == 0) throw std::runtime_error ("TransformerModel::forward: empty input");
 
         // Keep cached_tokens_ in lock-step with the caches; if anything throws
         // half way through the layers the caches are inconsistent -> drop them.
         struct CacheGuard {
-            TransformerModel* m; bool active; bool ok{false};
-            ~CacheGuard() {
-                if (active && !ok) { for (auto& c : m->kv_caches) c.reset(); m->cached_tokens_.clear(); }
+            TransformerModel* m;
+            bool active;
+            bool ok{false};
+            ~CacheGuard () {
+                if (active && !ok) {
+                    for (auto& c : m->kv_caches) c.reset ();
+                    m->cached_tokens_.clear ();
+                }
             }
         } guard{this, use_cache};
 
         // 1. Token embedding  [T, d_model]
-        Tensor x = ops::embedding_lookup(*embed_w, token_ids);
+        Tensor x = ops::embedding_lookup (*embed_w, token_ids);
 
         // MuP embedding scaling (IBM Granite 4.0+ "granitemoehybrid" family).
         // No-op (multiplier=1.0) for every other architecture.
         if (cfg.embedding_multiplier != 1.0f)
-            ops::scale_inplace(x, cfg.embedding_multiplier);
+            ops::scale_inplace (x, cfg.embedding_multiplier);
 
         // 2. Positional encoding
         //    RoPE: applied inside each attention layer (not here)
         //    Sinusoidal / Learned: applied here to the embedding
-        int pos_offset = use_cache ? context_used() : 0;
+        int pos_offset = use_cache ? context_used () : 0;
 
         if (cfg.pos_embedding == PosEmbedding::SINUSOIDAL) {
-            ops::add_sinusoidal_pe(x, pos_offset);
-        } else if (cfg.pos_embedding == PosEmbedding::LEARNED && pos_embed_w) {
+            ops::add_sinusoidal_pe (x, pos_offset);
+        }
+        else if (cfg.pos_embedding == PosEmbedding::LEARNED && pos_embed_w) {
             if (pos_offset + T > cfg.max_seq_len) {
-                throw std::runtime_error("TransformerModel::forward: learned positional embeddings exceed max_seq_len");
+                throw std::runtime_error ("TransformerModel::forward: learned positional embeddings exceed max_seq_len");
             }
             int safe_pos = (pos_offset < 0) ? 0 : pos_offset;
-            Tensor pe = pos_embed_w->row_slice(safe_pos, T);
-            compute::add_inplace(x, pe);
+            Tensor pe = pos_embed_w->row_slice (safe_pos, T);
+            compute::add_inplace (x, pe);
         }
         // PosEmbedding::ROTARY: nothing to add here; RoPE runs in AttentionBlock
 
@@ -511,7 +525,7 @@ public:
         //   - free_layer(l)  : evicts layer l from RAM after use
         // In mmap/full mode these are all no-ops.
         for (int l = 0; l < cfg.n_layers; ++l) {
-            wm.load_layer(l);           // no-op unless streaming
+            wm.load_layer (l); // no-op unless streaming
             // rebind() re-derives layers[l]'s raw Tensor* pointers from
             // wm_ptr (the WeightMap this layer was originally bound
             // against). Only meaningful in streaming mode, where
@@ -529,30 +543,30 @@ public:
             // memory. Guarding on is_streaming() (the only mode that
             // actually needs rebind()) avoids that dereference entirely
             // in the common (non-streaming) case.
-            if (wm.is_streaming())
-                layers[l].rebind();     // refresh ptrs after load (streaming only)
+            if (wm.is_streaming ())
+                layers[l].rebind (); // refresh ptrs after load (streaming only)
             KVCache* cache = use_cache ? &kv_caches[l] : nullptr;
-            x = layers[l].forward_v2(x, cache);
-            if (wm.is_streaming() && !use_cache)
-                wm.free_layer(l);       // free immediately if no KV cache needed
+            x = layers[l].forward_v2 (x, cache);
+            if (wm.is_streaming () && !use_cache)
+                wm.free_layer (l); // free immediately if no KV cache needed
         }
 
-        if (use_cache) cached_tokens_.insert(cached_tokens_.end(), token_ids.begin(), token_ids.end());
+        if (use_cache) cached_tokens_.insert (cached_tokens_.end (), token_ids.begin (), token_ids.end ());
         guard.ok = true;
 
         // 4. Final layer normalisation
-        Tensor normed = like(x);
+        Tensor normed = like (x);
         if (cfg.use_rms_norm)
-            ops::rms_norm(x, *ln_final_w, normed, cfg.layer_norm_eps);  // no IBackend equivalent
+            ops::rms_norm (x, *ln_final_w, normed, cfg.layer_norm_eps); // no IBackend equivalent
         else
-            compute::layer_norm(x, *ln_final_w, *ln_final_b, normed, cfg.layer_norm_eps);
+            compute::layer_norm (x, *ln_final_w, *ln_final_b, normed, cfg.layer_norm_eps);
 
         return normed;
     }
 
-    Tensor forward(std::vector<int> const& token_ids, bool use_cache = true) {
-        Tensor normed = forward_normed(token_ids, use_cache);
-        int T = normed.dim(0);
+    Tensor forward (std::vector<int> const& token_ids, bool use_cache = true) {
+        Tensor normed = forward_normed (token_ids, use_cache);
+        int T = normed.dim (0);
 
         // 5. LM head: last token row  [1, d_model] × W^T → [1, vocab_size]
         // Single-row matmul run once per generated token — small enough that
@@ -563,17 +577,17 @@ public:
         // consistency now that a GPU backend, once selected, drives the
         // whole forward pass; revisit if profiling shows this specific call
         // is a bottleneck.
-        Tensor last   = normed.row_slice(T - 1, 1);
-        Tensor logits = compute::linear(last, *lm_head_w);
+        Tensor last = normed.row_slice (T - 1, 1);
+        Tensor logits = compute::linear (last, *lm_head_w);
 
         // MuP logits scaling (IBM Granite 4.0+): divide AFTER the LM head
         // matmul, matching modeling_granitemoehybrid.py's
         // "logits = logits / self.config.logits_scaling" exactly.
         // No-op (multiplier=1.0) for every other architecture.
         if (cfg.logits_scaling != 1.0f)
-            ops::scale_inplace(logits, 1.0f / cfg.logits_scaling);
+            ops::scale_inplace (logits, 1.0f / cfg.logits_scaling);
 
-        return logits.view({cfg.vocab_size});
+        return logits.view ({cfg.vocab_size});
     }
 
     // -----------------------------------------------------------------------
@@ -582,11 +596,11 @@ public:
     // follows input i). Speculative decoding verifies a whole draft with one
     // call. Same KV-cache semantics as forward().
     // -----------------------------------------------------------------------
-    Tensor forward_all(std::vector<int> const& token_ids, bool use_cache = true) {
-        Tensor normed = forward_normed(token_ids, use_cache);
-        Tensor logits = compute::linear(normed, *lm_head_w);     // [T, vocab]
+    Tensor forward_all (std::vector<int> const& token_ids, bool use_cache = true) {
+        Tensor normed = forward_normed (token_ids, use_cache);
+        Tensor logits = compute::linear (normed, *lm_head_w); // [T, vocab]
         if (cfg.logits_scaling != 1.0f)
-            ops::scale_inplace(logits, 1.0f / cfg.logits_scaling);
+            ops::scale_inplace (logits, 1.0f / cfg.logits_scaling);
         return logits;
     }
 
@@ -613,61 +627,61 @@ public:
     // Validation happens BEFORE any state is modified, so a thrown
     // std::runtime_error leaves every SequenceState untouched.
     // -----------------------------------------------------------------------
-    Tensor forward_batch(std::vector<int> const& tokens,
-                         std::vector<BatchSpan> const& spans)
-    {
+    Tensor forward_batch (std::vector<int> const& tokens,
+                          std::vector<BatchSpan> const& spans) {
         // ---- Validate ------------------------------------------------------
-        if (spans.empty())
-            throw std::runtime_error("TransformerModel::forward_batch: no spans");
+        if (spans.empty ())
+            throw std::runtime_error ("TransformerModel::forward_batch: no spans");
         {
             int64_t total = 0;
             std::vector<SequenceState const*> seen;
-            seen.reserve(spans.size());
+            seen.reserve (spans.size ());
             for (auto const& sp : spans) {
                 if (!sp.seq || sp.len <= 0)
-                    throw std::runtime_error("TransformerModel::forward_batch: invalid span");
-                if ((int)sp.seq->kv.size() != cfg.n_layers)
-                    throw std::runtime_error("TransformerModel::forward_batch: SequenceState layer count mismatch");
-                if (sp.seq->used() + sp.len > sp.seq->capacity)
-                    throw std::runtime_error("TransformerModel::forward_batch: sequence exceeds its KV capacity");
-                if (sp.seq->used() + sp.len > cfg.max_seq_len)
-                    throw std::runtime_error("TransformerModel::forward_batch: sequence exceeds max_seq_len");
-                seen.push_back(sp.seq);
+                    throw std::runtime_error ("TransformerModel::forward_batch: invalid span");
+                if ((int) sp.seq->kv.size () != cfg.n_layers)
+                    throw std::runtime_error ("TransformerModel::forward_batch: SequenceState layer count mismatch");
+                if (sp.seq->used () + sp.len > sp.seq->capacity)
+                    throw std::runtime_error ("TransformerModel::forward_batch: sequence exceeds its KV capacity");
+                if (sp.seq->used () + sp.len > cfg.max_seq_len)
+                    throw std::runtime_error ("TransformerModel::forward_batch: sequence exceeds max_seq_len");
+                seen.push_back (sp.seq);
                 total += sp.len;
             }
-            if (total != (int64_t)tokens.size())
-                throw std::runtime_error("TransformerModel::forward_batch: token count != sum of span lengths");
-            std::sort(seen.begin(), seen.end());
-            if (std::adjacent_find(seen.begin(), seen.end()) != seen.end())
-                throw std::runtime_error("TransformerModel::forward_batch: a sequence appears in more than one span");
+            if (total != (int64_t) tokens.size ())
+                throw std::runtime_error ("TransformerModel::forward_batch: token count != sum of span lengths");
+            std::sort (seen.begin (), seen.end ());
+            if (std::adjacent_find (seen.begin (), seen.end ()) != seen.end ())
+                throw std::runtime_error ("TransformerModel::forward_batch: a sequence appears in more than one span");
         }
 
-        const int S = (int)spans.size();
-        const int N = (int)tokens.size();
+        const int S = (int) spans.size ();
+        const int N = (int) tokens.size ();
 
         // ---- 1. Embedding [N, d_model] ------------------------------------
-        Tensor x = ops::embedding_lookup(*embed_w, tokens);
+        Tensor x = ops::embedding_lookup (*embed_w, tokens);
         if (cfg.embedding_multiplier != 1.0f)
-            ops::scale_inplace(x, cfg.embedding_multiplier);
+            ops::scale_inplace (x, cfg.embedding_multiplier);
 
         // ---- 2. Positional encoding, per sequence --------------------------
         // Each sequence sits at its own absolute position (= its own cache
         // length). RoPE is applied inside attention; sinusoidal / learned
         // embeddings are added here, span by span.
-        std::vector<RaggedSeq> rs(S);
+        std::vector<RaggedSeq> rs (S);
         {
             int off = 0;
             for (int i = 0; i < S; ++i) {
                 rs[i].offset = off;
-                rs[i].len    = spans[i].len;
-                const int pos = spans[i].seq->used();
+                rs[i].len = spans[i].len;
+                const int pos = spans[i].seq->used ();
                 if (cfg.pos_embedding == PosEmbedding::SINUSOIDAL) {
-                    Tensor xs = x.row_slice(off, spans[i].len);
-                    ops::add_sinusoidal_pe(xs, pos);
-                } else if (cfg.pos_embedding == PosEmbedding::LEARNED && pos_embed_w) {
-                    Tensor xs = x.row_slice(off, spans[i].len);
-                    Tensor pe = pos_embed_w->row_slice(pos, spans[i].len);
-                    ops::add_inplace(xs, pe);   // host-side slice add; trivial cost
+                    Tensor xs = x.row_slice (off, spans[i].len);
+                    ops::add_sinusoidal_pe (xs, pos);
+                }
+                else if (cfg.pos_embedding == PosEmbedding::LEARNED && pos_embed_w) {
+                    Tensor xs = x.row_slice (off, spans[i].len);
+                    Tensor pe = pos_embed_w->row_slice (pos, spans[i].len);
+                    ops::add_inplace (xs, pe); // host-side slice add; trivial cost
                 }
                 off += spans[i].len;
             }
@@ -677,12 +691,12 @@ public:
         // Streaming mode: each layer is loaded ONCE per call and serves every
         // sequence in the batch.
         for (int l = 0; l < cfg.n_layers; ++l) {
-            wm.load_layer(l);
-            if (wm.is_streaming())
-                layers[l].rebind();
+            wm.load_layer (l);
+            if (wm.is_streaming ())
+                layers[l].rebind ();
             for (int i = 0; i < S; ++i)
                 rs[i].cache = &spans[i].seq->kv[l];
-            x = layers[l].forward_batch(x, rs);
+            x = layers[l].forward_batch (x, rs);
         }
 
         // ---- 4. Final norm + LM head, ONLY for rows that need logits --------
@@ -690,32 +704,33 @@ public:
         // for a 32k-vocab model is a large GEMM. Norm is row-independent, so
         // gathering first and normalising after is equivalent to forward().
         int R = 0;
-        for (auto const& sp : spans) if (sp.want_logits) ++R;
+        for (auto const& sp : spans)
+            if (sp.want_logits) ++R;
         if (R == 0) return Tensor{};
 
-        Tensor last({R, cfg.d_model});
+        Tensor last ({R, cfg.d_model});
         {
             int r = 0;
             for (int i = 0; i < S; ++i) {
                 if (!spans[i].want_logits) continue;
                 int row = rs[i].offset + rs[i].len - 1;
-                std::copy(x.data_ptr() + (size_t)row * cfg.d_model,
-                          x.data_ptr() + (size_t)(row + 1) * cfg.d_model,
-                          last.data_ptr() + (size_t)r * cfg.d_model);
+                std::copy (x.data_ptr () + (size_t) row * cfg.d_model,
+                           x.data_ptr () + (size_t) (row + 1) * cfg.d_model,
+                           last.data_ptr () + (size_t) r * cfg.d_model);
                 ++r;
             }
         }
-        (void)N;
+        (void) N;
 
-        Tensor normed = like(last);
+        Tensor normed = like (last);
         if (cfg.use_rms_norm)
-            ops::rms_norm(last, *ln_final_w, normed, cfg.layer_norm_eps);
+            ops::rms_norm (last, *ln_final_w, normed, cfg.layer_norm_eps);
         else
-            compute::layer_norm(last, *ln_final_w, *ln_final_b, normed, cfg.layer_norm_eps);
+            compute::layer_norm (last, *ln_final_w, *ln_final_b, normed, cfg.layer_norm_eps);
 
-        Tensor logits = compute::linear(normed, *lm_head_w);      // [R, vocab]
+        Tensor logits = compute::linear (normed, *lm_head_w); // [R, vocab]
         if (cfg.logits_scaling != 1.0f)
-            ops::scale_inplace(logits, 1.0f / cfg.logits_scaling);
+            ops::scale_inplace (logits, 1.0f / cfg.logits_scaling);
         return logits;
     }
 
@@ -723,16 +738,16 @@ public:
     // GenerationResult
     // -----------------------------------------------------------------------
     struct GenerationResult {
-        std::vector<int> token_ids;          // prompt + all generated tokens
-        std::string      text;               // decoded (if tokenizer supplied)
-        int              tokens_generated{0};
-        bool             hit_eos{false};
+        std::vector<int> token_ids; // prompt + all generated tokens
+        std::string text;           // decoded (if tokenizer supplied)
+        int tokens_generated{0};
+        bool hit_eos{false};
 
         // Speculative-decoding stats (all 0 unless gc.spec_draft_tokens > 0).
         // tokens_generated / spec_passes = average tokens per decode pass.
-        int              spec_passes{0};    // decode forward passes executed
-        int              spec_proposed{0};  // draft tokens sent for verification
-        int              spec_accepted{0};  // draft tokens the model accepted
+        int spec_passes{0};   // decode forward passes executed
+        int spec_proposed{0}; // draft tokens sent for verification
+        int spec_accepted{0}; // draft tokens the model accepted
     };
 
     // Result of one request in generate_batch(). `error` is non-empty iff the
@@ -740,7 +755,7 @@ public:
     // context window); in that case token_ids holds just the prompt.
     struct BatchResult : GenerationResult {
         std::string error;
-        bool ok() const { return error.empty(); }
+        bool ok () const { return error.empty (); }
     };
 
 private:
@@ -752,62 +767,61 @@ private:
     // -----------------------------------------------------------------------
     struct DecodeState {
         GenerationConfig const* gc{nullptr};
-        int                     eos{-1};
+        int eos{-1};
 
         // Histogram of GENERATED tokens only (excludes the prompt — see
         // GenerationConfig's field comments for why), sized to vocab so the
         // penalty loop can index it directly without a hash map.
         std::vector<int> token_counts;
-        std::vector<int> generated_ids;   // generated-only, for n-gram blocking
+        std::vector<int> generated_ids; // generated-only, for n-gram blocking
 
         // Tail of decoded text, used to check stop_strings without
         // re-decoding the whole sequence every step. Only the longest
         // stop string's length of history needs to be kept.
         std::string decoded_tail;
-        size_t      max_stop_len{0};
-        bool        hit_stop{false};
-        size_t      stop_match_len{0};
+        size_t max_stop_len{0};
+        bool hit_stop{false};
+        size_t stop_match_len{0};
 
-        DecodeState() = default;
-        DecodeState(GenerationConfig const& g, int vocab_size, int eos_id)
-            : gc(&g), eos(eos_id), token_counts((size_t)vocab_size, 0)
-        {
-            if (g.max_new_tokens > 0) generated_ids.reserve((size_t)g.max_new_tokens);
+        DecodeState () = default;
+        DecodeState (GenerationConfig const& g, int vocab_size, int eos_id)
+            : gc (&g), eos (eos_id), token_counts ((size_t) vocab_size, 0) {
+            if (g.max_new_tokens > 0) generated_ids.reserve ((size_t) g.max_new_tokens);
             for (auto const& st : g.stop_strings)
-                max_stop_len = std::max(max_stop_len, st.size());
+                max_stop_len = std::max (max_stop_len, st.size ());
         }
 
         // Repetition penalties + n-gram blocking, in place. First half of
         // pick(); speculative verification calls it directly because it
         // needs the processed logits but makes its own accept/reject draw.
-        void preprocess(Tensor& logits) const {
-            sampler::apply_repetition_penalties(logits, token_counts,
+        void preprocess (Tensor& logits) const {
+            sampler::apply_repetition_penalties (logits, token_counts,
                                                  gc->repetition_penalty,
                                                  gc->frequency_penalty,
                                                  gc->presence_penalty);
-            sampler::block_repeated_ngrams(logits, generated_ids, gc->no_repeat_ngram_size);
+            sampler::block_repeated_ngrams (logits, generated_ids, gc->no_repeat_ngram_size);
         }
 
         // Penalties -> n-gram block -> sample/argmax. Modifies `logits`.
-        int pick(Tensor& logits, std::mt19937& rng) const {
-            preprocess(logits);
+        int pick (Tensor& logits, std::mt19937& rng) const {
+            preprocess (logits);
             return gc->do_sample
-                 ? sampler::sample(logits, gc->temperature, gc->top_p, gc->top_k, rng)
-                 : sampler::argmax(logits);
+                       ? sampler::sample (logits, gc->temperature, gc->top_p, gc->top_k, rng)
+                       : sampler::argmax (logits);
         }
 
         // Record `next_id`; returns true if generation must stop NOW (callback
         // declined, EOS, or a stop string completed). Order of checks matches
         // the original generate() exactly.
-        bool commit(int next_id, GenerationResult& result, Tokenizer const* tok) {
-            result.token_ids.push_back(next_id);
-            generated_ids.push_back(next_id);
-            if (next_id >= 0 && next_id < (int)token_counts.size())
+        bool commit (int next_id, GenerationResult& result, Tokenizer const* tok) {
+            result.token_ids.push_back (next_id);
+            generated_ids.push_back (next_id);
+            if (next_id >= 0 && next_id < (int) token_counts.size ())
                 token_counts[next_id]++;
             result.tokens_generated++;
 
             // Optional streaming callback — returning false stops generation
-            if (gc->on_token && !gc->on_token(next_id)) return true;
+            if (gc->on_token && !gc->on_token (next_id)) return true;
 
             if (next_id == eos) {
                 result.hit_eos = true;
@@ -819,19 +833,19 @@ private:
             // length so this stays O(1) per step instead of re-decoding
             // the whole sequence. Requires a tokenizer; silently skipped
             // (not an error) if tok == nullptr — see GenerationConfig.
-            if (tok && !gc->stop_strings.empty()) {
-                decoded_tail += tok->decode_token(next_id);
-                if (decoded_tail.size() > max_stop_len * 2 + 64) {
+            if (tok && !gc->stop_strings.empty ()) {
+                decoded_tail += tok->decode_token (next_id);
+                if (decoded_tail.size () > max_stop_len * 2 + 64) {
                     // Keep the tail bounded; +64 slack avoids trimming
                     // mid-match on multi-byte UTF-8 sequences.
-                    decoded_tail.erase(0, decoded_tail.size() - (max_stop_len * 2 + 64));
+                    decoded_tail.erase (0, decoded_tail.size () - (max_stop_len * 2 + 64));
                 }
                 for (auto const& stop : gc->stop_strings) {
-                    if (stop.empty()) continue;
-                    auto pos = decoded_tail.rfind(stop);
-                    if (pos != std::string::npos && pos + stop.size() == decoded_tail.size()) {
+                    if (stop.empty ()) continue;
+                    auto pos = decoded_tail.rfind (stop);
+                    if (pos != std::string::npos && pos + stop.size () == decoded_tail.size ()) {
                         hit_stop = true;
-                        stop_match_len = stop.size();
+                        stop_match_len = stop.size ();
                         break;
                     }
                 }
@@ -845,11 +859,11 @@ private:
         // Token ids are left as-is (the stop string may span a token boundary
         // oddly and there's no clean way to "un-append" a partial token),
         // only the text is trimmed.
-        void finalize(GenerationResult& result, Tokenizer const* tok) const {
+        void finalize (GenerationResult& result, Tokenizer const* tok) const {
             if (!tok) return;
-            result.text = tok->decode(result.token_ids);
-            if (hit_stop && result.text.size() >= stop_match_len)
-                result.text.erase(result.text.size() - stop_match_len);
+            result.text = tok->decode (result.token_ids);
+            if (hit_stop && result.text.size () >= stop_match_len)
+                result.text.erase (result.text.size () - stop_match_len);
         }
     };
 
@@ -857,44 +871,43 @@ public:
     // -----------------------------------------------------------------------
     // generate() — prefill + autoregressive decode loop
     // -----------------------------------------------------------------------
-    GenerationResult generate(std::vector<int> const& prompt_ids,
+    GenerationResult generate (std::vector<int> const& prompt_ids,
                                GenerationConfig const& gc,
-                               Tokenizer const*        tok = nullptr)
-    {
+                               Tokenizer const* tok = nullptr) {
         // Speculative decoding (see GenerationConfig::spec_draft_tokens). The
         // GPU fused-attention path is not validated for multi-token steps
         // over an existing cache, so GPU backends keep the plain loop.
-        if (gc.spec_draft_tokens > 0 && !compute::gpu_active())
-            return generate_speculative(prompt_ids, gc, tok);
+        if (gc.spec_draft_tokens > 0 && !compute::gpu_active ())
+            return generate_speculative (prompt_ids, gc, tok);
 
         GenerationResult result;
 
         // ---- Prefill prompt[0..n-1) (reusing any cached prefix); the last
         // prompt token is fed by the first decode step below.
-        int last_token = prepare_prompt(prompt_ids);
+        int last_token = prepare_prompt (prompt_ids);
         result.token_ids = prompt_ids;
 
-        DecodeState ds(gc, cfg.vocab_size, cfg.eos_token_id);
+        DecodeState ds (gc, cfg.vocab_size, cfg.eos_token_id);
 
         // ---- Decode loop
         for (int step = 0; step < gc.max_new_tokens; ++step) {
-            if (context_used() >= cfg.max_seq_len) break;
+            if (context_used () >= cfg.max_seq_len) break;
 
             // Streaming decode: free the last active layer between tokens.
             // Each token causes all layers to be loaded one by one (in forward()),
             // so peak RAM = size of one layer, not the whole model.
-            if (wm.is_streaming() && wm.streamed_layer >= 0)
-                wm.free_layer(wm.streamed_layer);
+            if (wm.is_streaming () && wm.streamed_layer >= 0)
+                wm.free_layer (wm.streamed_layer);
 
             // Single-token forward; each layer is load→rebind→run→free inside
-            Tensor logits = forward({last_token}, true);
+            Tensor logits = forward ({last_token}, true);
 
-            int next_id = ds.pick(logits, rng);
+            int next_id = ds.pick (logits, rng);
             last_token = next_id;
-            if (ds.commit(next_id, result, tok)) break;
+            if (ds.commit (next_id, result, tok)) break;
         }
 
-        ds.finalize(result, tok);
+        ds.finalize (result, tok);
         return result;
     }
 
@@ -905,25 +918,27 @@ public:
     // max_draft. `draft` is left empty when nothing matches. Matches may
     // overlap the suffix, so a repeating pattern keeps predicting itself.
     // -----------------------------------------------------------------------
-    static void lookup_draft(std::vector<int> const& seq, int max_draft,
-                             int ngram_max, int ngram_min,
-                             std::vector<int>& draft)
-    {
-        draft.clear();
-        const int n = (int)seq.size();
+    static void lookup_draft (std::vector<int> const& seq, int max_draft,
+                              int ngram_max, int ngram_min,
+                              std::vector<int>& draft) {
+        draft.clear ();
+        const int n = (int) seq.size ();
         if (max_draft <= 0 || ngram_min < 1) return;
-        ngram_max = std::min(ngram_max, n - 1);
+        ngram_max = std::min (ngram_max, n - 1);
         for (int g = ngram_max; g >= ngram_min; --g) {
-            const int* suf = seq.data() + (n - g);
-            for (int st = n - g - 1; st >= 0; --st) {      // newest match first
+            const int* suf = seq.data () + (n - g);
+            for (int st = n - g - 1; st >= 0; --st) { // newest match first
                 if (seq[st] != suf[0]) continue;
                 bool eq = true;
                 for (int i = 1; i < g; ++i)
-                    if (seq[st + i] != suf[i]) { eq = false; break; }
+                    if (seq[st + i] != suf[i]) {
+                        eq = false;
+                        break;
+                    }
                 if (!eq) continue;
-                const int cont = st + g;                   // first token after the match
-                const int k    = std::min(max_draft, n - cont);   // >= 1 since st < n-g
-                draft.assign(seq.begin() + cont, seq.begin() + cont + k);
+                const int cont = st + g;                      // first token after the match
+                const int k = std::min (max_draft, n - cont); // >= 1 since st < n-g
+                draft.assign (seq.begin () + cont, seq.begin () + cont + k);
                 return;
             }
         }
@@ -955,20 +970,19 @@ public:
     // Correctness never depends on draft quality, only speed does — which is
     // what lets tests inject deliberately wrong drafts, and what a future
     // small-draft-model drafter would plug into.
-    using Drafter = std::function<void(std::vector<int> const& /*tokens so far*/,
-                                       int                      /*max_draft*/,
-                                       std::vector<int>&        /*out*/)>;
+    using Drafter = std::function<void (std::vector<int> const& /*tokens so far*/,
+                                        int /*max_draft*/,
+                                        std::vector<int>& /*out*/)>;
 
-    GenerationResult generate_speculative(std::vector<int> const& prompt_ids,
-                                          GenerationConfig const& gc,
-                                          Tokenizer const*        tok = nullptr,
-                                          Drafter const&          drafter = nullptr)
-    {
+    GenerationResult generate_speculative (std::vector<int> const& prompt_ids,
+                                           GenerationConfig const& gc,
+                                           Tokenizer const* tok = nullptr,
+                                           Drafter const& drafter = nullptr) {
         GenerationResult result;
-        int pending = prepare_prompt(prompt_ids);
+        int pending = prepare_prompt (prompt_ids);
         result.token_ids = prompt_ids;
 
-        DecodeState ds(gc, cfg.vocab_size, cfg.eos_token_id);
+        DecodeState ds (gc, cfg.vocab_size, cfg.eos_token_id);
         const bool greedy = !gc.do_sample;
         std::vector<int> draft, feed;
         bool stop = false;
@@ -986,69 +1000,80 @@ public:
         int k_cur = k_max, cooldown = 0, miss_streak = 0;
 
         while (!stop && result.tokens_generated < gc.max_new_tokens) {
-            const int base = context_used();
+            const int base = context_used ();
             if (base >= cfg.max_seq_len) break;
 
-            if (wm.is_streaming() && wm.streamed_layer >= 0)
-                wm.free_layer(wm.streamed_layer);
+            if (wm.is_streaming () && wm.streamed_layer >= 0)
+                wm.free_layer (wm.streamed_layer);
 
             // Drafts must fit in the context window and must not push the
             // commit count past max_new_tokens (a pass commits <= k+1).
-            int k = std::min({k_cur,
-                              cfg.max_seq_len - base - 1,
-                              gc.max_new_tokens - result.tokens_generated - 1});
-            if (cooldown > 0) { --cooldown; k = 0; }
-            draft.clear();
-            if (k > 0) {
-                if (drafter) drafter(result.token_ids, k, draft);
-                else         lookup_draft(result.token_ids, k, gc.spec_ngram_max, gc.spec_ngram_min, draft);
-                if ((int)draft.size() > k) draft.resize((size_t)k);
+            int k = std::min ({k_cur,
+                               cfg.max_seq_len - base - 1,
+                               gc.max_new_tokens - result.tokens_generated - 1});
+            if (cooldown > 0) {
+                --cooldown;
+                k = 0;
             }
-            const int kd = (int)draft.size();
+            draft.clear ();
+            if (k > 0) {
+                if (drafter)
+                    drafter (result.token_ids, k, draft);
+                else
+                    lookup_draft (result.token_ids, k, gc.spec_ngram_max, gc.spec_ngram_min, draft);
+                if ((int) draft.size () > k) draft.resize ((size_t) k);
+            }
+            const int kd = (int) draft.size ();
 
             Tensor logits;
             if (kd == 0) {
-                logits = forward({pending}, true);              // [vocab] — plain decode step
-            } else {
-                feed.assign(1, pending);
-                feed.insert(feed.end(), draft.begin(), draft.end());
-                logits = forward_all(feed, true);               // [kd+1, vocab]
+                logits = forward ({pending}, true); // [vocab] — plain decode step
+            }
+            else {
+                feed.assign (1, pending);
+                feed.insert (feed.end (), draft.begin (), draft.end ());
+                logits = forward_all (feed, true); // [kd+1, vocab]
             }
             ++result.spec_passes;
             result.spec_proposed += kd;
 
-            int  accepted = 0;
-            bool last_was_draft = false;     // was the final committed token an accepted draft?
+            int accepted = 0;
+            bool last_was_draft = false; // was the final committed token an accepted draft?
             for (int j = 0; j <= kd; ++j) {
                 Tensor row = (kd == 0) ? logits
-                                       : logits.row_slice(j, 1).view({cfg.vocab_size});
-                int  next;
+                                       : logits.row_slice (j, 1).view ({cfg.vocab_size});
+                int next;
                 bool ok = true;
                 if (j < kd) {
-                    ds.preprocess(row);
-                    next = sampler::speculative_verify(row, draft[j], greedy,
-                                                       gc.temperature, gc.top_p, gc.top_k,
-                                                       rng, ok);
+                    ds.preprocess (row);
+                    next = sampler::speculative_verify (row, draft[j], greedy,
+                                                        gc.temperature, gc.top_p, gc.top_k,
+                                                        rng, ok);
                     if (ok) ++accepted;
-                } else {
-                    next = ds.pick(row, rng);
+                }
+                else {
+                    next = ds.pick (row, rng);
                 }
                 pending = next;
                 last_was_draft = (j < kd) && ok;
-                if (ds.commit(next, result, tok)) { stop = true; break; }
-                if (j < kd && !ok) break;       // correction committed; discard rest of draft
+                if (ds.commit (next, result, tok)) {
+                    stop = true;
+                    break;
+                }
+                if (j < kd && !ok) break; // correction committed; discard rest of draft
             }
             result.spec_accepted += accepted;
 
-            if (kd > 0) {                               // adapt for the next pass
+            if (kd > 0) { // adapt for the next pass
                 if (accepted == 0) {
-                    miss_streak = std::min(miss_streak + 1, 3);
-                    cooldown    = 1 << miss_streak;
-                    k_cur       = 1;
-                } else {
+                    miss_streak = std::min (miss_streak + 1, 3);
+                    cooldown = 1 << miss_streak;
+                    k_cur = 1;
+                }
+                else {
                     miss_streak = 0;
-                    k_cur = (accepted == kd) ? std::min(k_max, std::max(k_cur, kd) * 2)
-                                             : std::max(1, std::min(k_max, accepted + 2));
+                    k_cur = (accepted == kd) ? std::min (k_max, std::max (k_cur, kd) * 2)
+                                             : std::max (1, std::min (k_max, accepted + 2));
                 }
             }
 
@@ -1061,11 +1086,11 @@ public:
             if (kd > 0) {
                 int keep = base + 1 + accepted;
                 if (stop && last_was_draft) --keep;
-                truncate_cache(keep);
+                truncate_cache (keep);
             }
         }
 
-        ds.finalize(result, tok);
+        ds.finalize (result, tok);
         return result;
     }
 
@@ -1106,49 +1131,51 @@ public:
     //  * Requests that cannot run (prompt longer than max_seq_len) are not
     //    fatal to the batch: BatchResult::error is set and others proceed.
     // -----------------------------------------------------------------------
-    std::vector<BatchResult> generate_batch(std::vector<BatchRequest> const& reqs,
-                                            Tokenizer const* tok = nullptr,
-                                            BatchOptions     opt = {},
-                                            BatchStats*      stats = nullptr)
-    {
-        const int n = (int)reqs.size();
-        std::vector<BatchResult> results(n);
+    std::vector<BatchResult> generate_batch (std::vector<BatchRequest> const& reqs,
+                                             Tokenizer const* tok = nullptr,
+                                             BatchOptions opt = {},
+                                             BatchStats* stats = nullptr) {
+        const int n = (int) reqs.size ();
+        std::vector<BatchResult> results (n);
         BatchStats local_stats;
         BatchStats& st = stats ? *stats : local_stats;
         st = BatchStats{};
 
         if (opt.max_batch_size < 1) opt.max_batch_size = 1;
-        if (opt.prefill_chunk  < 0) opt.prefill_chunk  = 0;
+        if (opt.prefill_chunk < 0) opt.prefill_chunk = 0;
 
         // Per-request RNG seeds, drawn in request order BEFORE any work so
         // scheduling cannot influence which random stream a request gets.
-        std::vector<uint32_t> seeds(n);
-        for (int i = 0; i < n; ++i) seeds[i] = (uint32_t)rng();
+        std::vector<uint32_t> seeds (n);
+        for (int i = 0; i < n; ++i) seeds[i] = (uint32_t) rng ();
 
         struct Slot {
-            int                 req{0};
-            SequenceState       seq;
-            DecodeState         ds;
-            std::mt19937        rng;
-            size_t              prompt_pos{0};
-            bool                decoding{false};
-            int                 pending{0};      // token to feed next (decode)
-            bool                done{false};
+            int req{0};
+            SequenceState seq;
+            DecodeState ds;
+            std::mt19937 rng;
+            size_t prompt_pos{0};
+            bool decoding{false};
+            int pending{0}; // token to feed next (decode)
+            bool done{false};
         };
 
         std::deque<int> queue;
         for (int i = 0; i < n; ++i) {
             auto const& r = reqs[i];
             results[i].token_ids = r.prompt_ids;
-            if ((int)r.prompt_ids.size() > cfg.max_seq_len) {
-                results[i].error = "prompt (" + std::to_string(r.prompt_ids.size()) +
+            if ((int) r.prompt_ids.size () > cfg.max_seq_len) {
+                results[i].error = "prompt (" + std::to_string (r.prompt_ids.size ()) +
                                    " tokens) exceeds max_seq_len (" +
-                                   std::to_string(cfg.max_seq_len) + ")";
+                                   std::to_string (cfg.max_seq_len) + ")";
                 continue;
             }
             bool bad_tok = false;
             for (int t : r.prompt_ids)
-                if (t < 0 || t >= cfg.vocab_size) { bad_tok = true; break; }
+                if (t < 0 || t >= cfg.vocab_size) {
+                    bad_tok = true;
+                    break;
+                }
             if (bad_tok) {
                 results[i].error = "prompt contains a token id outside [0, vocab_size)";
                 continue;
@@ -1156,77 +1183,82 @@ public:
             if (r.gc.max_new_tokens <= 0) {
                 // Nothing to generate; generate() would prefill and return the
                 // prompt unchanged, so skip the (unobservable) work.
-                if (tok) results[i].text = tok->decode(results[i].token_ids);
+                if (tok) results[i].text = tok->decode (results[i].token_ids);
                 continue;
             }
-            queue.push_back(i);
+            queue.push_back (i);
         }
 
         std::vector<std::unique_ptr<Slot>> active;
-        std::vector<int>       step_tokens;
+        std::vector<int> step_tokens;
         std::vector<BatchSpan> spans;
-        std::vector<Slot*>     decode_slots;
+        std::vector<Slot*> decode_slots;
 
-        auto retire = [&](Slot& s) {
-            s.ds.finalize(results[s.req], tok);
+        auto retire = [&] (Slot& s) {
+            s.ds.finalize (results[s.req], tok);
         };
 
-        while (!queue.empty() || !active.empty()) {
+        while (!queue.empty () || !active.empty ()) {
             // ---- Admit -------------------------------------------------------
-            while ((int)active.size() < opt.max_batch_size && !queue.empty()) {
-                int i = queue.front(); queue.pop_front();
+            while ((int) active.size () < opt.max_batch_size && !queue.empty ()) {
+                int i = queue.front ();
+                queue.pop_front ();
                 auto const& r = reqs[i];
-                auto s = std::make_unique<Slot>();
+                auto s = std::make_unique<Slot> ();
                 s->req = i;
                 // Exactly the cache length this request can ever need.
-                int64_t need = (int64_t)r.prompt_ids.size() + r.gc.max_new_tokens;
-                s->seq = SequenceState(cfg, (int)std::min<int64_t>(need, cfg.max_seq_len));
-                s->ds  = DecodeState(r.gc, cfg.vocab_size, cfg.eos_token_id);
-                s->rng.seed(seeds[i]);
+                int64_t need = (int64_t) r.prompt_ids.size () + r.gc.max_new_tokens;
+                s->seq = SequenceState (cfg, (int) std::min<int64_t> (need, cfg.max_seq_len));
+                s->ds = DecodeState (r.gc, cfg.vocab_size, cfg.eos_token_id);
+                s->rng.seed (seeds[i]);
                 // The LAST prompt token is fed by the first decode step (so each
                 // prompt token enters the context once); prefill covers [0, n-1).
-                if (r.prompt_ids.size() <= 1) {
+                if (r.prompt_ids.size () <= 1) {
                     s->decoding = true;
-                    s->pending  = r.prompt_ids.empty() ? cfg.bos_token_id : r.prompt_ids[0];
+                    s->pending = r.prompt_ids.empty () ? cfg.bos_token_id : r.prompt_ids[0];
                 }
-                active.push_back(std::move(s));
+                active.push_back (std::move (s));
             }
 
             // Streaming weights: drop the last layer left resident by the
             // previous step (same as generate()'s per-token free).
-            if (wm.is_streaming() && wm.streamed_layer >= 0)
-                wm.free_layer(wm.streamed_layer);
+            if (wm.is_streaming () && wm.streamed_layer >= 0)
+                wm.free_layer (wm.streamed_layer);
 
             // ---- Build this step's ragged batch ------------------------------
-            step_tokens.clear();
-            spans.clear();
-            decode_slots.clear();
+            step_tokens.clear ();
+            spans.clear ();
+            decode_slots.clear ();
             for (auto& up : active) {
                 Slot& s = *up;
                 auto const& r = reqs[s.req];
                 if (!s.decoding) {
-                    size_t remaining = (r.prompt_ids.size() - 1) - s.prompt_pos;
+                    size_t remaining = (r.prompt_ids.size () - 1) - s.prompt_pos;
                     size_t len = opt.prefill_chunk > 0
-                               ? std::min<size_t>(remaining, (size_t)opt.prefill_chunk)
-                               : remaining;
-                    step_tokens.insert(step_tokens.end(),
-                                       r.prompt_ids.begin() + s.prompt_pos,
-                                       r.prompt_ids.begin() + s.prompt_pos + len);
-                    spans.push_back({&s.seq, (int)len, false});
-                    st.prefill_tokens += (int64_t)len;
-                } else {
+                                     ? std::min<size_t> (remaining, (size_t) opt.prefill_chunk)
+                                     : remaining;
+                    step_tokens.insert (step_tokens.end (),
+                                        r.prompt_ids.begin () + s.prompt_pos,
+                                        r.prompt_ids.begin () + s.prompt_pos + len);
+                    spans.push_back ({&s.seq, (int) len, false});
+                    st.prefill_tokens += (int64_t) len;
+                }
+                else {
                     // Context full (generate()'s `context_used() >= max_seq_len`)
-                    if (s.seq.used() >= s.seq.capacity) { s.done = true; continue; }
-                    step_tokens.push_back(s.pending);
-                    spans.push_back({&s.seq, 1, true});
-                    decode_slots.push_back(&s);
+                    if (s.seq.used () >= s.seq.capacity) {
+                        s.done = true;
+                        continue;
+                    }
+                    step_tokens.push_back (s.pending);
+                    spans.push_back ({&s.seq, 1, true});
+                    decode_slots.push_back (&s);
                 }
             }
 
-            if (!spans.empty()) {
-                Tensor logits = forward_batch(step_tokens, spans);
+            if (!spans.empty ()) {
+                Tensor logits = forward_batch (step_tokens, spans);
                 ++st.steps;
-                st.peak_batch = std::max(st.peak_batch, (int)spans.size());
+                st.peak_batch = std::max (st.peak_batch, (int) spans.size ());
 
                 // Advance prefill slots (those spans had want_logits == false).
                 {
@@ -1235,10 +1267,10 @@ public:
                         Slot& s = *up;
                         if (s.done) continue;
                         if (!s.decoding) {
-                            s.prompt_pos += (size_t)spans[si].len;
-                            if (s.prompt_pos >= reqs[s.req].prompt_ids.size() - 1) {
+                            s.prompt_pos += (size_t) spans[si].len;
+                            if (s.prompt_pos >= reqs[s.req].prompt_ids.size () - 1) {
                                 s.decoding = true;
-                                s.pending  = reqs[s.req].prompt_ids.back();
+                                s.pending = reqs[s.req].prompt_ids.back ();
                             }
                         }
                         ++si;
@@ -1246,24 +1278,25 @@ public:
                 }
 
                 // Sample for decode slots: logits row r <-> decode_slots[r].
-                for (size_t r = 0; r < decode_slots.size(); ++r) {
+                for (size_t r = 0; r < decode_slots.size (); ++r) {
                     Slot& s = *decode_slots[r];
-                    Tensor row = logits.row_slice((int32_t)r, 1).view({cfg.vocab_size});
-                    int next_id = s.ds.pick(row, s.rng);
+                    Tensor row = logits.row_slice ((int32_t) r, 1).view ({cfg.vocab_size});
+                    int next_id = s.ds.pick (row, s.rng);
                     s.pending = next_id;
                     ++st.decode_tokens;
-                    bool stop = s.ds.commit(next_id, results[s.req], tok);
+                    bool stop = s.ds.commit (next_id, results[s.req], tok);
                     if (stop || results[s.req].tokens_generated >= reqs[s.req].gc.max_new_tokens)
                         s.done = true;
                 }
             }
 
             // ---- Retire finished sequences (frees their KV memory) -----------
-            for (size_t i = 0; i < active.size();) {
+            for (size_t i = 0; i < active.size ();) {
                 if (active[i]->done) {
-                    retire(*active[i]);
-                    active.erase(active.begin() + (std::ptrdiff_t)i);
-                } else {
+                    retire (*active[i]);
+                    active.erase (active.begin () + (std::ptrdiff_t) i);
+                }
+                else {
                     ++i;
                 }
             }
@@ -1272,83 +1305,82 @@ public:
     }
 
     // Convenience overload — uses generation defaults from cfg
-    GenerationResult generate(std::vector<int> const& prompt_ids,
-                               Tokenizer const*        tok = nullptr)
-    {
+    GenerationResult generate (std::vector<int> const& prompt_ids,
+                               Tokenizer const* tok = nullptr) {
         GenerationConfig gc;
         gc.max_new_tokens = cfg.max_new_tokens;
-        gc.temperature    = cfg.temperature;
-        gc.top_p          = cfg.top_p;
-        gc.top_k          = cfg.top_k;
-        gc.do_sample      = cfg.do_sample;
-        return generate(prompt_ids, gc, tok);
+        gc.temperature = cfg.temperature;
+        gc.top_p = cfg.top_p;
+        gc.top_k = cfg.top_k;
+        gc.do_sample = cfg.do_sample;
+        return generate (prompt_ids, gc, tok);
     }
 };
 
 // ---------------------------------------------------------------------------
 // WeightMap::random_init — defined here (after ModelConfig/PosEmbedding complete)
 // ---------------------------------------------------------------------------
-inline WeightMap WeightMap::random_init(ModelConfig const& cfg) {
+inline WeightMap WeightMap::random_init (ModelConfig const& cfg) {
     WeightMap wm;
-    std::mt19937 rng(1234);
+    std::mt19937 rng (1234);
     float init_std = 0.02f;
 
     // Helper: create a tensor with given shape and optional fill
-    auto add = [&](std::string const& key, Shape const& s,
-                   bool randn = false, float std_dev = 0.02f, float fill_v = 0.f)
-    {
-        Tensor t(s);
+    auto add = [&] (std::string const& key, Shape const& s,
+                    bool randn = false, float std_dev = 0.02f, float fill_v = 0.f) {
+        Tensor t (s);
         if (randn) {
-            std::normal_distribution<float> dist(0.f, std_dev);
-            float* p = t.data_ptr();
-            for (int64_t i = 0; i < t.numel(); ++i) p[i] = dist(rng);
-        } else {
-            t.fill(fill_v);
+            std::normal_distribution<float> dist (0.f, std_dev);
+            float* p = t.data_ptr ();
+            for (int64_t i = 0; i < t.numel (); ++i) p[i] = dist (rng);
         }
-        wm.tensors[key] = std::move(t);
+        else {
+            t.fill (fill_v);
+        }
+        wm.tensors[key] = std::move (t);
     };
 
     // Embeddings
-    add("embed.weight", {cfg.vocab_size, cfg.d_model}, true, init_std);
+    add ("embed.weight", {cfg.vocab_size, cfg.d_model}, true, init_std);
     if (cfg.pos_embedding == PosEmbedding::LEARNED)
-        add("pos_embed.weight", {cfg.max_seq_len, cfg.d_model}, true, init_std);
+        add ("pos_embed.weight", {cfg.max_seq_len, cfg.d_model}, true, init_std);
 
-    int d_kv = cfg.n_kv_heads * cfg.d_head();
+    int d_kv = cfg.n_kv_heads * cfg.d_head ();
 
     // Per-layer weights
     for (int l = 0; l < cfg.n_layers; ++l) {
-        std::string pfx = "layers." + std::to_string(l);
+        std::string pfx = "layers." + std::to_string (l);
 
         // Layer norms: weight=1, bias=0
-        add(pfx+".ln1.weight", {cfg.d_model}, false, 0.f, 1.f);
-        add(pfx+".ln1.bias",   {cfg.d_model});
-        add(pfx+".ln2.weight", {cfg.d_model}, false, 0.f, 1.f);
-        add(pfx+".ln2.bias",   {cfg.d_model});
+        add (pfx + ".ln1.weight", {cfg.d_model}, false, 0.f, 1.f);
+        add (pfx + ".ln1.bias", {cfg.d_model});
+        add (pfx + ".ln2.weight", {cfg.d_model}, false, 0.f, 1.f);
+        add (pfx + ".ln2.bias", {cfg.d_model});
 
         // Attention projections
-        add(pfx+".attn.q_proj.weight", {cfg.d_model, cfg.d_model}, true, init_std);
-        add(pfx+".attn.k_proj.weight", {d_kv,        cfg.d_model}, true, init_std);
-        add(pfx+".attn.v_proj.weight", {d_kv,        cfg.d_model}, true, init_std);
-        add(pfx+".attn.o_proj.weight", {cfg.d_model, cfg.d_model}, true, init_std);
-        add(pfx+".attn.q_proj.bias",   {cfg.d_model});
-        add(pfx+".attn.k_proj.bias",   {d_kv});
-        add(pfx+".attn.v_proj.bias",   {d_kv});
-        add(pfx+".attn.o_proj.bias",   {cfg.d_model});
+        add (pfx + ".attn.q_proj.weight", {cfg.d_model, cfg.d_model}, true, init_std);
+        add (pfx + ".attn.k_proj.weight", {d_kv, cfg.d_model}, true, init_std);
+        add (pfx + ".attn.v_proj.weight", {d_kv, cfg.d_model}, true, init_std);
+        add (pfx + ".attn.o_proj.weight", {cfg.d_model, cfg.d_model}, true, init_std);
+        add (pfx + ".attn.q_proj.bias", {cfg.d_model});
+        add (pfx + ".attn.k_proj.bias", {d_kv});
+        add (pfx + ".attn.v_proj.bias", {d_kv});
+        add (pfx + ".attn.o_proj.bias", {cfg.d_model});
 
         // Feed-forward
-        add(pfx+".ffn.fc1.weight", {cfg.d_ff,    cfg.d_model}, true, init_std);
-        add(pfx+".ffn.fc2.weight", {cfg.d_model, cfg.d_ff},    true, init_std);
-        add(pfx+".ffn.fc1.bias",   {cfg.d_ff});
-        add(pfx+".ffn.fc2.bias",   {cfg.d_model});
+        add (pfx + ".ffn.fc1.weight", {cfg.d_ff, cfg.d_model}, true, init_std);
+        add (pfx + ".ffn.fc2.weight", {cfg.d_model, cfg.d_ff}, true, init_std);
+        add (pfx + ".ffn.fc1.bias", {cfg.d_ff});
+        add (pfx + ".ffn.fc2.bias", {cfg.d_model});
     }
 
     // Final layer norm
-    add("ln_final.weight", {cfg.d_model}, false, 0.f, 1.f);
-    add("ln_final.bias",   {cfg.d_model});
+    add ("ln_final.weight", {cfg.d_model}, false, 0.f, 1.f);
+    add ("ln_final.bias", {cfg.d_model});
 
     // LM head (only when NOT tied to embedding)
     if (!cfg.tie_embeddings)
-        add("lm_head.weight", {cfg.vocab_size, cfg.d_model}, true, init_std);
+        add ("lm_head.weight", {cfg.vocab_size, cfg.d_model}, true, init_std);
 
     return wm;
 }

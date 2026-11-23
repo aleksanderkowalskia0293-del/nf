@@ -25,51 +25,54 @@ namespace nf {
 
 class FeedForward {
 public:
-    Tensor* W1{nullptr};  Tensor* b1{nullptr};
-    Tensor* W2{nullptr};  Tensor* b2{nullptr};
-    Tensor* Wg{nullptr};  // gate projection (optional, for SwiGLU)
+    Tensor* W1{nullptr};
+    Tensor* b1{nullptr};
+    Tensor* W2{nullptr};
+    Tensor* b2{nullptr};
+    Tensor* Wg{nullptr}; // gate projection (optional, for SwiGLU)
 
     Activation act{Activation::GELU};
-    bool       gated{false};
+    bool gated{false};
 
-    void bind(WeightMap& wm, std::string const& prefix, ModelConfig const& cfg) {
-        act   = cfg.activation;
-        gated = (act == Activation::SILU) && wm.has(prefix + ".gate.weight");
+    void bind (WeightMap& wm, std::string const& prefix, ModelConfig const& cfg) {
+        act = cfg.activation;
+        gated = (act == Activation::SILU) && wm.has (prefix + ".gate.weight");
 
-        W1 = &wm.get(prefix + ".fc1.weight");
-        W2 = &wm.get(prefix + ".fc2.weight");
+        W1 = &wm.get (prefix + ".fc1.weight");
+        W2 = &wm.get (prefix + ".fc2.weight");
 
-        if (wm.has(prefix + ".fc1.bias")) b1 = &wm.get(prefix + ".fc1.bias");
-        if (wm.has(prefix + ".fc2.bias")) b2 = &wm.get(prefix + ".fc2.bias");
-        if (gated) Wg = &wm.get(prefix + ".gate.weight");
+        if (wm.has (prefix + ".fc1.bias")) b1 = &wm.get (prefix + ".fc1.bias");
+        if (wm.has (prefix + ".fc2.bias")) b2 = &wm.get (prefix + ".fc2.bias");
+        if (gated) Wg = &wm.get (prefix + ".gate.weight");
     }
 
     // x: [T, d_model]  -> [T, d_model]
-    Tensor forward(Tensor const& x) const {
+    Tensor forward (Tensor const& x) const {
         // h = x @ W1^T  + b1    [T, d_ff]
         // GEMM routes to GPU when active; transpose and bias-add have no
         // IBackend equivalent and stay on CPU either way.
-        Tensor h = compute::linear(x, *W1);
-        if (b1) ops::add_bias_inplace(h, *b1);
+        Tensor h = compute::linear (x, *W1);
+        if (b1) ops::add_bias_inplace (h, *b1);
 
         if (gated) {
             // gate path for SwiGLU — silu_inplace/multiply_inplace have no
             // IBackend equivalent, always CPU.
-            Tensor g = compute::linear(x, *Wg);
-            compute::silu_mul_inplace(h, g);   // h *= silu(g): one fused pass / dispatch
-        } else {
+            Tensor g = compute::linear (x, *Wg);
+            compute::silu_mul_inplace (h, g); // h *= silu(g): one fused pass / dispatch
+        }
+        else {
             // Standard activation. Only GELU has an IBackend method;
             // SiLU/ReLU stay CPU regardless of active backend.
             switch (act) {
-                case Activation::GELU: compute::gelu_inplace(h); break;
-                case Activation::SILU: ops::silu_inplace(h); break;
-                case Activation::RELU: ops::relu_inplace(h); break;
+                case Activation::GELU: compute::gelu_inplace (h); break;
+                case Activation::SILU: ops::silu_inplace (h); break;
+                case Activation::RELU: ops::relu_inplace (h); break;
             }
         }
 
         // out = h @ W2^T + b2   [T, d_model]
-        Tensor out = compute::linear(h, *W2);
-        if (b2) ops::add_bias_inplace(out, *b2);
+        Tensor out = compute::linear (h, *W2);
+        if (b2) ops::add_bias_inplace (out, *b2);
         return out;
     }
 };

@@ -48,18 +48,18 @@ namespace simd {
 #if NF_X86
 
 // ---- AVX2 + FMA instantiation ----------------------------------------------
-#define NF_SG_NAME  gemv_t_stream_avx2
-#define NF_SG_ATTR  NF_TARGET_AVX2_FMA
-#define NF_SG_FMA(a, b, c) _mm256_fmadd_ps((a), (b), (c))
+#define NF_SG_NAME gemv_t_stream_avx2
+#define NF_SG_ATTR NF_TARGET_AVX2_FMA
+#define NF_SG_FMA(a, b, c) _mm256_fmadd_ps ((a), (b), (c))
 #include "stream_gemv_kernel.inc"
 #undef NF_SG_NAME
 #undef NF_SG_ATTR
 #undef NF_SG_FMA
 
 // ---- AVX1 instantiation (no FMA: Sandy/Ivy Bridge) -------------------------
-#define NF_SG_NAME  gemv_t_stream_avx1
+#define NF_SG_NAME gemv_t_stream_avx1
 #define NF_SG_ATTR
-#define NF_SG_FMA(a, b, c) _mm256_add_ps(_mm256_mul_ps((a), (b)), (c))
+#define NF_SG_FMA(a, b, c) _mm256_add_ps (_mm256_mul_ps ((a), (b)), (c))
 #include "stream_gemv_kernel.inc"
 #undef NF_SG_NAME
 #undef NF_SG_ATTR
@@ -68,16 +68,16 @@ namespace simd {
 // ---- float16-weight kernels (F16C) -----------------------------------------
 // Separate attributes: these need the f16c ISA extension on top of avx / avx2+fma.
 #if defined(__GNUC__) || defined(__clang__)
-#  define NF_TARGET_AVX2_FMA_F16C __attribute__((target("avx2,fma,f16c")))
-#  define NF_TARGET_AVX_F16C      __attribute__((target("avx,f16c")))
+#define NF_TARGET_AVX2_FMA_F16C __attribute__ ((target ("avx2,fma,f16c")))
+#define NF_TARGET_AVX_F16C __attribute__ ((target ("avx,f16c")))
 #else
-#  define NF_TARGET_AVX2_FMA_F16C
-#  define NF_TARGET_AVX_F16C
+#define NF_TARGET_AVX2_FMA_F16C
+#define NF_TARGET_AVX_F16C
 #endif
 
 #define NF_SG16_NAME gemv_t_stream_f16_avx2
 #define NF_SG16_ATTR NF_TARGET_AVX2_FMA_F16C
-#define NF_SG_FMA(a, b, c) _mm256_fmadd_ps((a), (b), (c))
+#define NF_SG_FMA(a, b, c) _mm256_fmadd_ps ((a), (b), (c))
 #include "stream_gemv_f16_kernel.inc"
 #undef NF_SG16_NAME
 #undef NF_SG16_ATTR
@@ -85,43 +85,46 @@ namespace simd {
 
 #define NF_SG16_NAME gemv_t_stream_f16_avx1
 #define NF_SG16_ATTR NF_TARGET_AVX_F16C
-#define NF_SG_FMA(a, b, c) _mm256_add_ps(_mm256_mul_ps((a), (b)), (c))
+#define NF_SG_FMA(a, b, c) _mm256_add_ps (_mm256_mul_ps ((a), (b)), (c))
 #include "stream_gemv_f16_kernel.inc"
 #undef NF_SG16_NAME
 #undef NF_SG16_ATTR
 #undef NF_SG_FMA
 
-inline bool cpu_has_f16c() {
-    if (const char* e = std::getenv("NF_F16C")) if (std::string_view(e) == "off") return false;   // force the software path (tests)
-#  if defined(_MSC_VER)
-    int info[4]; __cpuid(info, 1);
-    return (info[2] & (1 << 29)) != 0 && os_state_enabled(0x6);   // ECX bit 29 = F16C, OS YMM enabled
-#  else
-    return __builtin_cpu_supports("f16c");
-#  endif
+inline bool cpu_has_f16c () {
+    if (const char* e = std::getenv ("NF_F16C"))
+        if (std::string_view (e) == "off") return false; // force the software path (tests)
+#if defined(_MSC_VER)
+    int info[4];
+    __cpuid (info, 1);
+    return (info[2] & (1 << 29)) != 0 && os_state_enabled (0x6); // ECX bit 29 = F16C, OS YMM enabled
+#else
+    return __builtin_cpu_supports ("f16c");
+#endif
 }
 
 #endif // NF_X86
 
 struct StreamCfg {
-    bool enabled   {true};
-    int  buffering {3};    // 1 = single, 2 = double, 3 = triple
-    int  l1_hint   {1};    // 0 none, 1 T0, 2 NTA
-    int  l1_lines  {8};    // L1-stage distance, cache lines (16 floats each)
+    bool enabled{true};
+    int buffering{3}; // 1 = single, 2 = double, 3 = triple
+    int l1_hint{1};   // 0 none, 1 T0, 2 NTA
+    int l1_lines{8};  // L1-stage distance, cache lines (16 floats each)
 };
 
-inline StreamCfg const& stream_cfg() {
+inline StreamCfg const& stream_cfg () {
     static StreamCfg cfg = [] {
         StreamCfg c;
-        if (const char* e = std::getenv("NF_STREAM_CFG")) {
-            if (std::strcmp(e, "off") == 0) {
+        if (const char* e = std::getenv ("NF_STREAM_CFG")) {
+            if (std::strcmp (e, "off") == 0) {
                 c.enabled = false;
-            } else {
+            }
+            else {
                 int b = c.buffering, l = c.l1_hint, d = c.l1_lines;
-                if (std::sscanf(e, "%d,%d,%d", &b, &l, &d) >= 1) {
+                if (std::sscanf (e, "%d,%d,%d", &b, &l, &d) >= 1) {
                     c.buffering = b < 1 ? 1 : (b > 3 ? 3 : b);
-                    c.l1_hint   = l < 0 ? 0 : (l > 2 ? 2 : l);
-                    c.l1_lines  = d < 1 ? 1 : (d > 64 ? 64 : d);
+                    c.l1_hint = l < 0 ? 0 : (l > 2 ? 2 : l);
+                    c.l1_lines = d < 1 ? 1 : (d > 64 ? 64 : d);
                 }
             }
         }
@@ -130,19 +133,19 @@ inline StreamCfg const& stream_cfg() {
     return cfg;
 }
 
-using StreamFn = void (*)(float const*, float const*, float*, int, int,
-                          size_t, float, int);
+using StreamFn = void (*) (float const*, float const*, float*, int, int,
+                           size_t, float, int);
 
 #if NF_X86
-inline StreamFn select_stream_kernel(bool avx2, StreamCfg const& c) {
+inline StreamFn select_stream_kernel (bool avx2, StreamCfg const& c) {
     static const StreamFn t2[3][3] = {
-        { gemv_t_stream_avx2<1,0>, gemv_t_stream_avx2<1,1>, gemv_t_stream_avx2<1,2> },
-        { gemv_t_stream_avx2<2,0>, gemv_t_stream_avx2<2,1>, gemv_t_stream_avx2<2,2> },
-        { gemv_t_stream_avx2<3,0>, gemv_t_stream_avx2<3,1>, gemv_t_stream_avx2<3,2> } };
+        {gemv_t_stream_avx2<1, 0>, gemv_t_stream_avx2<1, 1>, gemv_t_stream_avx2<1, 2>},
+        {gemv_t_stream_avx2<2, 0>, gemv_t_stream_avx2<2, 1>, gemv_t_stream_avx2<2, 2>},
+        {gemv_t_stream_avx2<3, 0>, gemv_t_stream_avx2<3, 1>, gemv_t_stream_avx2<3, 2>}};
     static const StreamFn t1[3][3] = {
-        { gemv_t_stream_avx1<1,0>, gemv_t_stream_avx1<1,1>, gemv_t_stream_avx1<1,2> },
-        { gemv_t_stream_avx1<2,0>, gemv_t_stream_avx1<2,1>, gemv_t_stream_avx1<2,2> },
-        { gemv_t_stream_avx1<3,0>, gemv_t_stream_avx1<3,1>, gemv_t_stream_avx1<3,2> } };
+        {gemv_t_stream_avx1<1, 0>, gemv_t_stream_avx1<1, 1>, gemv_t_stream_avx1<1, 2>},
+        {gemv_t_stream_avx1<2, 0>, gemv_t_stream_avx1<2, 1>, gemv_t_stream_avx1<2, 2>},
+        {gemv_t_stream_avx1<3, 0>, gemv_t_stream_avx1<3, 1>, gemv_t_stream_avx1<3, 2>}};
     return (avx2 ? t2 : t1)[c.buffering - 1][c.l1_hint];
 }
 #endif
@@ -152,19 +155,24 @@ inline StreamFn select_stream_kernel(bool avx2, StreamCfg const& c) {
 // Single-threaded over the given slice — the caller (ops::gemm) splits N across
 // the thread pool, so each thread streams its own contiguous slab of W.
 // Returns false if no AVX path is available (caller falls back).
-inline bool stream_gemv_t(float const* x, float const* W, float* y,
-                          int K, int N, size_t ldw, float alpha)
-{
+inline bool stream_gemv_t (float const* x, float const* W, float* y,
+                           int K, int N, size_t ldw, float alpha) {
 #if NF_X86
-    StreamCfg const& c = stream_cfg();
+    StreamCfg const& c = stream_cfg ();
     if (!c.enabled) return false;
-    auto const& f = cpu_features();
+    auto const& f = cpu_features ();
     const bool avx2 = f.avx2 && f.fma;
     if (!avx2 && !f.avx1) return false;
-    select_stream_kernel(avx2, c)(x, W, y, K, N, ldw, alpha, c.l1_lines * 16);
+    select_stream_kernel (avx2, c) (x, W, y, K, N, ldw, alpha, c.l1_lines * 16);
     return true;
 #else
-    (void)x; (void)W; (void)y; (void)K; (void)N; (void)ldw; (void)alpha;
+    (void) x;
+    (void) W;
+    (void) y;
+    (void) K;
+    (void) N;
+    (void) ldw;
+    (void) alpha;
     return false;
 #endif
 }
@@ -172,17 +180,24 @@ inline bool stream_gemv_t(float const* x, float const* W, float* y,
 // Same contract as stream_gemv_t, but W is IEEE-754 half (uint16_t).
 // Returns false when F16C / AVX is unavailable so the caller can fall back to
 // a f32 copy of the weights.
-inline bool stream_gemv_t_f16(float const* x, uint16_t const* W, float* y,
-                              int K, int N, size_t ldw, float alpha)
-{
+inline bool stream_gemv_t_f16 (float const* x, uint16_t const* W, float* y,
+                               int K, int N, size_t ldw, float alpha) {
 #if NF_X86
-    auto const& f = cpu_features();
-    if (!f.avx1 || !cpu_has_f16c()) return false;
-    if (f.avx2 && f.fma) gemv_t_stream_f16_avx2(x, W, y, K, N, ldw, alpha);
-    else                 gemv_t_stream_f16_avx1(x, W, y, K, N, ldw, alpha);
+    auto const& f = cpu_features ();
+    if (!f.avx1 || !cpu_has_f16c ()) return false;
+    if (f.avx2 && f.fma)
+        gemv_t_stream_f16_avx2 (x, W, y, K, N, ldw, alpha);
+    else
+        gemv_t_stream_f16_avx1 (x, W, y, K, N, ldw, alpha);
     return true;
 #else
-    (void)x; (void)W; (void)y; (void)K; (void)N; (void)ldw; (void)alpha;
+    (void) x;
+    (void) W;
+    (void) y;
+    (void) K;
+    (void) N;
+    (void) ldw;
+    (void) alpha;
     return false;
 #endif
 }

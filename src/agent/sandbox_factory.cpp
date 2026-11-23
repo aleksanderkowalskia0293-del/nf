@@ -13,21 +13,21 @@
 namespace nf {
 namespace agent {
 
-std::unique_ptr<ISandbox> make_sandbox(AgentConfig const& cfg) {
-    SandboxBackendKind resolved = cfg.resolve_backend(); // throws if unavailable
+std::unique_ptr<ISandbox> make_sandbox (AgentConfig const& cfg) {
+    SandboxBackendKind resolved = cfg.resolve_backend (); // throws if unavailable
 
     switch (resolved) {
         case SandboxBackendKind::Podman:
 #ifdef NF_AGENT_USE_PODMAN
-            return std::make_unique<PodmanSandbox>(cfg.podman_binary_path, cfg.podman_image);
+            return std::make_unique<PodmanSandbox> (cfg.podman_binary_path, cfg.podman_image);
 #else
             return nullptr; // unreachable: resolve_backend() already threw above
 #endif
         case SandboxBackendKind::HyperV:
 #ifdef NF_AGENT_USE_HYPERV
-            return std::make_unique<HyperVSandbox>(cfg.hyperv_base_vhd,
-                                                     cfg.hyperv_guest_username,
-                                                     cfg.hyperv_guest_password);
+            return std::make_unique<HyperVSandbox> (cfg.hyperv_base_vhd,
+                                                    cfg.hyperv_guest_username,
+                                                    cfg.hyperv_guest_password);
 #else
             return nullptr; // unreachable: resolve_backend() already threw above
 #endif
@@ -38,21 +38,21 @@ std::unique_ptr<ISandbox> make_sandbox(AgentConfig const& cfg) {
     }
 }
 
-const char* agent_sandbox_capabilities() {
-    static const std::string info = std::string("podman: ")
+const char* agent_sandbox_capabilities () {
+    static const std::string info = std::string ("podman: ")
 #ifdef NF_AGENT_USE_PODMAN
-        + "yes"
+                                    + "yes"
 #else
-        + "no (build with -DNF_AGENT_USE_PODMAN=ON)"
+                                    + "no (build with -DNF_AGENT_USE_PODMAN=ON)"
 #endif
-        + ", hyperv: "
+                                    + ", hyperv: "
 #ifdef NF_AGENT_USE_HYPERV
-        + "yes"
+                                    + "yes"
 #else
-        + "no (Windows-only; build with -DNF_AGENT_USE_HYPERV=ON on Windows)"
+                                    + "no (Windows-only; build with -DNF_AGENT_USE_HYPERV=ON on Windows)"
 #endif
         ;
-    return info.c_str();
+    return info.c_str ();
 }
 
 } // namespace agent
