@@ -345,7 +345,7 @@ private:
         // GEMV kernel can't be built or dispatched.
         if (M == 1 && !tA && tB && dispatch_gemv (A, B, C, alpha, beta, b_is_weight)) return true;
 
-        // Opt-in (NF_GPU_GEMM=v2): register-blocked A*B^T kernel for the weight layout. Unmeasured on GPUs; falls through to the tiled kernel on any failure.
+        // Register-blocked A*B^T kernel for the weight layout (default; NF_GPU_GEMM=old disables). Falls through to the tiled kernel on any failure.
         if (!tA && tB && M > 1 && gemm_v2_enabled () && dispatch_gemm_nt (A, B, C, alpha, beta, M, N, K, b_is_weight)) return true;
 
         cl_kernel k = kernel_manager_.gemm_kernel (tA, tB);
@@ -405,7 +405,8 @@ private:
     }
 
     static bool gemm_v2_enabled () {
-        static const bool on = [] { const char* e = std::getenv("NF_GPU_GEMM"); return e && std::string(e) == "v2"; }();
+        // Default ON since the 20261127 UHD 620 run: 440 -> 11.9 ms (M=2..9), 881 -> 23.8 ms (M=64) at N=K=4096. NF_GPU_GEMM=old restores the tiled kernel.
+        static const bool on = [] { const char* e = std::getenv("NF_GPU_GEMM"); return !(e && std::string(e) == "old"); }();
         return on;
     }
 
