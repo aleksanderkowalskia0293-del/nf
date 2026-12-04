@@ -4,10 +4,10 @@
 #include "sandbox_factory.hpp"
 
 #ifdef NF_AGENT_USE_PODMAN
-#include "sandbox_podman.hpp"
+#  include "sandbox_podman.hpp"
 #endif
 #ifdef NF_AGENT_USE_HYPERV
-#include "sandbox_hyperv.hpp"
+#  include "sandbox_hyperv.hpp"
 #endif
 
 namespace nf {

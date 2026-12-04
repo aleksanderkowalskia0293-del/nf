@@ -28,8 +28,8 @@
 #include <mutex>
 
 #if defined(NF_USE_SYCL)
-#include <sycl/sycl.hpp>
-#include "sycl_packed_gemm.hpp"
+#  include <sycl/sycl.hpp>
+#  include "sycl_packed_gemm.hpp"
 #endif
 
 namespace nf {

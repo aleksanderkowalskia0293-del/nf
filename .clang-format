@@ -24,7 +24,6 @@ ColumnLimit: 0
 Cpp11BracedListStyle: true
 FixNamespaceComments: false
 IndentCaseLabels: true
-IndentPPDirectives: None
 IndentWidth: 4
 MaxEmptyLinesToKeep: 2
 NamespaceIndentation: None
@@ -39,3 +38,5 @@ SpacesInParentheses: false
 SpacesInSquareBrackets: false
 TabWidth: 4
 UseTab: Never
+IndentPPDirectives: AfterHash
+PPIndentWidth: 2

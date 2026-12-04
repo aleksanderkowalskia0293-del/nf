@@ -3,7 +3,7 @@
 // Tests the full public interface end-to-end.
 // =============================================================================
 #ifndef NF_BUILD_DLL
-#define NF_BUILD_DLL
+#  define NF_BUILD_DLL
 #endif
 #include "nanoforge.h"
 #include "tokenizer.hpp"
@@ -13,7 +13,7 @@
 #include <vector>
 #include <fstream>
 #ifdef _WIN32
-#include <windows.h>
+#  include <windows.h>
 #endif
 
 // Cross-platform temp path helper

@@ -6,13 +6,13 @@
 
 #if defined(NF_USE_OPENCL)
 
-#include "opencl_kernels.hpp"
-#include "opencl_gemm_nt.hpp"
-#include <CL/cl.h>
-#include <string>
-#include <vector>
-#include <unordered_map>
-#include <stdexcept>
+#  include "opencl_kernels.hpp"
+#  include "opencl_gemm_nt.hpp"
+#  include <CL/cl.h>
+#  include <string>
+#  include <vector>
+#  include <unordered_map>
+#  include <stdexcept>
 
 namespace nf {
 namespace backend {

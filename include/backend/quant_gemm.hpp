@@ -107,35 +107,35 @@ inline const uint8_t (*nf4_planes ())[16] {
 }
 } // namespace qkc
 
-#if defined(__GNUC__) || defined(__clang__)
-#define NF_QK_INLINE __attribute__ ((always_inline)) inline
-#define NF_QK_NOINLINE __attribute__ ((noinline))
-#define NF_QK_UNLIKELY(x) __builtin_expect (!!(x), 0)
-#define NF_QK_ATTR_AVX2 __attribute__ ((target ("avx2,fma,f16c")))
-#define NF_QK_ATTR_AVX1 __attribute__ ((target ("avx,sse4.1,f16c")))
-#else
-#define NF_QK_INLINE inline
-#define NF_QK_NOINLINE __declspec (noinline)
-#define NF_QK_UNLIKELY(x) (x)
-#define NF_QK_ATTR_AVX2
-#define NF_QK_ATTR_AVX1
-#endif
+#  if defined(__GNUC__) || defined(__clang__)
+#    define NF_QK_INLINE __attribute__ ((always_inline)) inline
+#    define NF_QK_NOINLINE __attribute__ ((noinline))
+#    define NF_QK_UNLIKELY(x) __builtin_expect (!!(x), 0)
+#    define NF_QK_ATTR_AVX2 __attribute__ ((target ("avx2,fma,f16c")))
+#    define NF_QK_ATTR_AVX1 __attribute__ ((target ("avx,sse4.1,f16c")))
+#  else
+#    define NF_QK_INLINE inline
+#    define NF_QK_NOINLINE __declspec (noinline)
+#    define NF_QK_UNLIKELY(x) (x)
+#    define NF_QK_ATTR_AVX2
+#    define NF_QK_ATTR_AVX1
+#  endif
 
-#define NF_QK_NS qk2
-#define NF_QK_ATTR NF_QK_ATTR_AVX2
-#define NF_QK_AVX2 1
-#include "quant_gemm_kernels.inc"
-#undef NF_QK_NS
-#undef NF_QK_ATTR
-#undef NF_QK_AVX2
+#  define NF_QK_NS qk2
+#  define NF_QK_ATTR NF_QK_ATTR_AVX2
+#  define NF_QK_AVX2 1
+#  include "quant_gemm_kernels.inc"
+#  undef NF_QK_NS
+#  undef NF_QK_ATTR
+#  undef NF_QK_AVX2
 
-#define NF_QK_NS qk1
-#define NF_QK_ATTR NF_QK_ATTR_AVX1
-#define NF_QK_AVX2 0
-#include "quant_gemm_kernels.inc"
-#undef NF_QK_NS
-#undef NF_QK_ATTR
-#undef NF_QK_AVX2
+#  define NF_QK_NS qk1
+#  define NF_QK_ATTR NF_QK_ATTR_AVX1
+#  define NF_QK_AVX2 0
+#  include "quant_gemm_kernels.inc"
+#  undef NF_QK_NS
+#  undef NF_QK_ATTR
+#  undef NF_QK_AVX2
 #endif // NF_X86
 
 // ---------------------------------------------------------------------------

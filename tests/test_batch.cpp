@@ -14,7 +14,7 @@
 //   * the C API (nf_generate_batch)
 // =============================================================================
 #ifndef NF_BUILD_DLL
-#define NF_BUILD_DLL
+#  define NF_BUILD_DLL
 #endif
 #include "transformer.hpp"
 #include "tokenizer.hpp"
@@ -27,30 +27,30 @@
 #include <string>
 #include <vector>
 #ifdef _WIN32
-#include <windows.h>
+#  include <windows.h>
 #endif
 
 using namespace nf;
 
 static int g_pass = 0, g_fail = 0;
-#define CHECK(cond)                                                \
-    do {                                                           \
-        if (!(cond)) {                                             \
-            std::cerr << "FAIL [" << __LINE__ << "]: " #cond "\n"; \
-            ++g_fail;                                              \
-        }                                                          \
-        else                                                       \
-            ++g_pass;                                              \
-    } while (0)
-#define CHECK_MSG(cond, msg)                                                       \
-    do {                                                                           \
-        if (!(cond)) {                                                             \
-            std::cerr << "FAIL [" << __LINE__ << "]: " #cond " — " << msg << "\n"; \
-            ++g_fail;                                                              \
-        }                                                                          \
-        else                                                                       \
-            ++g_pass;                                                              \
-    } while (0)
+#define CHECK(cond)                                                  \
+      do {                                                           \
+          if (!(cond)) {                                             \
+              std::cerr << "FAIL [" << __LINE__ << "]: " #cond "\n"; \
+              ++g_fail;                                              \
+          }                                                          \
+          else                                                       \
+              ++g_pass;                                              \
+      } while (0)
+#define CHECK_MSG(cond, msg)                                                         \
+      do {                                                                           \
+          if (!(cond)) {                                                             \
+              std::cerr << "FAIL [" << __LINE__ << "]: " #cond " — " << msg << "\n"; \
+              ++g_fail;                                                              \
+          }                                                                          \
+          else                                                                       \
+              ++g_pass;                                                              \
+      } while (0)
 
 // Cross-platform temp path helper (same approach as test_api.cpp)
 static std::string tmp_path (const char* filename) {

@@ -6,10 +6,10 @@
 #include "quant.hpp"
 #include "gpu_packed_decode.hpp"
 #if defined(NF_USE_OPENCL)
-#include "opencl_packed_gemm.hpp"
+#  include "opencl_packed_gemm.hpp"
 #endif
 #if defined(NF_USE_SYCL)
-#include "sycl_packed_gemm.hpp"
+#  include "sycl_packed_gemm.hpp"
 #endif
 #include <algorithm>
 #include <chrono>

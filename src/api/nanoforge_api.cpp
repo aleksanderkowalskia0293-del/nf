@@ -4,7 +4,7 @@
 // NF_BUILD_DLL is set by CMake via target_compile_definitions — do not redefine.
 // =============================================================================
 #ifndef NF_BUILD_DLL
-#define NF_BUILD_DLL
+#  define NF_BUILD_DLL
 #endif
 #include "nanoforge.h"
 #include "transformer.hpp"
@@ -152,33 +152,33 @@ static nf::ModelConfig params_to_config (NfModelParams const& p) {
 }
 
 // Error-wrapping macros
-#define NF_GUARD(h)                          \
-    do {                                     \
-        if (!(h)) return NF_ERR_INVALID_ARG; \
-    } while (0)
-#define NF_READY(h)                                 \
-    do {                                            \
-        if (!(h)->ready ()) return NF_ERR_NOT_INIT; \
-    } while (0)
+#define NF_GUARD(h)                            \
+      do {                                     \
+          if (!(h)) return NF_ERR_INVALID_ARG; \
+      } while (0)
+#define NF_READY(h)                                   \
+      do {                                            \
+          if (!(h)->ready ()) return NF_ERR_NOT_INIT; \
+      } while (0)
 
 #define NF_TRY try {
-#define NF_CATCH                                                   \
-    }                                                              \
-    catch (std::bad_alloc const&) {                                \
-        return NF_ERR_OUT_OF_MEMORY;                               \
-    }                                                              \
-    catch (std::ios_base::failure const& e) {                      \
-        fprintf (stderr, "[NanoForge] IO error: %s\n", e.what ()); \
-        return NF_ERR_IO;                                          \
-    }                                                              \
-    catch (std::exception const& e) {                              \
-        fprintf (stderr, "[NanoForge] Error: %s\n", e.what ());    \
-        return NF_ERR_UNKNOWN;                                     \
-    }                                                              \
-    catch (...) {                                                  \
-        fprintf (stderr, "[NanoForge] Unknown exception\n");       \
-        return NF_ERR_UNKNOWN;                                     \
-    }
+#define NF_CATCH                                                     \
+      }                                                              \
+      catch (std::bad_alloc const&) {                                \
+          return NF_ERR_OUT_OF_MEMORY;                               \
+      }                                                              \
+      catch (std::ios_base::failure const& e) {                      \
+          fprintf (stderr, "[NanoForge] IO error: %s\n", e.what ()); \
+          return NF_ERR_IO;                                          \
+      }                                                              \
+      catch (std::exception const& e) {                              \
+          fprintf (stderr, "[NanoForge] Error: %s\n", e.what ());    \
+          return NF_ERR_UNKNOWN;                                     \
+      }                                                              \
+      catch (...) {                                                  \
+          fprintf (stderr, "[NanoForge] Unknown exception\n");       \
+          return NF_ERR_UNKNOWN;                                     \
+      }
 
 // ---------------------------------------------------------------------------
 // C API implementations

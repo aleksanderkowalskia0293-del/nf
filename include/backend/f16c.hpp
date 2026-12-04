@@ -16,12 +16,12 @@
 #include <cstdlib>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#define NF_F16C_X86 1
-#include <immintrin.h>
-#if defined(_WIN32) || defined(_MSC_VER)
-#include <intrin.h>
-#else
-#include <cpuid.h>
+#  define NF_F16C_X86 1
+#  include <immintrin.h>
+#  if defined(_WIN32) || defined(_MSC_VER)
+#    include <intrin.h>
+#  else
+#    include <cpuid.h>
 inline void __cpuid (int cpuInfo[4], int function_id) {
     __get_cpuid (
         static_cast<unsigned int> (function_id),
@@ -30,14 +30,14 @@ inline void __cpuid (int cpuInfo[4], int function_id) {
         reinterpret_cast<unsigned int*> (&cpuInfo[2]),
         reinterpret_cast<unsigned int*> (&cpuInfo[3]));
 }
-#endif
+#  endif
 #else
-#define NF_F16C_X86 0
+#  define NF_F16C_X86 0
 #endif
 #if defined(__GNUC__) || defined(__clang__)
-#define NF_F16C_TARGET __attribute__ ((target ("avx,f16c")))
+#  define NF_F16C_TARGET __attribute__ ((target ("avx,f16c")))
 #else
-#define NF_F16C_TARGET
+#  define NF_F16C_TARGET
 #endif
 
 
@@ -124,13 +124,13 @@ inline bool has_f16c () {
     static const bool v = [] {
         if (const char* e = std::getenv ("NF_F16C"))
             if (!std::strcmp (e, "off")) return false; // force the software path (tests)
-#if defined(_MSC_VER)
+#  if defined(_MSC_VER)
         int info[4];
         __cpuid (info, 1);
         return (info[2] & (1 << 29)) != 0 && (info[2] & (1 << 28)) != 0 && os_state_enabled (0x6); // F16C + AVX + OS YMM
-#else
+#  else
         return __builtin_cpu_supports ("f16c") && __builtin_cpu_supports ("avx");
-#endif
+#  endif
     }();
     return v;
 #else

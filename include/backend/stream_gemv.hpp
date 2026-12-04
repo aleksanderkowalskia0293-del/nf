@@ -48,59 +48,59 @@ namespace simd {
 #if NF_X86
 
 // ---- AVX2 + FMA instantiation ----------------------------------------------
-#define NF_SG_NAME gemv_t_stream_avx2
-#define NF_SG_ATTR NF_TARGET_AVX2_FMA
-#define NF_SG_FMA(a, b, c) _mm256_fmadd_ps ((a), (b), (c))
-#include "stream_gemv_kernel.inc"
-#undef NF_SG_NAME
-#undef NF_SG_ATTR
-#undef NF_SG_FMA
+#  define NF_SG_NAME gemv_t_stream_avx2
+#  define NF_SG_ATTR NF_TARGET_AVX2_FMA
+#  define NF_SG_FMA(a, b, c) _mm256_fmadd_ps ((a), (b), (c))
+#  include "stream_gemv_kernel.inc"
+#  undef NF_SG_NAME
+#  undef NF_SG_ATTR
+#  undef NF_SG_FMA
 
 // ---- AVX1 instantiation (no FMA: Sandy/Ivy Bridge) -------------------------
-#define NF_SG_NAME gemv_t_stream_avx1
-#define NF_SG_ATTR
-#define NF_SG_FMA(a, b, c) _mm256_add_ps (_mm256_mul_ps ((a), (b)), (c))
-#include "stream_gemv_kernel.inc"
-#undef NF_SG_NAME
-#undef NF_SG_ATTR
-#undef NF_SG_FMA
+#  define NF_SG_NAME gemv_t_stream_avx1
+#  define NF_SG_ATTR
+#  define NF_SG_FMA(a, b, c) _mm256_add_ps (_mm256_mul_ps ((a), (b)), (c))
+#  include "stream_gemv_kernel.inc"
+#  undef NF_SG_NAME
+#  undef NF_SG_ATTR
+#  undef NF_SG_FMA
 
 // ---- float16-weight kernels (F16C) -----------------------------------------
 // Separate attributes: these need the f16c ISA extension on top of avx / avx2+fma.
-#if defined(__GNUC__) || defined(__clang__)
-#define NF_TARGET_AVX2_FMA_F16C __attribute__ ((target ("avx2,fma,f16c")))
-#define NF_TARGET_AVX_F16C __attribute__ ((target ("avx,f16c")))
-#else
-#define NF_TARGET_AVX2_FMA_F16C
-#define NF_TARGET_AVX_F16C
-#endif
+#  if defined(__GNUC__) || defined(__clang__)
+#    define NF_TARGET_AVX2_FMA_F16C __attribute__ ((target ("avx2,fma,f16c")))
+#    define NF_TARGET_AVX_F16C __attribute__ ((target ("avx,f16c")))
+#  else
+#    define NF_TARGET_AVX2_FMA_F16C
+#    define NF_TARGET_AVX_F16C
+#  endif
 
-#define NF_SG16_NAME gemv_t_stream_f16_avx2
-#define NF_SG16_ATTR NF_TARGET_AVX2_FMA_F16C
-#define NF_SG_FMA(a, b, c) _mm256_fmadd_ps ((a), (b), (c))
-#include "stream_gemv_f16_kernel.inc"
-#undef NF_SG16_NAME
-#undef NF_SG16_ATTR
-#undef NF_SG_FMA
+#  define NF_SG16_NAME gemv_t_stream_f16_avx2
+#  define NF_SG16_ATTR NF_TARGET_AVX2_FMA_F16C
+#  define NF_SG_FMA(a, b, c) _mm256_fmadd_ps ((a), (b), (c))
+#  include "stream_gemv_f16_kernel.inc"
+#  undef NF_SG16_NAME
+#  undef NF_SG16_ATTR
+#  undef NF_SG_FMA
 
-#define NF_SG16_NAME gemv_t_stream_f16_avx1
-#define NF_SG16_ATTR NF_TARGET_AVX_F16C
-#define NF_SG_FMA(a, b, c) _mm256_add_ps (_mm256_mul_ps ((a), (b)), (c))
-#include "stream_gemv_f16_kernel.inc"
-#undef NF_SG16_NAME
-#undef NF_SG16_ATTR
-#undef NF_SG_FMA
+#  define NF_SG16_NAME gemv_t_stream_f16_avx1
+#  define NF_SG16_ATTR NF_TARGET_AVX_F16C
+#  define NF_SG_FMA(a, b, c) _mm256_add_ps (_mm256_mul_ps ((a), (b)), (c))
+#  include "stream_gemv_f16_kernel.inc"
+#  undef NF_SG16_NAME
+#  undef NF_SG16_ATTR
+#  undef NF_SG_FMA
 
 inline bool cpu_has_f16c () {
     if (const char* e = std::getenv ("NF_F16C"))
         if (std::string_view (e) == "off") return false; // force the software path (tests)
-#if defined(_MSC_VER)
+#  if defined(_MSC_VER)
     int info[4];
     __cpuid (info, 1);
     return (info[2] & (1 << 29)) != 0 && os_state_enabled (0x6); // ECX bit 29 = F16C, OS YMM enabled
-#else
+#  else
     return __builtin_cpu_supports ("f16c");
-#endif
+#  endif
 }
 
 #endif // NF_X86

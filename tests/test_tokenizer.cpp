@@ -7,7 +7,7 @@
 #include <cmath>
 #include <string>
 #ifdef _WIN32
-#include <windows.h>
+#  include <windows.h>
 #endif
 
 // Cross-platform temp path helper

@@ -19,7 +19,7 @@
 //   * the C API (params round-trip, stats, output equality)
 // =============================================================================
 #ifndef NF_BUILD_DLL
-#define NF_BUILD_DLL
+#  define NF_BUILD_DLL
 #endif
 #include "transformer.hpp"
 #include "tokenizer.hpp"
@@ -37,24 +37,24 @@ using namespace nf;
 using GenerationResult = TransformerModel::GenerationResult;
 
 static int g_pass = 0, g_fail = 0;
-#define CHECK(cond)                                                \
-    do {                                                           \
-        if (!(cond)) {                                             \
-            std::cerr << "FAIL [" << __LINE__ << "]: " #cond "\n"; \
-            ++g_fail;                                              \
-        }                                                          \
-        else                                                       \
-            ++g_pass;                                              \
-    } while (0)
-#define CHECK_MSG(cond, msg)                                                       \
-    do {                                                                           \
-        if (!(cond)) {                                                             \
-            std::cerr << "FAIL [" << __LINE__ << "]: " #cond " — " << msg << "\n"; \
-            ++g_fail;                                                              \
-        }                                                                          \
-        else                                                                       \
-            ++g_pass;                                                              \
-    } while (0)
+#define CHECK(cond)                                                  \
+      do {                                                           \
+          if (!(cond)) {                                             \
+              std::cerr << "FAIL [" << __LINE__ << "]: " #cond "\n"; \
+              ++g_fail;                                              \
+          }                                                          \
+          else                                                       \
+              ++g_pass;                                              \
+      } while (0)
+#define CHECK_MSG(cond, msg)                                                         \
+      do {                                                                           \
+          if (!(cond)) {                                                             \
+              std::cerr << "FAIL [" << __LINE__ << "]: " #cond " — " << msg << "\n"; \
+              ++g_fail;                                                              \
+          }                                                                          \
+          else                                                                       \
+              ++g_pass;                                                              \
+      } while (0)
 
 // ---------------------------------------------------------------------------
 // Model factories (same architecture matrix as the batching tests)

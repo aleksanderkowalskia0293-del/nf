@@ -23,7 +23,7 @@
 #include <atomic>
 
 #ifdef NF_USE_ONEMKL
-#include <oneapi/mkl.hpp>
+#  include <oneapi/mkl.hpp>
 #endif
 
 namespace nf {
@@ -339,14 +339,14 @@ inline void gemm (Tensor const& A, Tensor const& B, Tensor& C,
                     float const* b_panel = packed.panel (p);
 
                     if (cols == NR) {
-#if NF_X86
+#  if NF_X86
                         if (use_avx2)
                             simd::microkernel_avx2_1x8 (a_row, b_panel, K,
                                                         c_row + col0, alpha);
                         else
                             simd::microkernel_avx1_1x8 (a_row, b_panel, K,
                                                         c_row + col0, alpha);
-#endif
+#  endif
                     }
                     else {
                         for (int c = 0; c < cols; ++c) {

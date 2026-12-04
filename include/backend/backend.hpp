@@ -14,7 +14,7 @@
 #include <cmath>
 
 #ifndef NF_BACKEND_HPP
-#define NF_BACKEND_HPP
+#  define NF_BACKEND_HPP
 #endif
 
 // NOTE: these GPU backend headers must be included here, at true global
@@ -26,14 +26,14 @@
 // would be textually nested inside nf::backend as well, which some standard
 // library implementations don't tolerate. See ibackend.hpp's header comment.
 #if defined(NF_USE_OPENCL)
-#include "opencl_kernel_manager.hpp"
+#  include "opencl_kernel_manager.hpp"
 #endif
 #if defined(NF_USE_OPENCL)
-#include "opencl_packed_gemm.hpp"
+#  include "opencl_packed_gemm.hpp"
 #endif
 
 #if defined(NF_USE_SYCL)
-#include "sycl_backend.hpp"
+#  include "sycl_backend.hpp"
 #endif
 
 namespace nf {

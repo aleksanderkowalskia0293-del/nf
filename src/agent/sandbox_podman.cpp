@@ -11,12 +11,12 @@
 #include <climits>
 
 #ifndef _WIN32
-#include <unistd.h>
-#include <sys/wait.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <signal.h>
-#include <cstdlib>
+#  include <unistd.h>
+#  include <sys/wait.h>
+#  include <sys/stat.h>
+#  include <fcntl.h>
+#  include <signal.h>
+#  include <cstdlib>
 #endif
 
 namespace nf {

@@ -25,10 +25,10 @@
 #include <cmath>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#define NF_X86 1
-#include <immintrin.h>
+#  define NF_X86 1
+#  include <immintrin.h>
 #else
-#define NF_X86 0
+#  define NF_X86 0
 #endif
 
 // ---------------------------------------------------------------------------
@@ -52,13 +52,13 @@
 // always select a single global /arch via NF_TARGET_ARCH, both AVX2 and
 // AVX1 functions compile fine in the same TU on MSVC without attributes.
 #if defined(__GNUC__) || defined(__clang__)
-#define NF_TARGET_AVX2_FMA __attribute__ ((target ("avx2,fma")))
+#  define NF_TARGET_AVX2_FMA __attribute__ ((target ("avx2,fma")))
 #else
-#define NF_TARGET_AVX2_FMA
+#  define NF_TARGET_AVX2_FMA
 #endif
 
 #ifdef NF_USE_ONEMKL
-#include <mkl.h>
+#  include <mkl.h>
 #endif
 
 namespace nf {
@@ -76,7 +76,7 @@ struct CpuFeatures {
     static CpuFeatures detect () {
         CpuFeatures f;
 #if NF_X86
-#if defined(_MSC_VER)
+#  if defined(_MSC_VER)
         int info[4];
         __cpuid (info, 0);
         int n_ids = info[0];
@@ -90,12 +90,12 @@ struct CpuFeatures {
         __cpuid (info, 1);
         f.avx1 = (info[2] & (1 << 28)) != 0 && os_ymm; // ECX bit 28 = AVX
         f.fma = (info[2] & (1 << 12)) != 0 && os_ymm;  // ECX bit 12 = FMA
-#else
+#  else
         f.avx1 = __builtin_cpu_supports ("avx");
         f.avx2 = __builtin_cpu_supports ("avx2");
         f.fma = __builtin_cpu_supports ("fma");
         f.avx512f = __builtin_cpu_supports ("avx512f");
-#endif
+#  endif
 #endif
         return f;
     }
@@ -538,15 +538,15 @@ inline bool gemm_avx1 (float const* A, float const* B, float* C,
 // already be offset to the slice's first column/row by the caller.
 // ---------------------------------------------------------------------------
 #if NF_X86
-#define NF_HSUM256(acc_, out_)                          \
-    do {                                                \
-        __m128 lo_ = _mm256_castps256_ps128 (acc_);     \
-        __m128 hi_ = _mm256_extractf128_ps ((acc_), 1); \
-        __m128 s_ = _mm_add_ps (lo_, hi_);              \
-        s_ = _mm_hadd_ps (s_, s_);                      \
-        s_ = _mm_hadd_ps (s_, s_);                      \
-        (out_) = _mm_cvtss_f32 (s_);                    \
-    } while (0)
+#  define NF_HSUM256(acc_, out_)                          \
+      do {                                                \
+          __m128 lo_ = _mm256_castps256_ps128 (acc_);     \
+          __m128 hi_ = _mm256_extractf128_ps ((acc_), 1); \
+          __m128 s_ = _mm_add_ps (lo_, hi_);              \
+          s_ = _mm_hadd_ps (s_, s_);                      \
+          s_ = _mm_hadd_ps (s_, s_);                      \
+          (out_) = _mm_cvtss_f32 (s_);                    \
+      } while (0)
 
 NF_TARGET_AVX2_FMA
 inline void gemm_smallm_t_avx2 (float const* A, int lda,
@@ -637,7 +637,7 @@ inline void gemm_smallm_t_avx1 (float const* A, int lda,
         }
     }
 }
-#undef NF_HSUM256
+#  undef NF_HSUM256
 #endif // NF_X86
 
 // ---------------------------------------------------------------------------

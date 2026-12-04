@@ -32,7 +32,7 @@
 #include <cstdlib>
 #include <cstdint>
 #if defined(_MSC_VER)
-#include <intrin.h>
+#  include <intrin.h>
 #endif
 
 namespace nf {

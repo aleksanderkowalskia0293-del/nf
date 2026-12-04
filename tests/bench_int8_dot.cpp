@@ -18,9 +18,9 @@
 #include <thread>
 #include <vector>
 #if defined(_MSC_VER)
-#include <intrin.h>
+#  include <intrin.h>
 #else
-#include <cpuid.h>
+#  include <cpuid.h>
 #endif
 using namespace nf;
 
@@ -109,9 +109,9 @@ static Feat detect () {
 
 // ---- 256-bit kernels: one 32-weight block per step. |w| (u8) x sign(w)*a (s8) as above; DOT(aw, a) returns 8 int32 partial sums. -------------
 #if defined(__GNUC__) || defined(__clang__)
-#define NF_TGT(x) __attribute__ ((target (x)))
+#  define NF_TGT(x) __attribute__ ((target (x)))
 #else
-#define NF_TGT(x)
+#  define NF_TGT(x)
 #endif
 #define NF_DEFINE_GEMM_I8_256(NAME, TGT, DOT)                                                                                           \
     NF_TGT (TGT)                                                                                                                        \
@@ -146,8 +146,8 @@ static Feat detect () {
 #define NF_DOT_AVX2(aw, a) _mm256_madd_epi16 (_mm256_maddubs_epi16 ((aw), (a)), ones)
 NF_DEFINE_GEMM_I8_256 (gemm_i8_avx2, "avx2,fma", NF_DOT_AVX2)
 #ifndef NF_NO_VNNI
-#define NF_DOT_AVXVNNI(aw, a) _mm256_dpbusd_avx_epi32 (zero, (aw), (a))
-#define NF_DOT_AVX512VNNI(aw, a) _mm256_dpbusd_epi32 (zero, (aw), (a))
+#  define NF_DOT_AVXVNNI(aw, a) _mm256_dpbusd_avx_epi32 (zero, (aw), (a))
+#  define NF_DOT_AVX512VNNI(aw, a) _mm256_dpbusd_epi32 (zero, (aw), (a))
 NF_DEFINE_GEMM_I8_256 (gemm_i8_avxvnni, "avx2,fma,avxvnni", NF_DOT_AVXVNNI)
 NF_DEFINE_GEMM_I8_256 (gemm_i8_avx512vnni, "avx2,fma,avx512f,avx512vl,avx512vnni", NF_DOT_AVX512VNNI)
 #endif

@@ -9,18 +9,18 @@
 
 #include <cstring>
 #if defined(__has_builtin)
-#if __has_builtin(__builtin_bit_cast)
-#define NF_PK_BITCAST(T, v) __builtin_bit_cast (T, v)
-#endif
+#  if __has_builtin(__builtin_bit_cast)
+#    define NF_PK_BITCAST(T, v) __builtin_bit_cast (T, v)
+#  endif
 #endif
 #ifndef NF_PK_BITCAST
-#define NF_PK_BITCAST(T, v) nf::pk::bitcast_slow<T> (v)
+#  define NF_PK_BITCAST(T, v) nf::pk::bitcast_slow<T> (v)
 #endif
 #define NF_PK_FN inline
 #if defined(__clang__) || defined(__GNUC__)
-#define NF_PK_MEMCPY(d, s, n) __builtin_memcpy ((d), (s), (n)) // fixed-size copies compile to one (vector) load / store
+#  define NF_PK_MEMCPY(d, s, n) __builtin_memcpy ((d), (s), (n)) // fixed-size copies compile to one (vector) load / store
 #else
-#define NF_PK_MEMCPY(d, s, n) std::memcpy ((d), (s), (n))
+#  define NF_PK_MEMCPY(d, s, n) std::memcpy ((d), (s), (n))
 #endif
 
 namespace nf {

@@ -18,16 +18,16 @@
 #include <cstddef>
 
 #if defined(__GNUC__) || defined(__clang__)
-#define NF_TARGET_AVX1_ONLY __attribute__ ((target ("avx")))
+#  define NF_TARGET_AVX1_ONLY __attribute__ ((target ("avx")))
 #else
-#define NF_TARGET_AVX1_ONLY
+#  define NF_TARGET_AVX1_ONLY
 #endif
 
 namespace nf {
 namespace simd {
 
 #if NF_X86
-#define NF_FMA(a, b, c) _mm256_fmadd_ps ((a), (b), (c))
+#  define NF_FMA(a, b, c) _mm256_fmadd_ps ((a), (b), (c))
 
 // ---------------------------------------------------------------- avx2
 NF_TARGET_AVX2_FMA
@@ -152,8 +152,8 @@ inline void gemm_blocked_t_avx2 (const float* A, int lda, const float* W, size_t
         }
     }
 }
-#undef NF_FMA
-#define NF_FMA(a, b, c) _mm256_add_ps (_mm256_mul_ps ((a), (b)), (c))
+#  undef NF_FMA
+#  define NF_FMA(a, b, c) _mm256_add_ps (_mm256_mul_ps ((a), (b)), (c))
 
 // ---------------------------------------------------------------- avx1
 NF_TARGET_AVX1_ONLY
@@ -278,7 +278,7 @@ inline void gemm_blocked_t_avx1 (const float* A, int lda, const float* W, size_t
         }
     }
 }
-#undef NF_FMA
+#  undef NF_FMA
 
 // ---------------------------------------------------------------------------
 // AVX2 vector exp (Cephes polynomial, ~1-2 ulp). Inputs below ~-87 return exactly 0
