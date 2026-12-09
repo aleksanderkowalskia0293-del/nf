@@ -20,6 +20,12 @@
 //   * No std::function copies: the callable is passed as (context, trampoline).
 //   * Exceptions thrown by a job are captured and rethrown on the calling thread.
 //   * NF_THREADS=<n> overrides the thread count (e.g. to ignore SMT siblings).
+//   * NUMA (opt-in, see numa.hpp): workers can be pinned to their node's CPUs
+//     and, in `split` mode, a batch is divided into one contiguous ROW BLOCK per
+//     node. A worker drains its own node's block first and only then steals from
+//     the others, so each node mostly reads weight rows that live in its own
+//     memory while load balance is preserved. With NF_NUMA unset the pool has a
+//     single group and behaves exactly as before.
 // =============================================================================
 #include <thread>
 #include <vector>
@@ -31,6 +37,7 @@
 #include <exception>
 #include <cstdlib>
 #include <cstdint>
+#include "numa.hpp"
 #if defined(_MSC_VER)
 #  include <intrin.h>
 #endif
@@ -51,12 +58,14 @@ class ThreadPool {
 public:
     using Tramp = void (*) (void*, int64_t, int64_t);
 
-    explicit ThreadPool (int n_threads) {
+    explicit ThreadPool (int n_threads) : ThreadPool (n_threads, numa::Plan{}) {}
+
+    ThreadPool (int n_threads, numa::Plan plan) : plan_ (std::move (plan)) {
         // n_threads counts the caller too: spawn n_threads-1 workers.
         int workers = std::max (0, n_threads - 1);
         workers_.reserve (workers);
         for (int i = 0; i < workers; ++i)
-            workers_.emplace_back ([this] { worker_loop (); });
+            workers_.emplace_back ([this, i] { worker_loop (i); });
     }
 
     ~ThreadPool () {
@@ -98,9 +107,26 @@ public:
         b.tramp = tramp;
         b.ctx = ctx;
         b.total = total;
-        b.n_chunks = static_cast<int> (chunks);
         b.chunk = (total + chunks - 1) / chunks;
-        b.n_chunks = static_cast<int> ((total + b.chunk - 1) / b.chunk);
+
+        // NUMA-sticky grouping: one contiguous row block per node, boundaries
+        // numa::block_begin(total, G, g) -- the same formula that places the
+        // weight rows -- each split into chunks of `chunk` rows. G == 1 is
+        // exactly the classic single-queue behaviour.
+        int G = 1;
+        const int nodes = (int) plan_.node_cpus.size ();
+        if (plan_.sticky && nodes > 1 && chunks >= 2 * (int64_t) nodes) G = std::min (nodes, Batch::kMaxGroups);
+        b.groups = G;
+        int n_chunks = 0;
+        for (int g = 0; g < G; ++g) {
+            b.lo[g] = numa::block_begin (total, G, g);
+            int64_t hi = numa::block_begin (total, G, g + 1);
+            b.ng[g] = (int) ((hi - b.lo[g] + b.chunk - 1) / b.chunk);
+            b.gnext[g].store (0, std::memory_order_relaxed);
+            n_chunks += b.ng[g];
+        }
+        b.lo[G] = total;
+        b.n_chunks = n_chunks;
 
         {
             std::lock_guard<std::mutex> lk (mtx_);
@@ -112,7 +138,7 @@ public:
         // Caller works too.
         const bool prev = in_pool_job_;
         in_pool_job_ = true;
-        work_on (b);
+        work_on (b, -1);
         in_pool_job_ = prev;
 
         // Wait for chunks claimed by workers to finish.
@@ -134,6 +160,9 @@ public:
 
     // True while the current thread is executing a pool job.
     static inline thread_local bool in_pool_job_ = false;
+    // Node index this thread was assigned by the NUMA plan (-1: caller / unassigned).
+    static inline thread_local int tls_home_ = -1;
+    static int current_home () { return tls_home_; }
 
 private:
     struct Batch {
@@ -141,48 +170,69 @@ private:
         void* ctx{nullptr};
         int64_t total{0};
         int64_t chunk{1};
-        int n_chunks{0};
-        std::atomic<int> next{0};
+        int n_chunks{0}; // total chunks over all groups
+        static constexpr int kMaxGroups = 16;
+        int groups{1};
+        int64_t lo[kMaxGroups + 1]{};       // row boundaries of each group
+        int ng[kMaxGroups]{};               // chunks in each group
+        std::atomic<int> gnext[kMaxGroups]; // next unclaimed chunk of each group
         std::atomic<int> done{0};
         std::atomic<int> refs{0};
         std::mutex err_mtx;
         std::exception_ptr error;
     };
 
-    static void work_on (Batch& b) {
-        for (;;) {
-            int i = b.next.fetch_add (1, std::memory_order_relaxed);
-            if (i >= b.n_chunks) return;
-            int64_t lo = (int64_t) i * b.chunk;
-            int64_t hi = std::min<int64_t> (b.total, lo + b.chunk);
-            try {
-                b.tramp (b.ctx, lo, hi);
+    static bool has_work (Batch const& b) {
+        for (int g = 0; g < b.groups; ++g)
+            if (b.gnext[g].load (std::memory_order_relaxed) < b.ng[g]) return true;
+        return false;
+    }
+
+    // `home` = the node group this thread prefers (-1: caller / no preference).
+    // It drains that group first, then steals from the others in ring order.
+    static void work_on (Batch& b, int home) {
+        const int G = b.groups;
+        const int start = home >= 0 ? home % G : 0;
+        for (int off = 0; off < G; ++off) {
+            const int g = (start + off) % G;
+            for (;;) {
+                int j = b.gnext[g].fetch_add (1, std::memory_order_relaxed);
+                if (j >= b.ng[g]) break;
+                int64_t lo = b.lo[g] + (int64_t) j * b.chunk;
+                int64_t hi = std::min<int64_t> (b.lo[g + 1], lo + b.chunk);
+                try {
+                    b.tramp (b.ctx, lo, hi);
+                }
+                catch (...) {
+                    std::lock_guard<std::mutex> lk (b.err_mtx);
+                    if (!b.error) b.error = std::current_exception ();
+                }
+                b.done.fetch_add (1, std::memory_order_release);
             }
-            catch (...) {
-                std::lock_guard<std::mutex> lk (b.err_mtx);
-                if (!b.error) b.error = std::current_exception ();
-            }
-            b.done.fetch_add (1, std::memory_order_release);
         }
     }
 
     Batch* acquire () {
         std::lock_guard<std::mutex> lk (mtx_);
         for (Batch* b : batches_)
-            if (b->next.load (std::memory_order_relaxed) < b->n_chunks) {
+            if (has_work (*b)) {
                 b->refs.fetch_add (1, std::memory_order_acq_rel);
                 return b;
             }
         return nullptr;
     }
 
-    void worker_loop () {
+    void worker_loop (int index) {
         in_pool_job_ = true;
+        const int home = index < (int) plan_.worker_node.size () ? plan_.worker_node[index] : -1;
+        tls_home_ = home;
+        if (plan_.pin && home >= 0 && home < (int) plan_.node_cpus.size ())
+            numa::pin_current_thread (plan_.node_cpus[home]);
         int idle = 0;
         for (;;) {
             if (n_batches_.load (std::memory_order_acquire) > 0) {
                 if (Batch* b = acquire ()) {
-                    work_on (*b);
+                    work_on (*b, home);
                     b->refs.fetch_sub (1, std::memory_order_acq_rel);
                     idle = 0;
                     continue;
@@ -203,6 +253,7 @@ private:
 
     static constexpr int kSpin = 20000;
 
+    numa::Plan plan_;
     std::vector<std::thread> workers_;
     std::mutex mtx_;
     std::condition_variable cv_;
@@ -217,11 +268,21 @@ inline int configured_thread_count () {
         int v = std::atoi (e);
         if (v >= 1) return v;
     }
-    return std::max (1, static_cast<int> (std::thread::hardware_concurrency ()));
+    int hw = static_cast<int> (std::thread::hardware_concurrency ());
+    // With NUMA on, use the CPUs of the selected nodes (NF_NUMA_NODES may exclude some).
+    if (numa::config ().mode != numa::Mode::OFF) hw = numa::config ().selected_cpus ();
+    return std::max (1, hw);
 }
 
 inline ThreadPool& global_thread_pool () {
-    static ThreadPool pool (configured_thread_count ());
+    static ThreadPool pool = [] {
+        const int n = configured_thread_count ();
+        numa::Plan plan = numa::make_plan (numa::config (), n);
+        // The calling thread works as a member of node 0 (see make_plan), so in
+        // an opt-in NUMA mode the thread that creates the pool is pinned there.
+        if (plan.pin && !plan.node_cpus.empty ()) numa::pin_current_thread (plan.node_cpus[0]);
+        return ThreadPool (n, std::move (plan));
+    }();
     return pool;
 }
 

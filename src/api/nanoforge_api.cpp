@@ -723,7 +723,7 @@ NF_API const char* nf_status_str (NfStatus s) {
     }
 }
 
-NF_API const char* nf_version (void) { return "NanoForge 1.2.0"; }
+NF_API const char* nf_version (void) { return "NanoForge 1.2.2"; }
 
 NF_API const char* nf_model_summary (NfModel h) {
     if (!h || !h->ready ()) return "(no model loaded)";
@@ -870,6 +870,11 @@ static nf::ModelConfig load_config_json (std::string const& path,
     cfg.attention_multiplier = get_float ("attention_multiplier", 0.0f);
     cfg.residual_multiplier = get_float ("residual_multiplier", 1.0f);
     cfg.logits_scaling = get_float ("logits_scaling", 1.0f);
+
+    // Mixture-of-Experts (absent keys -> dense model, exactly as before).
+    cfg.n_experts = get_int ("n_experts", 0);
+    cfg.n_experts_per_tok = get_int ("n_experts_per_tok", cfg.n_experts > 0 ? 2 : 0);
+    cfg.moe_norm_topk = get_bool ("moe_norm_topk", true);
 
     // Override tie_embeddings based on actual weights
     cfg.tie_embeddings = !wm.has ("lm_head.weight");

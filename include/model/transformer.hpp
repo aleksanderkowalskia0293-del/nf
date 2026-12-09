@@ -1368,10 +1368,21 @@ inline WeightMap WeightMap::random_init (ModelConfig const& cfg) {
         add (pfx + ".attn.o_proj.bias", {cfg.d_model});
 
         // Feed-forward
-        add (pfx + ".ffn.fc1.weight", {cfg.d_ff, cfg.d_model}, true, init_std);
-        add (pfx + ".ffn.fc2.weight", {cfg.d_model, cfg.d_ff}, true, init_std);
-        add (pfx + ".ffn.fc1.bias", {cfg.d_ff});
-        add (pfx + ".ffn.fc2.bias", {cfg.d_model});
+        if (cfg.n_experts > 0) {
+            // Mixture-of-Experts: router + per-expert MLPs (no biases).
+            add (pfx + ".ffn.router.weight", {cfg.n_experts, cfg.d_model}, true, init_std);
+            for (int e = 0; e < cfg.n_experts; ++e) {
+                std::string ep = pfx + ".ffn.experts." + std::to_string (e);
+                add (ep + ".fc1.weight", {cfg.d_ff, cfg.d_model}, true, init_std);
+                add (ep + ".fc2.weight", {cfg.d_model, cfg.d_ff}, true, init_std);
+            }
+        }
+        else {
+            add (pfx + ".ffn.fc1.weight", {cfg.d_ff, cfg.d_model}, true, init_std);
+            add (pfx + ".ffn.fc2.weight", {cfg.d_model, cfg.d_ff}, true, init_std);
+            add (pfx + ".ffn.fc1.bias", {cfg.d_ff});
+            add (pfx + ".ffn.fc2.bias", {cfg.d_model});
+        }
     }
 
     // Final layer norm

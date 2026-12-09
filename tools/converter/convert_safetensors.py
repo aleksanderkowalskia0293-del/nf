@@ -17,6 +17,7 @@ Supports:
 import argparse
 import glob
 import json
+import re
 import struct
 import sys
 import numpy as np
@@ -169,6 +170,15 @@ def build_nf_config(hf_cfg: dict, arch: str) -> dict:
     else:
         d_ff = g("intermediate_size", g("n_inner", 4 * d))
 
+    # Mixture-of-Experts. Key names differ by family:
+    #   mixtral / granitemoe(+hybrid): num_local_experts      qwen2_moe/olmoe/qwen3_moe: num_experts
+    # d_ff then means the per-EXPERT hidden size (qwen: moe_intermediate_size).
+    n_experts = int(g("num_local_experts", 0) or g("num_experts", 0) or 0)
+    if n_experts > 0:
+        d_ff = g("moe_intermediate_size", g("intermediate_size", d_ff))
+    # Router weights: Mixtral/Granite renormalise the top-k; Qwen/OLMoE follow norm_topk_prob.
+    norm_topk = bool(g("norm_topk_prob", arch not in ("qwen2_moe", "qwen3_moe", "olmoe")))
+
     ctx      = g("max_position_embeddings", g("n_positions", 2048))
     vocab    = g("vocab_size", 32000)
     bos      = g("bos_token_id", 1) or 1
@@ -178,7 +188,8 @@ def build_nf_config(hf_cfg: dict, arch: str) -> dict:
     tied     = g("tie_word_embeddings", arch in ("gpt2", "gpt_neo"))
     # GPT-2 uses learned PE; LLaMA/Granite-family use RoPE; default sinusoidal
     rope_archs = ("llama","mistral","granite","codellama","phi","phi3",
-                  "qwen2","gemma","falcon","granitemoehybrid","granitemoe")
+                  "qwen2","gemma","falcon","granitemoehybrid","granitemoe",
+                  "mixtral","qwen2_moe","qwen3_moe","olmoe")
     if arch in ("gpt2", "gpt_neo", "gpt_neox"):
         pos_emb = "learned"
     elif arch in rope_archs:
@@ -212,6 +223,9 @@ def build_nf_config(hf_cfg: dict, arch: str) -> dict:
         "attention_multiplier": g("attention_multiplier", 0.0),
         "residual_multiplier":  g("residual_multiplier", 1.0),
         "logits_scaling":       g("logits_scaling", 1.0),
+        "n_experts":         n_experts,
+        "n_experts_per_tok": int(g("num_experts_per_tok", 2)) if n_experts > 0 else 0,
+        "moe_norm_topk":     norm_topk,
         "tie_embeddings": tied,
         "pos_embedding":  pos_emb,
         "activation":     act,
@@ -268,6 +282,59 @@ def remap_gpt2(name: str, arr: np.ndarray, nf: dict,
         if tail == "mlp.c_proj.bias":    nf[f"{dst}.ffn.fc2.bias"]       = arr;    return
 
 
+# Set by convert_streaming(): True when the checkpoint has routed experts, which
+# moves IBM Granite's always-on "shared_mlp" from ffn.* to ffn.shared.*.
+_CONV = {"moe": False}
+
+_MOE_ARCHS_WITH_QK_NORM = ("self_attn.q_norm.weight", "self_attn.k_norm.weight")
+
+
+def remap_moe_tail(tail: str, arr: np.ndarray, nf: dict, dst: str) -> bool:
+    """
+    Routed-expert tensors -> NanoForge names (see ModelConfig in config.hpp):
+        {dst}.ffn.router.weight                    [E, d]
+        {dst}.ffn.experts.E.{gate,fc1,fc2}.weight  gate = act path, fc1 = value ("up"), fc2 = down
+        {dst}.ffn.shared.*  /  {dst}.ffn.shared_gate.weight   (Qwen2-MoE)
+    Returns True if `tail` was a MoE tensor.
+
+    Semantics checked against the HF modelling code for each family:
+      Mixtral      block_sparse_moe.gate, experts.E.w1(gate) / w3(up) / w2(down)
+      Qwen2/3-MoE  mlp.gate, mlp.experts.E.{gate,up,down}_proj, mlp.shared_expert.*, mlp.shared_expert_gate
+      GraniteMoe   block_sparse_moe.router.layer, input_linear [E, 2*ff, d] (gate = FIRST half), output_linear [E, d, ff]
+      transformers>=5 fused layout: mlp.experts.gate_up_proj [E, 2*ff, d] (gate first), mlp.experts.down_proj [E, d, ff]
+    """
+    f = f"{dst}.ffn"
+    if tail in ("block_sparse_moe.gate.weight", "mlp.gate.weight", "block_sparse_moe.router.layer.weight"):
+        nf[f"{f}.router.weight"] = arr; return True
+
+    m = re.fullmatch(r"(?:block_sparse_moe|mlp)\.experts\.(\d+)\.(w1|w2|w3|gate_proj|up_proj|down_proj)\.weight", tail)
+    if m:
+        e, which = int(m.group(1)), m.group(2)
+        slot = {"w1": "gate", "gate_proj": "gate", "w3": "fc1", "up_proj": "fc1", "w2": "fc2", "down_proj": "fc2"}[which]
+        nf[f"{f}.experts.{e}.{slot}.weight"] = arr; return True
+
+    if tail in ("mlp.experts.gate_up_proj", "block_sparse_moe.input_linear.weight"):
+        assert arr.ndim == 3 and arr.shape[1] % 2 == 0, f"{tail}: expected [E, 2*ff, d], got {arr.shape}"
+        half = arr.shape[1] // 2
+        for e in range(arr.shape[0]):
+            nf[f"{f}.experts.{e}.gate.weight"] = np.ascontiguousarray(arr[e, :half])
+            nf[f"{f}.experts.{e}.fc1.weight"]  = np.ascontiguousarray(arr[e, half:])
+        return True
+    if tail in ("mlp.experts.down_proj", "block_sparse_moe.output_linear.weight"):
+        assert arr.ndim == 3, f"{tail}: expected [E, d, ff], got {arr.shape}"
+        for e in range(arr.shape[0]):
+            nf[f"{f}.experts.{e}.fc2.weight"] = np.ascontiguousarray(arr[e])
+        return True
+
+    m = re.fullmatch(r"mlp\.shared_expert\.(gate_proj|up_proj|down_proj)\.weight", tail)
+    if m:
+        slot = {"gate_proj": "gate", "up_proj": "fc1", "down_proj": "fc2"}[m.group(1)]
+        nf[f"{f}.shared.{slot}.weight"] = arr; return True
+    if tail == "mlp.shared_expert_gate.weight":
+        nf[f"{f}.shared_gate.weight"] = arr; return True
+    return False
+
+
 def remap_llama(name: str, arr: np.ndarray, nf: dict,
                 d: int, n_heads: int, kv_heads: int) -> None:
     """
@@ -310,6 +377,16 @@ def remap_llama(name: str, arr: np.ndarray, nf: dict,
         if tail in ("self_attn.o_proj.bias", "self_attn.dense.bias"):
             nf[f"{dst}.attn.o_proj.bias"] = arr; return
 
+        # Routed experts (Mixtral / Qwen-MoE / Granite-MoE). Checked BEFORE the dense
+        # names so e.g. Qwen's mlp.gate.weight (router) is not mistaken for a dense gate.
+        if _CONV["moe"]:
+            if tail in _MOE_ARCHS_WITH_QK_NORM:
+                raise NotImplementedError(
+                    f"{name}: this model uses QK-norm (Qwen3-MoE / OLMoE style), which the NanoForge "
+                    "attention block does not implement; converting would silently produce a wrong model.")
+            if remap_moe_tail(tail, arr, nf, dst):
+                return
+
         # FFN weights — SwiGLU (3-matrix: separate gate_proj / up_proj / down_proj)
         if tail == "mlp.gate_proj.weight": nf[f"{dst}.ffn.gate.weight"] = arr; return
         if tail in ("mlp.up_proj.weight",   "mlp.fc1.weight"): nf[f"{dst}.ffn.fc1.weight"] = arr; return
@@ -341,11 +418,13 @@ def remap_llama(name: str, arr: np.ndarray, nf: dict,
                 "cannot split into gate/value halves")
             half = rows // 2
             gate_half, value_half = arr[:half], arr[half:]
-            nf[f"{dst}.ffn.gate.weight"] = gate_half
-            nf[f"{dst}.ffn.fc1.weight"]  = value_half
+            sp = f"{dst}.ffn.shared" if _CONV["moe"] else f"{dst}.ffn"
+            nf[f"{sp}.gate.weight"] = gate_half
+            nf[f"{sp}.fc1.weight"]  = value_half
             return
         if tail == "shared_mlp.output_linear.weight":
-            nf[f"{dst}.ffn.fc2.weight"] = arr
+            sp = f"{dst}.ffn.shared" if _CONV["moe"] else f"{dst}.ffn"
+            nf[f"{sp}.fc2.weight"] = arr
             return
 
         return  # unrecognised tail — skip silently
@@ -419,6 +498,10 @@ ARCH_REMAPPERS = {
     # active Mamba or MoE layers would need additional remapping logic
     # that does not exist yet.
     "granitemoehybrid": remap_llama, "granitemoe": remap_llama,
+    # Mixture-of-Experts families (routed experts: see remap_moe_tail). Granite
+    # hybrid checkpoints that contain Mamba layers are still not supported.
+    "mixtral": remap_llama, "qwen2_moe": remap_llama,
+    "qwen3_moe": remap_llama, "olmoe": remap_llama,   # both rejected at tensor level: QK-norm
 }
 
 
@@ -457,6 +540,7 @@ def convert_streaming(model_path: str, arch: str, nf_cfg: dict,
     if verbose:
         print(f"  Found {len(paths)} shard(s)  [collecting all tensors]")
 
+    _CONV["moe"] = int(nf_cfg.get("n_experts", 0) or 0) > 0
     nf: dict = {}
     skipped  = 0
     total_src= 0

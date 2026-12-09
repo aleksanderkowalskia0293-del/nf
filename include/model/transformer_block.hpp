@@ -19,6 +19,7 @@
 #include "weights.hpp"
 #include "attention.hpp"
 #include "feedforward.hpp"
+#include "moe.hpp"
 #include <string>
 #include <vector>
 
@@ -27,7 +28,8 @@ namespace nf {
 class TransformerBlock {
 public:
     AttentionBlock attn;
-    FeedForward ffn;
+    FeedForward ffn;    // dense FFN (unused when moe.active())
+    MoEFeedForward moe; // routed experts (cfg.n_experts > 0)
 
     // LayerNorm / RMSNorm weights
     Tensor* ln1_w{nullptr};
@@ -73,7 +75,17 @@ private:
         }
 
         attn.bind (wm, prefix + ".attn", cfg);
-        ffn.bind (wm, prefix + ".ffn", cfg);
+        // Per-layer decision: a layer is MoE iff it has a router, so models that
+        // mix dense and sparse layers (e.g. Qwen2-MoE mlp_only_layers) just work.
+        if (cfg.n_experts > 0 && wm.has (prefix + ".ffn.router.weight"))
+            moe.bind (wm, prefix + ".ffn", cfg);
+        else
+            ffn.bind (wm, prefix + ".ffn", cfg);
+    }
+
+    // Dense FFN or routed experts, whichever this layer uses.
+    Tensor ffn_forward (Tensor const& x) const {
+        return moe.active () ? moe.forward (x) : ffn.forward (x);
     }
 
 public:
@@ -93,7 +105,7 @@ public:
             compute::add_inplace (a, x); // residual
 
             Tensor h2 = normalise2 (a);
-            Tensor f = ffn.forward (h2);
+            Tensor f = ffn_forward (h2);
             compute::add_inplace (f, a); // residual
             return f;
         }
@@ -103,7 +115,7 @@ public:
             compute::add_inplace (a, x); // residual
             Tensor h1 = normalise1 (a);
 
-            Tensor f = ffn.forward (h1);
+            Tensor f = ffn_forward (h1);
             compute::add_inplace (f, h1); // residual
             return normalise2 (f);
         }
@@ -159,7 +171,7 @@ public:
             compute::scale_add_inplace (a, residual_multiplier, x);
 
             Tensor h2 = normalise2 (a);
-            Tensor f = ffn.forward (h2);
+            Tensor f = ffn_forward (h2);
             compute::scale_add_inplace (f, residual_multiplier, a);
             return f;
         }
@@ -168,7 +180,7 @@ public:
             compute::scale_add_inplace (a, residual_multiplier, x);
             Tensor h1 = normalise1 (a);
 
-            Tensor f = ffn.forward (h1);
+            Tensor f = ffn_forward (h1);
             compute::scale_add_inplace (f, residual_multiplier, h1);
             return normalise2 (f);
         }
@@ -189,7 +201,7 @@ public:
             compute::scale_add_inplace (a, residual_multiplier, x);
 
             Tensor h2 = normalise2 (a);
-            Tensor f = ffn.forward (h2);
+            Tensor f = ffn_forward (h2);
             compute::scale_add_inplace (f, residual_multiplier, a);
             return f;
         }
@@ -198,7 +210,7 @@ public:
             compute::scale_add_inplace (a, residual_multiplier, x);
             Tensor h1 = normalise1 (a);
 
-            Tensor f = ffn.forward (h1);
+            Tensor f = ffn_forward (h1);
             compute::scale_add_inplace (f, residual_multiplier, h1);
             return normalise2 (f);
         }

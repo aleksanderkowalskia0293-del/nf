@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(NanoForge VERSION 1.2.0 LANGUAGES CXX)
+project(NanoForge VERSION 1.2.2 LANGUAGES CXX)
 
 # =============================================================================
 # C++ standard
@@ -468,6 +468,8 @@ if(NF_BUILD_TESTS)
     add_executable(test_kv_cache_quant tests/test_kv_cache_quant.cpp)
     add_executable(test_flash_attention tests/test_flash_attention.cpp)
     add_executable(test_batch tests/test_batch.cpp)
+    add_executable(test_moe tests/test_moe.cpp)        # MoE routing/experts vs reference; dense equivalence
+    add_executable(test_numa tests/test_numa.cpp)      # NUMA topology/plan/sticky scheduler (runs on 1-node machines too)
     add_executable(test_speculative tests/test_speculative.cpp)
     add_executable(test_chat tests/test_chat.cpp)
     add_executable(test_fast_paths tests/test_fast_paths.cpp)
@@ -494,7 +496,7 @@ if(NF_BUILD_TESTS)
     endif()
 
     set(NF_TEST_TARGETS
-        test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer test_kv_cache_quant test_flash_attention test_batch test_speculative test_chat test_fast_paths test_quant test_qformat gpu_validate gpu_packed_test bench_qgemm bench_int8_dot)
+        test_tensor test_ops test_model test_api test_tokenizer test_gpt2_pretokenizer test_kv_cache_quant test_flash_attention test_batch test_moe test_numa test_speculative test_chat test_fast_paths test_quant test_qformat gpu_validate gpu_packed_test bench_qgemm bench_int8_dot)
 
     # OpenCL kernel/dispatch numerics (gemm, GEMV, fused attention). Only
     # built when the OpenCL backend is enabled; reports SKIPPED (exit 77)

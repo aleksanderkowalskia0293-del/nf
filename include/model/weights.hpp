@@ -36,6 +36,7 @@
 #include "mmap_file.hpp"
 #include "f16c.hpp"
 #include "quant.hpp"
+#include "numa_place.hpp"
 #include <cstdlib>
 #include <unordered_map>
 #include <string>
@@ -434,6 +435,8 @@ private:
         mmap_->prefetch (); // async read-ahead (WILLNEED / PrefetchVirtualMemory)
         for (auto const& desc : descriptors_)
             tensors[desc.name] = make_tensor_mmap (desc);
+        // NF_NUMA=split|interleave: bind/migrate weight pages (no-op otherwise).
+        if (numa::config ().place ()) numa::place_weights (tensors, numa::config ());
     }
 
     Tensor make_tensor_mmap (TensorDescriptor const& desc) {

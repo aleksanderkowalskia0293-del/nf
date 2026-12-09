@@ -103,6 +103,25 @@ struct ModelConfig {
     float residual_multiplier = 1.0f;
     float logits_scaling = 1.0f;
 
+    // ---- Mixture-of-Experts (FFN) ------------------------------------------
+    // n_experts == 0 -> ordinary dense FFN (every pre-MoE model; no-op).
+    // n_experts  > 0 -> each layer's FFN is a router + n_experts expert MLPs;
+    //                   every token runs only its top-k experts. d_ff is then
+    //                   the per-EXPERT hidden size (informational: tensor
+    //                   shapes come from the weights).
+    // An optional always-on dense "shared" MLP (Granite-hybrid / Qwen-MoE
+    // style) is picked up automatically if {ffn}.shared.fc1.weight exists.
+    // Weight names (per layer, prefix layers.N.ffn):
+    //   .router.weight [n_experts, d_model]
+    //   .experts.E.fc1.weight / .fc2.weight / .gate.weight   (as the dense FFN)
+    //   .shared.fc1.weight / .fc2.weight / .gate.weight      (optional)
+    int n_experts = 0;
+    int n_experts_per_tok = 0;
+    // true : softmax over all experts, keep top-k, renormalise the k weights to
+    //        sum to 1 (Mixtral, Granite-MoE, OLMoE, Qwen3-MoE default).
+    // false: keep the raw top-k softmax probabilities (Qwen2-MoE default).
+    bool moe_norm_topk = true;
+
     // ---- Attention flags -------------------------------------------------
     bool use_causal_mask = true;  // autoregressive causal masking
     bool use_flash_style = false; // use chunked/flash-style loop (future)
@@ -152,6 +171,10 @@ struct ModelConfig {
             throw std::runtime_error ("n_heads must be divisible by n_kv_heads");
         if (d_ff <= 0)
             throw std::runtime_error ("d_ff must be positive");
+        if (n_experts < 0)
+            throw std::runtime_error ("n_experts must be >= 0");
+        if (n_experts > 0 && (n_experts_per_tok < 1 || n_experts_per_tok > n_experts))
+            throw std::runtime_error ("n_experts_per_tok must be in [1, n_experts] when n_experts > 0");
     }
 
     // ---- Preset configs for common model sizes ----------------------------
@@ -217,6 +240,8 @@ struct ModelConfig {
         int64_t d_kv = (int64_t) (d_model / n_heads) * n_kv_heads;
         int64_t attn = (int64_t) d_model * (d_model + 2 * d_kv + d_model); // qkv + o
         int64_t ffn = (int64_t) d_model * d_ff + (int64_t) d_ff * d_model;
+        if (n_experts > 0) // router + every expert (ignores the optional shared MLP)
+            ffn = (int64_t) n_experts * ffn + (int64_t) n_experts * d_model;
         int64_t ln = (int64_t) 2 * 2 * d_model;
         p += (int64_t) n_layers * (attn + ffn + ln);
         // final LN
@@ -228,10 +253,12 @@ struct ModelConfig {
 
     std::string summary () const {
         char buf[512];
+        char moe[48] = "";
+        if (n_experts > 0) snprintf (moe, sizeof (moe), " moe=%d/%d", n_experts_per_tok, n_experts);
         snprintf (buf, sizeof (buf),
-                  "%s | d=%d ff=%d h=%d L=%d ctx=%d vocab=%d | ~%.1fM params",
+                  "%s | d=%d ff=%d h=%d L=%d ctx=%d vocab=%d%s | ~%.1fM params",
                   model_name.c_str (),
-                  d_model, d_ff, n_heads, n_layers, max_seq_len, vocab_size,
+                  d_model, d_ff, n_heads, n_layers, max_seq_len, vocab_size, moe,
                   param_count () / 1e6f);
         return buf;
     }
