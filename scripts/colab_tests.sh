@@ -60,6 +60,8 @@ fi
 if stage validate && need_exe gpu_validate 10_gpu_validate; then
   step 10_validate_opencl_default      --need-result -- "$(ex gpu_validate)" opencl
   step 11_validate_opencl_gemm_old     --need-result --env NF_GPU_GEMM=old -- "$(ex gpu_validate)" opencl
+  step 11b_validate_opencl_gemm_v2     --need-result --env NF_GPU_GEMM=v2  -- "$(ex gpu_validate)" opencl
+  step 11c_validate_opencl_gemm_auto_verbose --need-result --env NF_GPU_GEMM_VERBOSE=1 -- "$(ex gpu_validate)" opencl
   step 12_validate_opencl_packed       --need-result --env NF_GPU_PACKED=1 -- "$(ex gpu_validate)" opencl
   step 13_validate_opencl_packed_M64   --need-result --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$(ex gpu_validate)" opencl
   if [ "$QUICK" != 1 ]; then
@@ -83,8 +85,9 @@ fi
 # ---------------------------------------------------------------- 40-49 engine-level benchmarks
 if stage bench && need_exe bench_qgemm 40_bench_qgemm; then
   step 40_bench_cpu_full -- "$(ex bench_qgemm)" --full
-  step 41_bench_opencl_default_v2   -- "$(ex bench_qgemm)" --full --gpu opencl
+  step 41_bench_opencl_gemm_auto    --env NF_GPU_GEMM_VERBOSE=1 -- "$(ex bench_qgemm)" --full --gpu opencl   # default: measures tiled vs v2 per shape, logs the choice
   step 42_bench_opencl_gemm_old     --env NF_GPU_GEMM=old -- "$(ex bench_qgemm)" --full --gpu opencl
+  step 42b_bench_opencl_gemm_v2     --env NF_GPU_GEMM=v2  -- "$(ex bench_qgemm)" --full --gpu opencl
   step 43_bench_opencl_packed_M16   --env NF_GPU_PACKED=1 -- "$(ex bench_qgemm)" --full --gpu opencl
   step 44_bench_opencl_packed_M64   --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$(ex bench_qgemm)" --full --gpu opencl
   if [ "$QUICK" != 1 ]; then
