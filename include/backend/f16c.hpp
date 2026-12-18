@@ -20,16 +20,6 @@
 #  include <immintrin.h>
 #  if defined(_WIN32) || defined(_MSC_VER)
 #    include <intrin.h>
-#  else
-#    include <cpuid.h>
-inline void __cpuid (int cpuInfo[4], int function_id) {
-    __get_cpuid (
-        static_cast<unsigned int> (function_id),
-        reinterpret_cast<unsigned int*> (&cpuInfo[0]),
-        reinterpret_cast<unsigned int*> (&cpuInfo[1]),
-        reinterpret_cast<unsigned int*> (&cpuInfo[2]),
-        reinterpret_cast<unsigned int*> (&cpuInfo[3]));
-}
 #  endif
 #else
 #  define NF_F16C_X86 0

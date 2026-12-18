@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# All tests for a Linux box (Colab / Kaggle T4 + CPU). Run after colab_setup.sh and colab_build.sh.
+#   bash scripts/colab_tests.sh                       full run
+#   QUICK=1 bash scripts/colab_tests.sh               skip the long sweeps
+#   MODEL=/content/model.nfw TOK=/content/tok.nft bash scripts/colab_tests.sh     also quantise to int8 and run nf_cli (CPU + OpenCL, peak RSS)
+#   AVX1=1 ...                                        also run ctest on build-avx1/ (needs AVX1=1 at build time)
+#   STAGES="ctest validate kernel gemmnt bench dot model"   (default: all) run only some stages, e.g. STAGES="dot" for just the int8-dot benchmarks
+#   OCL_ARGS="gpu" (default)                          passed to gpu_packed_test after "opencl": "gpu", "cpu", or "<platform> <device>"
+# Logs: out/logs/colab_<timestamp>/NN_name.log, SUMMARY.txt and a zip next to it. Exit codes in the summary: 0 PASS, 77 SKIP, 3 = no result line
+# printed (counted as FAIL: silent output is never a pass), anything else FAIL.
+set -u
+ROOT="${NF_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"; cd "$ROOT"
+B="${BUILD:-build-colab}"; QUICK="${QUICK:-0}"; MODEL="${MODEL:-}"; TOK="${TOK:-}"; OCL_ARGS="${OCL_ARGS:-gpu}"
+STAGES="${STAGES:-ctest validate kernel gemmnt bench dot model}"; stage() { [[ " $STAGES " == *" $1 "* ]]; }
+TS="$(date +%Y%m%d_%H%M%S)"; LOG="$ROOT/out/logs/colab_$TS"; mkdir -p "$LOG"
+SUM="$LOG/SUMMARY.txt"; : > "$SUM"
+printf "%-46s %-6s %8s\n" STEP RESULT SECONDS | tee -a "$SUM"
+TIMEBIN=""; [ -x /usr/bin/time ] && TIMEBIN=/usr/bin/time
+
+# step NAME [--need-result] [--env K=V ...] -- cmd args...
+step() {
+  local name="$1"; shift; local need=0; local envs=()
+  while [ $# -gt 0 ]; do
+    case "$1" in --need-result) need=1; shift;; --env) envs+=("$2"); shift 2;; --) shift; break;; *) break;; esac
+  done
+  local f="$LOG/$name.log" t0=$SECONDS rc
+  { echo "# cmd: ${envs[*]:-} $*"; echo "# $(date -Is)"; } > "$f"
+  env "${envs[@]+"${envs[@]}"}" "$@" >> "$f" 2>&1; rc=$?
+  if [ "$need" = 1 ] && [ "$rc" = 0 ] && ! grep -q -E "PASS|FAIL|UNVALIDATED|outputs checked|SKIPPED" "$f"; then
+    echo "NO RESULT LINE PRINTED: treating as FAIL (stale binary, or output lost)" >> "$f"; rc=3
+  fi
+  echo "[exit code $rc]" >> "$f"
+  local res=FAIL; [ "$rc" = 0 ] && res=PASS; [ "$rc" = 77 ] && res=SKIP; [ "$rc" = 2 ] && res=UNVAL   # 2 = test could not run its target (e.g. no GPU device)
+  printf "%-46s %-6s %8d\n" "$name" "$res" "$((SECONDS - t0))" | tee -a "$SUM"
+}
+ex() { echo "$B/$1"; }
+have() { [ -x "$B/$1" ]; }
+need_exe() { have "$1" || { printf "%-46s %-6s\n" "$2" "SKIP(no $1)" | tee -a "$SUM"; return 1; }; }
+
+# ---------------------------------------------------------------- 00 system
+step 00_system_info -- bash -c 'lscpu; echo; grep -o -w -E "avx|avx2|fma|f16c|avx512f|avx512vl|avx512_vnni|avx_vnni" /proc/cpuinfo | sort -u | tr "\n" " "; echo; free -h; echo; nvidia-smi 2>&1 | head -15; echo; clinfo -l 2>&1; echo; g++ --version | head -1; cmake --version | head -1'
+GPU_OCL=0; clinfo -l 2>/dev/null | grep -q -i -E "nvidia|intel\(r\) .*graphics|amd" && GPU_OCL=1
+[ "$GPU_OCL" = 1 ] && echo "# OpenCL GPU device visible" | tee -a "$SUM" || echo "# NO OpenCL GPU device visible: GPU steps run on the CPU device (pocl) or SKIP; fix the NVIDIA ICD (see colab_setup.sh output) for real T4 numbers" | tee -a "$SUM"
+
+# ---------------------------------------------------------------- 01-08 ctest + env matrix (CPU kernels, formats, engine)
+if stage ctest; then
+step 01_ctest_all -- ctest --test-dir "$B" --output-on-failure --timeout 900
+if [ "$QUICK" != 1 ]; then
+  step 02_ctest_NF_QGEMM=off      --env NF_QGEMM=off      -- ctest --test-dir "$B" --output-on-failure --timeout 900
+  step 03_ctest_NF_QK_ISA=avx1    --env NF_QK_ISA=avx1    -- ctest --test-dir "$B" --output-on-failure --timeout 900
+  step 04_ctest_NF_QK_ISA=off     --env NF_QK_ISA=off     -- ctest --test-dir "$B" --output-on-failure --timeout 900
+  step 05_ctest_NF_F16C=off       --env NF_F16C=off       -- ctest --test-dir "$B" --output-on-failure --timeout 900
+  step 06_ctest_NF_QGEMM_MAX_M=1  --env NF_QGEMM_MAX_M=1  -- ctest --test-dir "$B" --output-on-failure --timeout 900
+  step 07_ctest_NF_QGEMM_MAX_M=64 --env NF_QGEMM_MAX_M=64 -- ctest --test-dir "$B" --output-on-failure --timeout 900
+fi
+[ -d build-avx1 ] && step 08_ctest_native_AVX1_build -- ctest --test-dir build-avx1 --output-on-failure --timeout 900
+fi
+
+# ---------------------------------------------------------------- 10-19 OpenCL correctness (engine vs double reference)
+if stage validate && need_exe gpu_validate 10_gpu_validate; then
+  step 10_validate_opencl_default      --need-result -- "$(ex gpu_validate)" opencl
+  step 11_validate_opencl_gemm_old     --need-result --env NF_GPU_GEMM=old -- "$(ex gpu_validate)" opencl
+  step 12_validate_opencl_packed       --need-result --env NF_GPU_PACKED=1 -- "$(ex gpu_validate)" opencl
+  step 13_validate_opencl_packed_M64   --need-result --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$(ex gpu_validate)" opencl
+  if [ "$QUICK" != 1 ]; then
+    for ls in 16 32 64 128; do step 14_validate_opencl_packed_LS$ls --need-result --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_LS=$ls -- "$(ex gpu_validate)" opencl; done
+    for nc in 1 2 4 8;      do step 15_validate_opencl_packed_NC$nc --need-result --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_NC=$nc -- "$(ex gpu_validate)" opencl; done
+  fi
+fi
+stage validate && need_exe gpu_validate 16_cpu_validate && step 16_validate_cpu --need-result -- "$(ex gpu_validate)" cpu
+if stage kernel && need_exe gpu_packed_test 20_gpu_packed_test; then
+  # shellcheck disable=SC2086
+  step 20_gpu_packed_correctness_opencl --need-result -- "$(ex gpu_packed_test)" opencl $OCL_ARGS
+  step 21_gpu_packed_correctness_emu    --need-result -- "$(ex gpu_packed_test)" emu
+  # shellcheck disable=SC2086
+  step 22_kernel_bench_opencl           --need-result -- "$(ex gpu_packed_test)" opencl $OCL_ARGS --bench
+fi
+if stage gemmnt && need_exe test_gemm_nt 30_test_gemm_nt; then
+  step 30_gemm_nt_correctness --need-result -- "$(ex test_gemm_nt)"
+  step 31_gemm_nt_bench       --need-result -- "$(ex test_gemm_nt)" --bench
+fi
+
+# ---------------------------------------------------------------- 40-49 engine-level benchmarks
+if stage bench && need_exe bench_qgemm 40_bench_qgemm; then
+  step 40_bench_cpu_full -- "$(ex bench_qgemm)" --full
+  step 41_bench_opencl_default_v2   -- "$(ex bench_qgemm)" --full --gpu opencl
+  step 42_bench_opencl_gemm_old     --env NF_GPU_GEMM=old -- "$(ex bench_qgemm)" --full --gpu opencl
+  step 43_bench_opencl_packed_M16   --env NF_GPU_PACKED=1 -- "$(ex bench_qgemm)" --full --gpu opencl
+  step 44_bench_opencl_packed_M64   --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$(ex bench_qgemm)" --full --gpu opencl
+  if [ "$QUICK" != 1 ]; then
+    for ls in 16 32 64 128; do step 45_bench_opencl_packed_LS$ls --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 --env NF_GPU_PACKED_LS=$ls -- "$(ex bench_qgemm)" --full --gpu opencl; done
+    for nc in 1 2 4 8;      do step 46_bench_opencl_packed_NC$nc --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 --env NF_GPU_PACKED_NC=$nc -- "$(ex bench_qgemm)" --full --gpu opencl; done
+  fi
+fi
+if stage dot && need_exe bench_int8_dot 50_bench_int8_dot; then
+  step 50_int8_dot_smoke -- "$(ex bench_int8_dot)"
+  step 51_int8_dot_full_1thread -- "$(ex bench_int8_dot)" --full
+  step 52_int8_dot_full_threads -- "$(ex bench_int8_dot)" --full --threads "$(nproc)"
+fi
+
+# ---------------------------------------------------------------- 60-69 model runs (optional)
+if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli; then
+  MP="$MODEL"
+  if python3 -c "import numpy" 2>/dev/null && [ -f tools/converter/quantize_nfw.py ]; then
+    DST="${MODEL%.nfw}.int8.nfw"
+    step 60_quantize_int8 -- python3 tools/converter/quantize_nfw.py "$MODEL" "$DST" --quant int8 && [ -f "$DST" ] && MP="$DST"
+  else echo "# no numpy or quantize_nfw.py: using the original model file ($MODEL); packed modes do nothing on an f16 model" | tee -a "$SUM"; fi
+  P=(run --model "$MP" --tok "$TOK" --prompt "Hello, my name is" --greedy)
+  # run with peak RSS (GNU time) so the memory numbers are comparable with the Windows runs
+  step 61_cli_cpu             --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 48 --backend cpu
+  step 62_cli_opencl_default  --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 48 --backend opencl
+  step 63_cli_opencl_packed   --env NF_MEM_REPORT=1 --env NF_GPU_PACKED=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 48 --backend opencl
+  step 64_cli_opencl_gemm_old --env NF_MEM_REPORT=1 --env NF_GPU_GEMM=old -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 48 --backend opencl
+  step 65_mem_opencl_kv_f16   --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 16 --backend opencl --kv-cache f16
+  step 66_mem_opencl_ctx2048  --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 16 --backend opencl --ctx 2048
+  step 67_mem_cpu_ctx2048     --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 16 --backend cpu --ctx 2048
+elif stage model; then
+  echo "# model runs skipped (set MODEL=<file.nfw> TOK=<file.nft>)" | tee -a "$SUM"
+fi
+
+# ---------------------------------------------------------------- 90 wrap up
+command -v nvidia-smi >/dev/null && step 90_nvidia_smi -- nvidia-smi --query-gpu=name,memory.total,memory.used,driver_version --format=csv
+echo; echo "FAIL: $(grep -c ' FAIL ' "$SUM")   UNVALIDATED (could not run, e.g. no GPU): $(grep -c ' UNVAL ' "$SUM")   SKIP: $(grep -c -E '^[0-9A-Za-z_=.-]+ +SKIP' "$SUM")" | tee -a "$SUM"
+( cd "$ROOT/out/logs" && zip -qr "colab_$TS.zip" "colab_$TS" ) && echo "zip: $ROOT/out/logs/colab_$TS.zip" | tee -a "$SUM"
