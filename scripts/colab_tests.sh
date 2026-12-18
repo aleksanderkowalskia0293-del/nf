@@ -90,6 +90,8 @@ if stage bench && need_exe bench_qgemm 40_bench_qgemm; then
   step 42b_bench_opencl_gemm_v2     --env NF_GPU_GEMM=v2  -- "$(ex bench_qgemm)" --full --gpu opencl
   step 43_bench_opencl_packed_M16   --env NF_GPU_PACKED=1 -- "$(ex bench_qgemm)" --full --gpu opencl
   step 44_bench_opencl_packed_M64   --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$(ex bench_qgemm)" --full --gpu opencl
+  step 44b_bench_opencl_packed_NC_auto --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 --env NF_GPU_GEMM_VERBOSE=1 -- "$(ex bench_qgemm)" --full --gpu opencl   # logs [packed-nc-tune] choices
+  step 44c_bench_opencl_packed_NC_tune_off --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 --env NF_GPU_PACKED_NC_TUNE=0 -- "$(ex bench_qgemm)" --full --gpu opencl
   if [ "$QUICK" != 1 ]; then
     for ls in 16 32 64 128; do step 45_bench_opencl_packed_LS$ls --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 --env NF_GPU_PACKED_LS=$ls -- "$(ex bench_qgemm)" --full --gpu opencl; done
     for nc in 1 2 4 8;      do step 46_bench_opencl_packed_NC$nc --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 --env NF_GPU_PACKED_NC=$nc -- "$(ex bench_qgemm)" --full --gpu opencl; done
