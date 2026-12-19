@@ -19,8 +19,6 @@
 #include <vector>
 #if defined(_MSC_VER)
 #  include <intrin.h>
-#else
-#  include <cpuid.h>
 #endif
 using namespace nf;
 
@@ -73,7 +71,7 @@ static void cpuid2 (unsigned leaf, unsigned sub, unsigned r[4]) {
     __cpuidex (x, (int) leaf, (int) sub);
     for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
 #else
-    __cpuid_count (leaf, sub, r[0], r[1], r[2], r[3]);
+    __asm__ volatile ("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub));
 #endif
 }
 static unsigned long long xcr0 () {

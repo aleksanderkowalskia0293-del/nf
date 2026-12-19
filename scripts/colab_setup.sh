@@ -37,3 +37,24 @@ command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=name,memory.total,dri
 echo; echo "### OpenCL devices"; clinfo -l 2>&1 | head -20
 echo; echo "### toolchain"; g++ --version | head -1; cmake --version | head -1; python3 --version 2>&1
 python3 -c "import numpy; print('numpy', numpy.__version__)" 2>&1 | head -1
+
+# ------------------------------------------------------------------------------------------------------------------------------------------
+# Optional: SYCL (SYCL=1). Installs the open-source Intel DPC++ release (clang++ with -fsycl, CUDA adapter included) into $DPCPP_HOME and checks for
+# the CUDA toolkit pieces needed to compile for an NVIDIA GPU (libdevice). Pin / override with DPCPP_URL.
+if [ "${SYCL:-0}" = "1" ]; then
+  DPCPP_HOME="${DPCPP_HOME:-$HOME/dpcpp}"
+  DPCPP_URL="${DPCPP_URL:-https://github.com/intel/llvm/releases/download/v7.2.1/sycl_linux.tar.gz}"
+  echo; echo "### SYCL toolchain (DPC++)"
+  if [ ! -x "$DPCPP_HOME/bin/clang++" ]; then
+    mkdir -p "$DPCPP_HOME" && curl -fSL "$DPCPP_URL" | tar xz -C "$DPCPP_HOME" || { echo "DPC++ download/extract failed ($DPCPP_URL)"; exit 1; }
+  fi
+  export PATH="$DPCPP_HOME/bin:$PATH" LD_LIBRARY_PATH="$DPCPP_HOME/lib:${LD_LIBRARY_PATH:-}"
+  "$DPCPP_HOME/bin/clang++" --version | head -2
+  ls "$DPCPP_HOME/lib" | grep -E "^libur_adapter_(cuda|opencl|level_zero)\.so$" | tr '\n' ' '; echo
+  echo "SYCL devices (dpsycl-ls):"; "$DPCPP_HOME/bin/dpsycl-ls" 2>&1 | head -10
+  if ls /usr/local/cuda*/nvvm/libdevice/libdevice.10.bc >/dev/null 2>&1 || ls /usr/lib/cuda/nvvm/libdevice/libdevice.10.bc >/dev/null 2>&1; then
+    echo "CUDA libdevice found: the nvptx64 SYCL target can be compiled"
+  else
+    echo "WARNING: no CUDA libdevice found. To compile for the T4 install the toolkit:  apt-get install -y nvidia-cuda-toolkit   (or use SYCL_TARGETS=spir64 for a build-only check)"
+  fi
+fi

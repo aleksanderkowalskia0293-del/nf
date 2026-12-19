@@ -3,6 +3,7 @@
 #   bash scripts/colab_tests.sh                       full run
 #   QUICK=1 bash scripts/colab_tests.sh               skip the long sweeps
 #   MODEL=/content/model.nfw TOK=/content/tok.nft bash scripts/colab_tests.sh     also quantise to int8 and run nf_cli (CPU + OpenCL, peak RSS)
+#   SYCL=1 ...                                        also runs the SYCL stage on build-sycl/ (built with SYCL=1 colab_build.sh); DPCPP_HOME, SYCL_DEVICE (default cuda:gpu)
 #   AVX1=1 ...                                        also run ctest on build-avx1/ (needs AVX1=1 at build time)
 #   STAGES="ctest validate kernel gemmnt bench dot model"   (default: all) run only some stages, e.g. STAGES="dot" for just the int8-dot benchmarks
 #   OCL_ARGS="gpu" (default)                          passed to gpu_packed_test after "opencl": "gpu", "cpu", or "<platform> <device>"
@@ -11,7 +12,7 @@
 set -u
 ROOT="${NF_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"; cd "$ROOT"
 B="${BUILD:-build-colab}"; QUICK="${QUICK:-0}"; MODEL="${MODEL:-}"; TOK="${TOK:-}"; OCL_ARGS="${OCL_ARGS:-gpu}"
-STAGES="${STAGES:-ctest validate kernel gemmnt bench dot model}"; stage() { [[ " $STAGES " == *" $1 "* ]]; }
+STAGES="${STAGES:-ctest validate kernel gemmnt bench dot sycl model}"; stage() { [[ " $STAGES " == *" $1 "* ]]; }
 TS="$(date +%Y%m%d_%H%M%S)"; LOG="$ROOT/out/logs/colab_$TS"; mkdir -p "$LOG"
 SUM="$LOG/SUMMARY.txt"; : > "$SUM"
 printf "%-46s %-6s %8s\n" STEP RESULT SECONDS | tee -a "$SUM"
@@ -37,6 +38,13 @@ ex() { echo "$B/$1"; }
 have() { [ -x "$B/$1" ]; }
 need_exe() { have "$1" || { printf "%-46s %-6s\n" "$2" "SKIP(no $1)" | tee -a "$SUM"; return 1; }; }
 
+# SYCL runtime environment (only if build-sycl exists): DPC++ libs on the path; select the NVIDIA device so the SYCL backend does not start on a
+# CPU OpenCL device that cannot consume the device image (it would be skipped by the kernel probe anyway).
+SYC="build-sycl"; DPCPP_HOME="${DPCPP_HOME:-$HOME/dpcpp}"
+if [ -d "$SYC" ]; then
+  export PATH="$DPCPP_HOME/bin:$PATH" LD_LIBRARY_PATH="$DPCPP_HOME/lib:${LD_LIBRARY_PATH:-}"
+  nvidia-smi -L >/dev/null 2>&1 && : "${ONEAPI_DEVICE_SELECTOR:=${SYCL_DEVICE:-cuda:gpu}}" && export ONEAPI_DEVICE_SELECTOR
+fi
 # ---------------------------------------------------------------- 00 system
 step 00_system_info -- bash -c 'lscpu; echo; grep -o -w -E "avx|avx2|fma|f16c|avx512f|avx512vl|avx512_vnni|avx_vnni" /proc/cpuinfo | sort -u | tr "\n" " "; echo; free -h; echo; nvidia-smi 2>&1 | head -15; echo; clinfo -l 2>&1; echo; g++ --version | head -1; cmake --version | head -1'
 GPU_OCL=0; clinfo -l 2>/dev/null | grep -q -i -E "nvidia|intel\(r\) .*graphics|amd" && GPU_OCL=1
@@ -103,6 +111,25 @@ if stage dot && need_exe bench_int8_dot 50_bench_int8_dot; then
   step 52_int8_dot_full_threads -- "$(ex bench_int8_dot)" --full --threads "$(nproc)"
 fi
 
+# ---------------------------------------------------------------- 70-79 SYCL (build-sycl/)
+if stage sycl && [ -x "$SYC/gpu_validate" ]; then
+  step 70_sycl_devices -- bash -c "echo ONEAPI_DEVICE_SELECTOR=${ONEAPI_DEVICE_SELECTOR:-unset}; $DPCPP_HOME/bin/dpsycl-ls 2>&1"
+  step 71_validate_sycl_default        --need-result -- "$SYC/gpu_validate" sycl
+  step 72_validate_sycl_packed         --need-result --env NF_GPU_PACKED=1 -- "$SYC/gpu_validate" sycl
+  step 73_validate_sycl_packed_M64     --need-result --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$SYC/gpu_validate" sycl
+  step 74_validate_sycl_FULL_packed    --need-result --env NF_GPU_WEIGHTS=packed -- "$SYC/gpu_validate" sycl
+  step 75_validate_sycl_FULL_packed_M1 --need-result --env NF_GPU_WEIGHTS=packed --env NF_GPU_PACKED_MAX_M=1 -- "$SYC/gpu_validate" sycl
+  step 76_validate_opencl_in_sycl_build --need-result -- "$SYC/gpu_validate" opencl
+  step 77_gpu_packed_correctness_sycl  --need-result -- "$SYC/gpu_packed_test" sycl
+  step 78_kernel_bench_sycl            --need-result -- "$SYC/gpu_packed_test" sycl --bench
+  step 79_bench_sycl_f32               -- "$SYC/bench_qgemm" --full --gpu sycl
+  step 79b_bench_sycl_packed           --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$SYC/bench_qgemm" --full --gpu sycl
+  step 79c_bench_sycl_FULL_packed      --env NF_GPU_WEIGHTS=packed -- "$SYC/bench_qgemm" --full --gpu sycl
+  step 79d_bench_opencl_same_build     --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$SYC/bench_qgemm" --full --gpu opencl
+elif stage sycl && [ "${SYCL:-0}" = "1" ]; then
+  printf "%-46s %-6s\n" "70_sycl_stage" "SKIP(no build-sycl)" | tee -a "$SUM"
+fi
+
 # ---------------------------------------------------------------- 60-69 model runs (optional)
 if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli; then
   MP="$MODEL"
@@ -118,6 +145,11 @@ if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli;
   step 64_cli_opencl_gemm_old --env NF_MEM_REPORT=1 --env NF_GPU_GEMM=old -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 48 --backend opencl
   step 65_mem_opencl_kv_f16   --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 16 --backend opencl --kv-cache f16
   step 66_mem_opencl_ctx2048  --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 16 --backend opencl --ctx 2048
+  if [ -x "$SYC/nf_cli" ]; then
+    step 68_cli_sycl_default      --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${P[@]}" --tokens 48 --backend sycl
+    step 68b_cli_sycl_packed      --env NF_MEM_REPORT=1 --env NF_GPU_PACKED=1 -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${P[@]}" --tokens 48 --backend sycl
+    step 68c_cli_sycl_FULL_packed --env NF_MEM_REPORT=1 --env NF_GPU_WEIGHTS=packed -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${P[@]}" --tokens 48 --backend sycl
+  fi
   step 67_mem_cpu_ctx2048     --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 16 --backend cpu --ctx 2048
 elif stage model; then
   echo "# model runs skipped (set MODEL=<file.nfw> TOK=<file.nft>)" | tee -a "$SUM"

@@ -245,6 +245,43 @@ public:
                 }
             }
 
+            // Probe every remaining device with a trivial kernel. A device whose runtime cannot consume the device image in this executable
+            // (pocl on Linux: UR_RESULT_ERROR_INVALID_BINARY; a CUDA device when the binary was built without the nvptx target) throws on its
+            // FIRST kernel launch, which would otherwise terminate the process in the middle of a run. Such devices are skipped here so the
+            // engine falls back to OpenCL / CPU. NF_SYCL_PROBE=0 disables the probe.
+            {
+                const char* pe = std::getenv ("NF_SYCL_PROBE");
+                if (!all_devices.empty () && !(pe && std::string (pe) == "0")) {
+                    std::vector<sycl::device> good_devices;
+                    std::string failed;
+                    for (auto const& d : all_devices) {
+                        bool good = false;
+                        try {
+                            sycl::queue pq (d);
+                            sycl::buffer<int, 1> pb (sycl::range<1> (1));
+                            pq.submit ([&] (sycl::handler& h) {
+                                  sycl::accessor a (pb, h, sycl::write_only, sycl::no_init);
+                                  h.single_task ([=] () { a[0] = 42; });
+                              }).wait_and_throw ();
+                            sycl::host_accessor ha (pb, sycl::read_only);
+                            good = (ha[0] == 42);
+                        }
+                        catch (...) {
+                        }
+                        if (good)
+                            good_devices.push_back (d);
+                        else
+                            failed += (failed.empty () ? "" : ", ") + sanitize (d.get_info<sycl::info::device::name> ());
+                    }
+                    if (good_devices.empty ()) {
+                        available_ = false;
+                        info_ = "SYCL: no device could run a kernel (probe failed on: " + failed + ")";
+                        return false;
+                    }
+                    all_devices = std::move (good_devices);
+                }
+            }
+
             if (all_devices.empty ()) {
                 available_ = false;
                 info_ = "SYCL: no devices detected";

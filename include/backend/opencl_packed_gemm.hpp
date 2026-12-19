@@ -320,11 +320,17 @@ public:
         for (int nc : cands) {
             double ms = 1e30;
             try {
-                launch_nc (w, bx, 1, by, nc);                                   // warm-up: builds the kernel
-                for (int r = 0; r < 3; ++r) ms = std::min (ms, launch_nc (w, bx, 1, by, nc));   // device-profiled kernel time
-            } catch (...) { continue; }                                         // e.g. this NC does not build on this device
+                launch_nc (w, bx, 1, by, nc);                                                 // warm-up: builds the kernel
+                for (int r = 0; r < 3; ++r) ms = std::min (ms, launch_nc (w, bx, 1, by, nc)); // device-profiled kernel time
+            }
+            catch (...) {
+                continue;
+            } // e.g. this NC does not build on this device
             if (nc == def) def_ms = ms;
-            if (ms < best_ms) { best_ms = ms; best = nc; }
+            if (ms < best_ms) {
+                best_ms = ms;
+                best = nc;
+            }
         }
         if (!(best_ms < 0.9 * def_ms)) best = def;
         nc_tuned_[key] = best;
