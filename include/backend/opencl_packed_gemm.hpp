@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <chrono>
 #include <unordered_map>
 #include <algorithm>
 #include <cstdlib>
@@ -358,13 +359,17 @@ public:
         NF_CL_CHECK (clSetKernelArg (k, 9, 4, &nb));
         size_t gs[2] = {(size_t) ((w.N + nc - 1) / nc) * (size_t) ls_, (size_t) ((M + mt - 1) / mt)}, ls[2] = {(size_t) ls_, 1};
         cl_event ev;
+        const auto h0 = std::chrono::steady_clock::now ();
         NF_CL_CHECK (clEnqueueNDRangeKernel (q, k, 2, nullptr, gs, ls, 0, nullptr, &ev));
         NF_CL_CHECK (clWaitForEvents (1, &ev));
-        cl_ulong t0, t1;
-        clGetEventProfilingInfo (ev, CL_PROFILING_COMMAND_START, 8, &t0, nullptr);
-        clGetEventProfilingInfo (ev, CL_PROFILING_COMMAND_END, 8, &t1, nullptr);
+        const double host_ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now () - h0).count ();
+        // Device timestamps need a queue created with CL_QUEUE_PROFILING_ENABLE; the engine's queue has none (the 20261219 Colab run returned
+        // garbage ~1.8e13 ms here and the NC measurement never switched). Use them only if the query succeeds and is plausible, else host time.
+        cl_ulong t0 = 0, t1 = 0;
+        const bool prof = clGetEventProfilingInfo (ev, CL_PROFILING_COMMAND_START, 8, &t0, nullptr) == CL_SUCCESS &&
+                          clGetEventProfilingInfo (ev, CL_PROFILING_COMMAND_END, 8, &t1, nullptr) == CL_SUCCESS && t1 > t0 && (t1 - t0) < 100000000000ull;
         clReleaseEvent (ev);
-        return (double) (t1 - t0) * 1e-6;
+        return prof ? (double) (t1 - t0) * 1e-6 : host_ms;
     }
     // Capabilities worth reporting per device (Phase-4 requirement)
     std::string caps () const {
