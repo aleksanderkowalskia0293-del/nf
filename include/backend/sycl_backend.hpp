@@ -107,7 +107,8 @@ public:
         sycl::queue* queue{nullptr};
         void* ptr{nullptr};
         std::size_t bytes{0};
-        int64_t elements{0}; // element count this buffer was sized for
+        int64_t elements{0};  // element count this buffer was sized for
+        bool uploaded{false}; // weights only: the host data has been copied in once (see gemm_weight)
 
         USMAllocation () = default;
         USMAllocation (sycl::queue* q, std::size_t n) : queue (q), bytes (n) {}
@@ -358,6 +359,19 @@ public:
 
     void gemm (Tensor const& A, Tensor const& B, Tensor& C,
                float alpha, float beta, bool transA, bool transB) const override {
+        gemm_impl (A, B, C, alpha, beta, transA, transB, /*b_is_weight=*/false);
+    }
+
+    // C = x * W^T with W an immutable model weight: W is copied to the device ONCE and then stays resident. Before this the weight (64 MB f32 for a
+    // 4096x4096 matrix) was copied into shared USM on EVERY call: ~16 ms per GEMM on a Tesla T4 regardless of M (OpenCL, which caches weights, took
+    // 0.45-2.5 ms), and the main reason SYCL ran 3-4x slower than OpenCL end to end. NF_SYCL_WEIGHT_CACHE=0 restores the old copy-every-call behaviour.
+    void gemm_weight (Tensor const& x, Tensor const& W, Tensor& C) const override {
+        static const bool cache = [] { const char* e = std::getenv ("NF_SYCL_WEIGHT_CACHE"); return !(e && e[0] == '0'); }();
+        gemm_impl (x, W, C, 1.f, 0.f, false, true, /*b_is_weight=*/cache);
+    }
+
+    void gemm_impl (Tensor const& A, Tensor const& B, Tensor& C,
+                    float alpha, float beta, bool transA, bool transB, bool b_is_weight) const {
         if (!queue_ || !available_) {
             fallback_.gemm (A, B, C, alpha, beta, transA, transB);
             return;
@@ -379,8 +393,15 @@ public:
             return;
         }
         copy_to_device (A, a_alloc);
-        copy_to_device (B, b_alloc);
-        copy_to_device (C, c_alloc);
+        if (b_is_weight) {
+            if (!b_alloc->uploaded) {
+                copy_to_device (B, b_alloc);
+                b_alloc->uploaded = true;
+            }
+        }
+        else
+            copy_to_device (B, b_alloc);
+        if (beta != 0.f) copy_to_device (C, c_alloc); // C's old contents only matter for the beta * C term
 
         int M = transA ? A.dim (1) : A.dim (0);
         int K = transA ? A.dim (0) : A.dim (1);
