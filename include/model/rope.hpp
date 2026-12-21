@@ -26,7 +26,10 @@
 #include "tensor.hpp"
 #include <cmath>
 #include <vector>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <tuple>
 
 namespace nf {
 
@@ -97,10 +100,23 @@ struct RopeCache {
     }
 };
 
-// Global cache — shared across all attention layers (same d_head and theta)
-inline RopeCache& global_rope_cache () {
-    static RopeCache cache;
-    return cache;
+// Tables are keyed by geometry (max_seq_len, d_head, rope_theta) and live for the
+// whole process, so every attention layer of every model gets the table that
+// matches ITS configuration. (v1.2.1 used ONE process-wide table that each bind
+// re-initialised: with two models in a process — e.g. a speculative-decoding
+// target and its draft model, which differ in head size, context length or
+// theta — the last-bound model overwrote the other's table.)
+// References stay valid forever: entries are never erased or resized.
+inline RopeCache& rope_cache_for (int max_seq, int d_head, float theta) {
+    static std::mutex reg_mtx;
+    static std::map<std::tuple<int, int, float>, std::unique_ptr<RopeCache>> reg;
+    std::lock_guard<std::mutex> lk (reg_mtx);
+    auto& slot = reg[std::make_tuple (max_seq, d_head, theta)];
+    if (!slot) {
+        slot = std::make_unique<RopeCache> ();
+        slot->init (max_seq, d_head, theta);
+    }
+    return *slot;
 }
 
 } // namespace nf

@@ -53,6 +53,9 @@ struct Args {
     float presence_penalty = 0.0f;         // 0.0 = off.
     int no_repeat_ngram = 0;               // 0 = off.
     int spec = 0;                          // --spec N: speculative decoding, up to N drafted tokens/pass (0 = off)
+    std::string draft_model;               // --draft-model <file.nfw|self>: draft with a second model (lossless)
+    std::string draft_tok;                 // --draft-tok <file.nft>: tokenizer of the draft model (default: --tok)
+    std::string ensemble_from = "main";    // --ensemble-from main|draft: which model writes the N chat drafts
     std::vector<std::string> stop_strings; // repeatable --stop "..."
 
     // chat command
@@ -143,6 +146,9 @@ static Args parse_args (int argc, char** argv) {
         if (s == "--presence-penalty" && i + 1 < argc) a.presence_penalty = std::stof (argv[++i]);
         if (s == "--no-repeat-ngram" && i + 1 < argc) a.no_repeat_ngram = std::stoi (argv[++i]);
         if (s == "--spec" && i + 1 < argc) a.spec = std::stoi (argv[++i]);
+        if (s == "--draft-model" && i + 1 < argc) a.draft_model = argv[++i];
+        if (s == "--draft-tok" && i + 1 < argc) a.draft_tok = argv[++i];
+        if (s == "--ensemble-from" && i + 1 < argc) a.ensemble_from = argv[++i];
         if (s == "--stop" && i + 1 < argc) a.stop_strings.push_back (argv[++i]);
         if (s == "--greedy") a.greedy = true;
         if (s == "--system" && i + 1 < argc) a.system = argv[++i];
@@ -158,7 +164,7 @@ static Args parse_args (int argc, char** argv) {
 }
 
 static void print_usage () {
-    std::cout << "NanoForge CLI v1.2.0\n\n"
+    std::cout << "NanoForge CLI v1.2.2\n\n"
                  "Commands:\n"
                  "  init   [disabled] Random weights aren't a usable model.\n"
                  "         Download pretrained weights from https://huggingface.co and\n"
@@ -168,12 +174,18 @@ static void print_usage () {
                  "         [--backend auto|cpu|opencl|sycl] [--kv-cache f32|f16|q8_0]\n"
                  "         [--repeat-penalty F] [--freq-penalty F] [--presence-penalty F]\n"
                  "         [--no-repeat-ngram N] [--stop \"...\"]  (--stop is repeatable)\n"
-                 "         [--spec N]\n"
+                 "         [--spec N] [--draft-model <file.nfw|self>] [--draft-tok <file.nft>]\n"
                  "         Run inference on a prompt. --spec N turns on speculative decoding: up to\n"
                  "         N tokens guessed from the text so far (prompt-lookup) are verified in ONE\n"
                  "         forward pass, so output that copies/repeats the context (code edits,\n"
                  "         quotes, tool output) decodes faster. Lossless: same text with --greedy,\n"
-                 "         same distribution when sampling. Typical N = 4-8. (run and chat only.)\n\n"
+                 "         same distribution when sampling. Typical N = 4-8. (run and chat only.)\n"
+                 "         --draft-model <file.nfw> lets a SECOND model (smaller, or a lower-bit quant\n"
+                 "         of the same model, same tokenizer) write the guesses instead; the main model\n"
+                 "         still verifies every token, so output is identical to running it alone.\n"
+                 "         '--draft-model self' loads the main file again as its own drafter (always\n"
+                 "         accepted; proves losslessness, gives no speedup). --draft-tok overrides the\n"
+                 "         draft tokenizer (default: --tok). Implies --spec 5 unless --spec is given.\n\n"
                  "  batch  --model <file.nfw> [--tok <file.nft>]\n"
                  "         (--prompt \"...\" [--prompt \"...\" ...] | --prompts-file <file>)\n"
                  "         [--tokens N] [--batch-size N] [--prefill-chunk N] [--ctx N] [--temp F]\n"
@@ -198,7 +210,10 @@ static void print_usage () {
                  "         generated IN PARALLEL as one batch (sampling is forced on so they differ),\n"
                  "         then asks the model to merge the best ideas of all drafts into one final\n"
                  "         answer, which is what gets printed and kept in the history. --show-drafts\n"
-                 "         also prints the drafts. Chat commands: /help /reset /system <text>\n"
+                 "         also prints the drafts. --ensemble-from draft (needs --draft-model) lets\n"
+                 "         the cheap draft model write the N drafts while the main model merges them.\n"
+                 "         --draft-model also speeds up single replies and the merge step losslessly.\n"
+                 "         Chat commands: /help /reset /system <text>\n"
                  "         /ensemble <n> /history /quit\n\n"
                  "  info   --model <file.nfw> [--backend auto|cpu|opencl|sycl] [--kv-cache f32|f16|q8_0]\n"
                  "         Print model architecture summary.\n\n"
@@ -263,6 +278,54 @@ static int cmd_init (Args const& a) {
 // repetition-control / --stop to a freshly loaded model and prints the usual
 // model banner. Returns false on a fatal option error (already reported).
 // ---------------------------------------------------------------------------
+// ---- draft model (--draft-model) -------------------------------------------
+// The draft handle is owned by the CLI for the life of the process. Freeing the
+// main model first is fine: nf_free_model() detaches the pair on either side.
+static NfModel g_draft = nullptr;
+static void free_draft_at_exit () {
+    if (g_draft) nf_free_model (g_draft);
+    g_draft = nullptr;
+}
+
+// Loads --draft-model ("self" = the main file again; mmap shares its pages) and
+// attaches it to `h`. Output stays identical to the main model alone; see
+// nf_set_draft_model. Returns false (after printing why) on any failure.
+static bool attach_draft_model (NfModel h, Args const& a) {
+    if (a.draft_model.empty ()) return true;
+    const bool self = (a.draft_model == "self");
+    const std::string path = self ? a.model_path : a.draft_model;
+    const std::string tok = !a.draft_tok.empty () ? a.draft_tok : a.tok_path;
+    std::cout << "Loading draft model from " << path << (self ? "  (same model: lossless check only, no speedup)" : "") << " ...\n";
+    NfModel d = nf_create_model ();
+    if (!d) {
+        std::cerr << "Failed to allocate draft model\n";
+        return false;
+    }
+    NfStatus st = nf_load_weights (d, path.c_str (), tok.empty () ? nullptr : tok.c_str ());
+    if (st != NF_OK) {
+        std::cerr << "Draft model load failed: " << nf_status_str (st) << "\n";
+        nf_free_model (d);
+        return false;
+    }
+    if (a.ctx_len > 0) nf_set_ctx (d, a.ctx_len);
+    {
+        NfKVCacheType kvt;
+        if (parse_kv_cache_type (a.kv_cache, kvt)) nf_set_kv_cache_type (d, kvt); // best effort
+    }
+    st = nf_set_draft_model (h, d);
+    if (st != NF_OK) {
+        std::cerr << "Draft model is not usable with the main model (" << nf_status_str (st)
+                  << "): it must use the same tokenizer/vocabulary.\n";
+        nf_free_model (d);
+        return false;
+    }
+    g_draft = d;
+    std::atexit (free_draft_at_exit);
+    std::cout << "Speculative decoding: draft model attached ("
+              << (a.spec > 0 ? a.spec : 5) << " tokens/pass max)\n";
+    return true;
+}
+
 static bool setup_loaded_model (NfModel h, Args const& a) {
     // Apply --ctx override (auto-cap already happened inside nf_load_weights)
     if (a.ctx_len > 0) {
@@ -376,6 +439,10 @@ static int cmd_run (Args const& a) {
         nf_free_model (h);
         return 1;
     }
+    if (!attach_draft_model (h, a)) {
+        nf_free_model (h);
+        return 1;
+    }
 
     // ---- Generate ---------------------------------------------------------
     char out_buf[65536] = {};
@@ -411,7 +478,7 @@ static int cmd_run (Args const& a) {
     std::cout << "\n[" << ctx << " tokens in context, "
               << std::fixed << elapsed << "s]\n";
 
-    if (a.spec > 0) {
+    if (a.spec > 0 || !a.draft_model.empty ()) {
         NfSpecStats ss{};
         if (nf_get_spec_stats (h, &ss) == NF_OK && ss.passes > 0) {
             std::cout << "[speculative: " << ss.accepted << "/" << ss.proposed
@@ -599,6 +666,14 @@ static int cmd_chat (Args const& a) {
         std::cerr << "--ensemble must be in [1, 16]\n";
         return 1;
     }
+    if (a.ensemble_from != "main" && a.ensemble_from != "draft") {
+        std::cerr << "--ensemble-from must be 'main' or 'draft'\n";
+        return 1;
+    }
+    if (a.ensemble_from == "draft" && a.draft_model.empty ()) {
+        std::cerr << "--ensemble-from draft needs --draft-model <file.nfw|self>\n";
+        return 1;
+    }
     if (a.max_tokens < 1) {
         std::cerr << "--tokens must be >= 1\n";
         return 1;
@@ -625,6 +700,10 @@ static int cmd_chat (Args const& a) {
         nf_free_model (h);
         return 1;
     }
+    if (!attach_draft_model (h, a)) {
+        nf_free_model (h);
+        return 1;
+    }
 
     if (chat_count_tokens (h, "hello") < 0) {
         std::cerr << "chat needs a tokenizer: pass --tok <file.nft>\n";
@@ -645,6 +724,20 @@ static int cmd_chat (Args const& a) {
             p.use_sampling = 1;
         }
         nf_set_generation_params (h, &p);
+    }
+    // --ensemble-from draft: the draft model writes the N drafts (cheap), the main
+    // model merges them (and is itself sped up by the draft model, losslessly).
+    // The batch uses its own per-sequence state, so it cannot disturb the draft
+    // model's KV cache that speculative decoding relies on.
+    NfModel batch_h = h;
+    if (a.ensemble_from == "draft") {
+        batch_h = g_draft;
+        NfModelParams dp{};
+        nf_get_params (batch_h, &dp);
+        dp.temperature = a.temperature;
+        dp.use_sampling = 1;
+        nf_set_generation_params (batch_h, &dp);
+        nf_set_seed (batch_h, a.seed + 1);
     }
     NfModelParams mp{};
     nf_get_params (h, &mp);
@@ -769,7 +862,8 @@ static int cmd_chat (Args const& a) {
         }
         else {
             // ---- N drafts of the SAME prompt as one batch ---------------------
-            std::cout << "[generating " << ensemble << " drafts in parallel ...]\n"
+            std::cout << "[generating " << ensemble << " drafts in parallel"
+                      << (batch_h != h ? " with the draft model" : "") << " ...]\n"
                       << std::flush;
             std::vector<StreamFilter> fs;
             for (int i = 0; i < ensemble; ++i) fs.emplace_back (stops, nullptr);
@@ -783,7 +877,7 @@ static int cmd_chat (Args const& a) {
             g_chat_interrupt = 0;
             g_chat_generating = 1;
             auto t0 = std::chrono::steady_clock::now ();
-            st = nf_generate_batch (h, items.data (), ensemble, ensemble, 0, chat_batch_cb, &fs);
+            st = nf_generate_batch (batch_h, items.data (), ensemble, ensemble, 0, chat_batch_cb, &fs);
             double el = std::chrono::duration<double> (std::chrono::steady_clock::now () - t0).count ();
             g_chat_generating = 0;
             for (auto& f : fs) f.finish ();

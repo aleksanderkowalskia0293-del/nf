@@ -12,6 +12,9 @@
 #include "generation_config.hpp"
 #include "kv_cache.hpp"
 #include "batch.hpp"
+#include "draft_model.hpp"
+#include "hf_loader.hpp"
+#include <filesystem>
 #include "backend.hpp"
 #include "simd_gemm.hpp"
 
@@ -30,6 +33,7 @@
 // Forward declaration of helper (defined at bottom of this file)
 // ---------------------------------------------------------------------------
 static nf::ModelConfig infer_config_from_weights (nf::WeightMap const& wm);
+static nf::ModelConfig config_from_json_text (std::string const& json, nf::WeightMap const& wm);
 static nf::ModelConfig load_config_json (std::string const& path,
                                          nf::WeightMap const& wm);
 
@@ -88,6 +92,10 @@ struct NfModel_t {
     std::vector<std::string> stop_strings;
     // Speculative-decoding stats of the last nf_generate_text/_ids call.
     NfSpecStats last_spec{};
+    // Draft-model speculation (nf_set_draft_model). Raw, non-owning, mutual
+    // back-pointers so nf_free_model() on either side can detach the pair.
+    NfModel_t* draft{nullptr};    // the model drafting for us
+    NfModel_t* draft_of{nullptr}; // the model we are drafting for
 
     bool ready () const { return model != nullptr; }
 };
@@ -196,6 +204,8 @@ NF_API NfModel nf_create_model (void) {
     }
 }
 
+static void install_drafter (NfModel_t* h); // defined with the draft-model API below
+
 NF_API NfStatus nf_init_random (NfModel h, NfModelParams const* params) {
     NF_GUARD (h);
     NF_GUARD (params);
@@ -210,6 +220,7 @@ NF_API NfStatus nf_init_random (NfModel h, NfModelParams const* params) {
     h->model->wm = nf::WeightMap::random_init (cfg);
     h->model->bind_weights ();
     h->summary_cache = cfg.summary ();
+    install_drafter (h); // the model object was replaced: keep an attached draft model working
     return NF_OK;
     NF_CATCH
 }
@@ -223,13 +234,32 @@ NF_API NfStatus nf_load_weights (NfModel h,
     std::lock_guard<std::mutex> lk (h->mtx);
 
     nf::WeightMap wm;
-    wm.load (weights_path);
+    // Native Hugging Face safetensors (a model directory or a .safetensors file):
+    // no .nfw conversion; the NanoForge config is derived from the HF config.json.
+    const bool native_hf = nf::hf::is_hf_path (weights_path);
+    std::string hf_cfg_json;
+    if (native_hf) {
+        nf::hf::HfModel hm = nf::hf::load_hf (weights_path);
+        wm = std::move (hm.wm);
+        hf_cfg_json = std::move (hm.nf_json);
+        fprintf (stderr, "[NanoForge] Loaded Hugging Face %s checkpoint natively (no .nfw conversion)\n", hm.arch.c_str ());
+    }
+    else {
+        if (std::filesystem::is_directory (weights_path))
+            throw std::runtime_error (std::string (weights_path) + " is a directory with no .safetensors files "
+                                                                   "(expected a .nfw file, a .safetensors file, or a Hugging Face model directory)");
+        wm.load (weights_path);
+    }
 
     // Try loading config.json from same directory as the .nfw file
     // This is the recommended path — avoids fragile shape inference.
     nf::ModelConfig cfg;
     bool cfg_loaded = false;
-    {
+    if (native_hf) {
+        cfg = config_from_json_text (hf_cfg_json, wm);
+        cfg_loaded = true;
+    }
+    else {
         std::string cfg_path = weights_path;
         // Replace filename with config.json
         size_t slash = cfg_path.find_last_of ("/\\");
@@ -258,6 +288,7 @@ NF_API NfStatus nf_load_weights (NfModel h,
     h->model->wm = std::move (wm);
     h->model->bind_weights ();
     h->summary_cache = cfg.summary ();
+    install_drafter (h); // the model object was replaced: keep an attached draft model working
 
     if (tokenizer_path && tokenizer_path[0] != '\0') {
         h->tokenizer = std::make_unique<nf::Tokenizer> ();
@@ -349,7 +380,92 @@ NF_API int64_t nf_kv_cache_bytes (NfModel h) {
     return h->model->kv_cache_bytes ();
 }
 
+// ---- Draft model -----------------------------------------------------------
+
+static bool draft_compatible (NfModel_t* target, NfModel_t* draft) {
+    if (!target->model || !draft->model) return false;
+    const int V = target->model->cfg.vocab_size;
+    if (V != draft->model->cfg.vocab_size) return false;
+    if (target->tokenizer && draft->tokenizer) {
+        if (target->tokenizer->vocab_size () != draft->tokenizer->vocab_size ()) return false;
+        const int step = std::max (1, V / 512);
+        for (int id = 0; id < V; id += step)
+            if (target->tokenizer->decode_token (id) != draft->tokenizer->decode_token (id)) return false;
+    }
+    return true;
+}
+
+// (Re)install the drafter closure on h->model. The closure holds the draft
+// HANDLE, not its model, so reloading the draft's weights stays safe.
+static void install_drafter (NfModel_t* h) {
+    if (!h->model) return;
+    if (!h->draft) {
+        h->model->set_drafter (nullptr);
+        return;
+    }
+    NfModel_t* d = h->draft;
+    if (!draft_compatible (h, d)) { // e.g. the main model was reloaded with another vocabulary
+        d->draft_of = nullptr;
+        h->draft = nullptr;
+        h->model->set_drafter (nullptr);
+        return;
+    }
+    h->model->set_drafter ([d] (std::vector<int> const& toks, int k, std::vector<int>& out) {
+        out.clear ();
+        if (d->model) nf::DraftModelDrafter (d->model.get ()) (toks, k, out);
+    });
+}
+
+static void detach_draft (NfModel_t* h) {
+    if (h->draft) h->draft->draft_of = nullptr;
+    h->draft = nullptr;
+    install_drafter (h);
+}
+
+// Speculation length for h: the configured value, or 5 when a draft model is
+// attached and none was configured (attaching a draft model turns it on).
+static int effective_spec_tokens (NfModel_t* h) {
+    const int k = h->model->cfg.spec_draft_tokens;
+    return k > 0 ? k : (h->draft ? 5 : 0);
+}
+
+NF_API NfStatus nf_set_draft_model (NfModel h, NfModel d) {
+    NF_GUARD (h);
+    NF_READY (h);
+    NF_TRY
+    std::lock_guard<std::mutex> lk (h->mtx);
+    if (!d) {
+        detach_draft (h);
+        return NF_OK;
+    }
+    if (d == h) return NF_ERR_INVALID_ARG; // use a second handle loaded from the same file
+    NF_READY (d);
+    if (d->draft_of && d->draft_of != h) return NF_ERR_INVALID_ARG; // one KV cache, one target
+    if (d->draft) return NF_ERR_INVALID_ARG;                        // no draft chains
+    if (h->draft_of) return NF_ERR_INVALID_ARG;                     // h is itself someone's draft
+    if (!draft_compatible (h, d)) return NF_ERR_INVALID_ARG;
+    detach_draft (h);
+    h->draft = d;
+    d->draft_of = h;
+    install_drafter (h);
+    return NF_OK;
+    NF_CATCH
+}
+
+NF_API int32_t nf_has_draft_model (NfModel h) {
+    return (h && h->draft) ? 1 : 0;
+}
+
 NF_API void nf_free_model (NfModel h) {
+    if (h) {
+        if (h->draft_of) { // we are somebody's draft: detach them first
+            NfModel_t* t = h->draft_of;
+            t->draft = nullptr;
+            h->draft_of = nullptr;
+            install_drafter (t);
+        }
+        if (h->draft) detach_draft (h);
+    }
     delete h;
 }
 
@@ -434,7 +550,7 @@ NF_API NfStatus nf_generate_text (NfModel h,
     gc.frequency_penalty = h->model->cfg.frequency_penalty;
     gc.presence_penalty = h->model->cfg.presence_penalty;
     gc.no_repeat_ngram_size = h->model->cfg.no_repeat_ngram_size;
-    gc.spec_draft_tokens = h->model->cfg.spec_draft_tokens;
+    gc.spec_draft_tokens = effective_spec_tokens (h);
     gc.spec_ngram_max = h->model->cfg.spec_ngram_max;
     gc.spec_ngram_min = h->model->cfg.spec_ngram_min;
     gc.stop_strings = h->stop_strings;
@@ -492,7 +608,7 @@ NF_API NfStatus nf_generate_ids (NfModel h,
     gc.frequency_penalty = h->model->cfg.frequency_penalty;
     gc.presence_penalty = h->model->cfg.presence_penalty;
     gc.no_repeat_ngram_size = h->model->cfg.no_repeat_ngram_size;
-    gc.spec_draft_tokens = h->model->cfg.spec_draft_tokens;
+    gc.spec_draft_tokens = effective_spec_tokens (h);
     gc.spec_ngram_max = h->model->cfg.spec_ngram_max;
     gc.spec_ngram_min = h->model->cfg.spec_ngram_min;
     gc.stop_strings = h->stop_strings;
@@ -775,6 +891,11 @@ static nf::ModelConfig load_config_json (std::string const& path,
     std::ifstream f (path);
     std::string json ((std::istreambuf_iterator<char> (f)),
                       std::istreambuf_iterator<char> ());
+    return config_from_json_text (json, wm);
+}
+
+static nf::ModelConfig config_from_json_text (std::string const& json,
+                                              nf::WeightMap const& wm) {
 
     auto get_int = [&] (std::string const& key, int def) -> int {
         std::string pat = "\"" + key + "\"";

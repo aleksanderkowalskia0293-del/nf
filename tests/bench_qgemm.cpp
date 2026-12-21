@@ -51,6 +51,23 @@ int main (int argc, char** argv) {
         }
         std::printf ("* GPU mode: %s\n", backend::active_backend ().device_info ().c_str ());
     }
+    if (!gpu.empty () && gpu != "cpu" && full) {
+        // Ramp the GPU clocks up before anything is timed: on a shared / cloud GPU (Colab T4) the first ~second of work runs at idle clocks and
+        // made the first benchmark step look 1.3-1.5x slower than the identical later ones. Large f32 GEMMs for ~0.6 s (at least 5 runs).
+        const int WN = 4096, WK = 4096;
+        Tensor Wf = Tensor::uninit (Shape{WN, WK});
+        for (int64_t i = 0; i < Wf.numel (); ++i) Wf.data_ptr ()[i] = 0.001f * (float) (i % 97);
+        Tensor Aw = Tensor::uninit (Shape{64, WK});
+        for (int64_t i = 0; i < Aw.numel (); ++i) Aw.data_ptr ()[i] = 0.01f * (float) (i % 13);
+        const auto t0 = std::chrono::steady_clock::now ();
+        int it = 0;
+        while (it < 5 || std::chrono::duration<double> (std::chrono::steady_clock::now () - t0).count () < 0.6) {
+            Tensor R = compute::linear (Aw, Wf);
+            (void) R;
+            ++it;
+        }
+        std::printf ("* GPU warm-up: %d large GEMMs in %.2f s\n", it, std::chrono::duration<double> (std::chrono::steady_clock::now () - t0).count ());
+    }
     const int N = full ? 4096 : 512, K = full ? 4096 : 512, G = 32, reps = full ? 11 : 3, warm = full ? 2 : 1;
     const char* envs[] = {"NF_QGEMM", "NF_QGEMM_MAX_M", "NF_QK_ISA", "NF_F16C"};
     std::printf ("### Quantised GEMM benchmark (%s)\n\n", full ? "full" : "smoke");

@@ -11,6 +11,9 @@
 #include <memory>
 #include <mutex>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdint>
 #include <cmath>
 
 #ifndef NF_BACKEND_HPP
@@ -345,9 +348,25 @@ private:
         // GEMV kernel can't be built or dispatched.
         if (M == 1 && !tA && tB && dispatch_gemv (A, B, C, alpha, beta, b_is_weight)) return true;
 
-        // Register-blocked A*B^T kernel for the weight layout (default; NF_GPU_GEMM=old disables). Falls through to the tiled kernel on any failure.
-        if (!tA && tB && M > 1 && gemm_v2_enabled () && dispatch_gemm_nt (A, B, C, alpha, beta, M, N, K, b_is_weight)) return true;
+        // C = A * B^T with weights (M > 1): choose between the generic tiled kernel and the register-blocked kernel (opencl_gemm_nt.hpp).
+        // The better one is device dependent (UHD 620: v2 is 37x faster; Tesla T4: the tiled kernel is up to 1.7x faster), so by default the
+        // choice is MEASURED once per (M bucket, N, K) on the actual device. NF_GPU_GEMM = old | v2 | auto (default).
+        if (!tA && tB && M > 1) {
+            const int mode = gemm_mode ();
+            if (mode == 1) {
+                if (dispatch_gemm_nt (A, B, C, alpha, beta, M, N, K, b_is_weight)) return true;
+            }
+            else if (mode == 2) {
+                const int pick = gemm_pick (A, B, C, alpha, beta, M, N, K, b_is_weight);
+                if (pick == 2) return true; // the measurement itself produced a valid C
+                if (pick == 1 && dispatch_gemm_nt (A, B, C, alpha, beta, M, N, K, b_is_weight)) return true;
+            }
+        }
+        return dispatch_gemm_tiled (A, B, C, alpha, beta, tA, tB, b_is_weight, M, N, K);
+    }
 
+    bool dispatch_gemm_tiled (Tensor const& A, Tensor const& B, Tensor& C, float alpha, float beta, bool tA, bool tB, bool b_is_weight,
+                              int M, int N, int K) const {
         cl_kernel k = kernel_manager_.gemm_kernel (tA, tB);
         cl_context ctx = kernel_manager_.context ();
         cl_command_queue q = kernel_manager_.queue ();
@@ -404,10 +423,59 @@ private:
         return ok;
     }
 
-    static bool gemm_v2_enabled () {
-        // Default ON since the 20261127 UHD 620 run: 440 -> 11.9 ms (M=2..9), 881 -> 23.8 ms (M=64) at N=K=4096. NF_GPU_GEMM=old restores the tiled kernel.
-        static const bool on = [] { const char* e = std::getenv("NF_GPU_GEMM"); return !(e && std::string(e) == "old"); }();
-        return on;
+    // NF_GPU_GEMM: old = always the tiled kernel, v2 = always the register-blocked kernel, auto (default) = measure both once per shape class.
+    static int gemm_mode () {
+        static const int mode = [] {
+            const char* e = std::getenv ("NF_GPU_GEMM");
+            if (!e) return 2;
+            const std::string s (e);
+            return s == "old" ? 0 : s == "v2" ? 1
+                                              : 2;
+        }();
+        return mode;
+    }
+
+    mutable std::unordered_map<uint64_t, int> gemm_tune_; // key -> 0 tiled / 1 v2
+    mutable std::mutex gemm_tune_mtx_;
+
+    // Returns 0 = use the tiled kernel, 1 = use v2, 2 = both were just run (warm-up + 2 timed runs each) and C holds a valid result.
+    // Needs beta == 0 (a second run would otherwise accumulate into C): with beta != 0 and no recorded choice it returns 0.
+    // Host wall-clock timing of the whole dispatch (same upload/readback overhead for both kernels), minimum of 2 runs after a warm-up run
+    // that absorbs lazy kernel builds and the weight upload. v2 is chosen only if it is at least 10% faster.
+    int gemm_pick (Tensor const& A, Tensor const& B, Tensor& C, float alpha, float beta, int M, int N, int K, bool b_is_weight) const {
+        const uint64_t key = ((uint64_t) (M <= 8 ? 0 : M <= 32 ? 1
+                                                               : 2)
+                              << 62) ^
+                             ((uint64_t) (uint32_t) N << 31) ^ (uint64_t) (uint32_t) K;
+        {
+            std::lock_guard<std::mutex> lk (gemm_tune_mtx_);
+            auto it = gemm_tune_.find (key);
+            if (it != gemm_tune_.end ()) return it->second;
+        }
+        if (beta != 0.0f) return 0;
+        auto run_tiled = [&] { return dispatch_gemm_tiled (A, B, C, alpha, beta, false, true, b_is_weight, M, N, K); };
+        auto run_v2 = [&] { return dispatch_gemm_nt (A, B, C, alpha, beta, M, N, K, b_is_weight); };
+        auto best_of_2 = [&] (auto&& f, double& best) {
+            best = 1e30;
+            for (int r = 0; r < 2; ++r) {
+                const auto t0 = std::chrono::steady_clock::now ();
+                if (!f ()) return false;
+                const auto t1 = std::chrono::steady_clock::now ();
+                best = std::min (best, std::chrono::duration<double, std::milli> (t1 - t0).count ());
+            }
+            return true;
+        };
+        if (!run_tiled ()) return 0; // not runnable on the GPU at all: the caller's own tiled attempt reports it
+        int pick = 0;
+        double t_old = 0, t_v2 = 0;
+        if (run_v2 () && best_of_2 (run_tiled, t_old) && best_of_2 (run_v2, t_v2)) pick = (t_v2 < 0.9 * t_old) ? 1 : 0;
+        {
+            std::lock_guard<std::mutex> lk (gemm_tune_mtx_);
+            gemm_tune_[key] = pick;
+        }
+        if (const char* v = std::getenv ("NF_GPU_GEMM_VERBOSE"))
+            if (v[0] == '1') std::fprintf (stderr, "[gemm-tune] M=%d N=%d K=%d tiled %.3f ms, v2 %.3f ms -> %s\n", M, N, K, t_old, t_v2, pick ? "v2" : "tiled");
+        return 2;
     }
 
     bool dispatch_gemm_nt (Tensor const& A, Tensor const& B, Tensor& C, float alpha, float beta, int M, int N, int K, bool b_is_weight) const {

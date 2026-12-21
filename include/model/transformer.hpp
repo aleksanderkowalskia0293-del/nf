@@ -878,7 +878,7 @@ public:
         // GPU fused-attention path is not validated for multi-token steps
         // over an existing cache, so GPU backends keep the plain loop.
         if (gc.spec_draft_tokens > 0 && !compute::gpu_active ())
-            return generate_speculative (prompt_ids, gc, tok);
+            return generate_speculative (prompt_ids, gc, tok, drafter_);
 
         GenerationResult result;
 
@@ -973,6 +973,12 @@ public:
     using Drafter = std::function<void (std::vector<int> const& /*tokens so far*/,
                                         int /*max_draft*/,
                                         std::vector<int>& /*out*/)>;
+
+    // Default drafter used by generate() when gc.spec_draft_tokens > 0
+    // (empty = built-in prompt-lookup). Set it to a DraftModelDrafter (see
+    // draft_model.hpp) for draft-model speculative decoding; still lossless.
+    Drafter drafter_;
+    void set_drafter (Drafter d) { drafter_ = std::move (d); }
 
     GenerationResult generate_speculative (std::vector<int> const& prompt_ids,
                                            GenerationConfig const& gc,

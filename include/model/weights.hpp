@@ -171,6 +171,7 @@ struct TensorDescriptor {
     int64_t data_offset{0}; // byte offset in file where data starts
     int64_t numel{0};
     int layer_idx{-1}; // -1 = global (embed / ln_final / lm_head)
+    int file{-1};      // -1: the main .nfw mapping; >=0: index into WeightMap's external mappings (load_external)
 };
 
 // ---------------------------------------------------------------------------
@@ -331,6 +332,8 @@ private:
     std::vector<TensorDescriptor> descriptors_;
     std::unordered_map<std::string, size_t> desc_index_;
     std::unique_ptr<MmapFile> mmap_;
+    std::vector<std::unique_ptr<MmapFile>> ext_maps_; // native safetensors shards (load_external)
+    bool bf16_matrices_as_f16_{false};
     uint32_t file_version_{NFW_VERSION1};
     LoadMode active_mode_{LoadMode::FULL};
 
@@ -439,15 +442,63 @@ private:
         if (numa::config ().place ()) numa::place_weights (tensors, numa::config ());
     }
 
+    MmapFile& map_for (TensorDescriptor const& d) {
+        return d.file >= 0 ? *ext_maps_[(size_t) d.file] : *mmap_;
+    }
+
+public:
+    // ---- EXTERNAL strategy (native safetensors) ------------------------------
+    // Tensors are views (file, offset, dtype, shape) into one or more mapped files;
+    // nothing is converted on disk. F32/F16 stay zero-copy (a misaligned view is
+    // copied), BF16 matrices are narrowed to F16 (what the converter stores:
+    // half the RAM of f32; bf16 has f16-sized storage) and the rest expand to F32.
+    void load_external (std::vector<std::string> const& files, std::vector<TensorDescriptor> descs,
+                        bool bf16_matrices_as_f16 = true) {
+        tensors.clear ();
+        descriptors_.clear ();
+        desc_index_.clear ();
+        mmap_.reset ();
+        ext_maps_.clear ();
+        streamed_layer = -1;
+        bf16_matrices_as_f16_ = bf16_matrices_as_f16;
+        file_path_ = files.empty () ? std::string () : files[0];
+        for (auto const& f : files) {
+            ext_maps_.push_back (std::make_unique<MmapFile> (f));
+            ext_maps_.back ()->prefetch ();
+        }
+        int64_t bytes = 0;
+        for (auto& d : descs) {
+            if (d.file < 0 || (size_t) d.file >= ext_maps_.size ())
+                throw std::runtime_error ("WeightMap::load_external: bad file index for '" + d.name + "'");
+            d.numel = d.shape.numel ();
+            d.layer_idx = layer_from_name (d.name);
+            bytes += d.nbytes;
+            desc_index_[d.name] = descriptors_.size ();
+            descriptors_.push_back (std::move (d));
+        }
+        active_mode_ = LoadMode::MMAP;
+        printf ("[WeightMap] native safetensors: %zu tensors, %zu file(s), %.1f GB, strategy=mmap\n",
+                descriptors_.size (), files.size (), bytes / 1e9);
+        for (auto const& d : descriptors_)
+            tensors[d.name] = make_tensor_mmap (d);
+        if (numa::config ().place ()) numa::place_weights (tensors, numa::config ());
+    }
+
+private:
     Tensor make_tensor_mmap (TensorDescriptor const& desc) {
         if (desc.dtype == NFW_DTYPE_F32) {
             // Zero-copy: point into mmap region
             float* ptr = const_cast<float*> (
-                mmap_->ptr_at<float> ((size_t) desc.data_offset));
+                map_for (desc).ptr_at<float> ((size_t) desc.data_offset));
+            if (((uintptr_t) ptr & 3u) != 0) { // safetensors views may be misaligned: copy
+                Tensor t = Tensor::uninit (desc.shape);
+                std::memcpy (t.data_ptr (), ptr, (size_t) desc.numel * sizeof (float));
+                return t;
+            }
             return Tensor::from_ptr (ptr, desc.shape);
         }
         else if (dtype_is_quant (desc.dtype)) {
-            const uint8_t* codes = mmap_->ptr_at<uint8_t> ((size_t) desc.data_offset);
+            const uint8_t* codes = map_for (desc).ptr_at<uint8_t> ((size_t) desc.data_offset);
             const int64_t K = desc.shape[desc.shape.ndim - 1], rows = desc.numel / K;
             const uint16_t* scales = reinterpret_cast<const uint16_t*> (
                 codes + quant::code_bytes (desc.dtype, rows, K));
@@ -458,13 +509,34 @@ private:
             return t;
         }
         else if (desc.dtype == NFW_DTYPE_BF16) {
-            const uint16_t* src = mmap_->ptr_at<uint16_t> ((size_t) desc.data_offset);
+            const uint16_t* src = map_for (desc).ptr_at<uint16_t> ((size_t) desc.data_offset);
+            if (bf16_matrices_as_f16_ && is_matrix_weight (desc) && !expand_f16_env ()) {
+                // bf16 -> f16 (clamped: bf16's range exceeds f16's), owned buffer
+                std::shared_ptr<uint16_t> buf (new uint16_t[(size_t) desc.numel], std::default_delete<uint16_t[]> ());
+                for (int64_t i = 0; i < desc.numel; ++i) {
+                    uint32_t bits = (uint32_t) src[i] << 16;
+                    float f;
+                    std::memcpy (&f, &bits, 4);
+                    f = std::min (65504.f, std::max (-65504.f, f));
+                    buf.get ()[i] = nf::simd::float_to_half_sw (f);
+                }
+                return Tensor::from_half_ptr (buf.get (), desc.shape, buf);
+            }
             Tensor t = Tensor::uninit (desc.shape);
             bf16_to_f32 (src, t.data_ptr (), desc.numel);
             return t;
         }
         else {
-            const uint16_t* src = mmap_->ptr_at<uint16_t> ((size_t) desc.data_offset);
+            const uint16_t* src = map_for (desc).ptr_at<uint16_t> ((size_t) desc.data_offset);
+            if (((uintptr_t) src & 1u) != 0) { // misaligned view: copy (rare)
+                Tensor t = Tensor::uninit (desc.shape);
+                for (int64_t i = 0; i < desc.numel; ++i) {
+                    uint16_t h;
+                    std::memcpy (&h, (const char*) src + 2 * i, 2);
+                    t.data_ptr ()[i] = detail::f16_to_f32 (h);
+                }
+                return t;
+            }
             if (keep_half (desc)) // zero-copy f16: stays half in RAM, streamed by the f16 kernels
                 return Tensor::from_half_ptr (src, desc.shape, nullptr);
             Tensor t = Tensor::uninit (desc.shape);
@@ -514,9 +586,12 @@ private:
     // compute::linear / embedding_lookup). Norms, biases and position tables
     // are tiny and read through data_ptr(), so they are expanded to f32.
     // Set NF_EXPAND_F16=1 to expand everything (old behaviour).
-    static bool keep_half (TensorDescriptor const& d) {
+    static bool expand_f16_env () {
         static const bool off = [] { const char* e = std::getenv("NF_EXPAND_F16"); return e && *e && *e != '0'; }();
-        if (off || d.dtype != NFW_DTYPE_F16) return false;
+        return off;
+    }
+    static bool keep_half (TensorDescriptor const& d) {
+        if (expand_f16_env () || d.dtype != NFW_DTYPE_F16) return false;
         return is_matrix_weight (d);
     }
 

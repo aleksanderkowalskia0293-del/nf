@@ -54,10 +54,15 @@ if (-not $Quick) {
 }
 Step "05_gemm_nt_correctness_opencl" { Run-ExeChecked (& $ex "test_gemm_nt") @() }
 if (-not $Quick) { Step "22_gemm_nt_bench_opencl" { Run-ExeChecked (& $ex "test_gemm_nt") @("--bench") } }
+Step "34b_bench_opencl_gemm_auto_verbose" { Measure-Run (& $ex "bench_qgemm") "--full --gpu opencl" @{NF_GPU_GEMM_VERBOSE = "1"} }
+Step "35b_validate_opencl_gemm_auto_verbose" { Run-ExeChecked (& $ex "gpu_validate") @("opencl") @{NF_GPU_GEMM_VERBOSE = "1"} }
 Step "35_validate_opencl_gemm_v2" { Run-ExeChecked (& $ex "gpu_validate") @("opencl") @{NF_GPU_GEMM = "v2"} }
 # Correctness of the packed kernels for prompt-sized batches (M up to 64): needed before the default limit of 16 can be raised.
 Step "36_validate_opencl_packed_M64" { Run-ExeChecked (& $ex "gpu_validate") @("opencl") @{NF_GPU_PACKED = "1"; NF_GPU_PACKED_MAX_M = "64"} }
 Step "36_validate_sycl_packed_M64" { Run-ExeChecked (& $ex "gpu_validate") @("sycl") @{NF_GPU_PACKED = "1"; NF_GPU_PACKED_MAX_M = "64"} }
+# Tuning sweeps (timing, not just correctness): lanes per work-group and columns per group for the OpenCL packed kernel, M up to 64.
+foreach ($ls in 16, 32, 64, 128) { $l = $ls; Step ("37_bench_opencl_packed_LS{0}" -f $l) { Measure-Run (& $ex "bench_qgemm") "--full --gpu opencl" @{NF_GPU_PACKED = "1"; NF_GPU_PACKED_MAX_M = "64"; NF_GPU_PACKED_LS = "$l"} } }
+foreach ($nc in 1, 2, 4, 8) { $n = $nc; Step ("38_bench_opencl_packed_NC{0}" -f $n) { Measure-Run (& $ex "bench_qgemm") "--full --gpu opencl" @{NF_GPU_PACKED = "1"; NF_GPU_PACKED_MAX_M = "64"; NF_GPU_PACKED_NC = "$n"} } }
 
 # ---- real model end to end ----
 if ($Model -and (Test-Path $Model)) {

@@ -15,6 +15,7 @@ int main (int argc, char** argv) {
     NfModel m = nf_create_model ();
     if (nf_load_weights (m, argv[1], nullptr) != NF_OK) {
         std::fprintf (stderr, "load failed\n");
+        nf_free_model (m);
         return 3;
     }
     NfModelParams p{};
@@ -24,6 +25,7 @@ int main (int argc, char** argv) {
     std::vector<float> lg (p.vocab_size);
     if (nf_get_logits (m, ctx.data (), (int32_t) ctx.size (), lg.data ()) != NF_OK) {
         std::fprintf (stderr, "logits failed\n");
+        nf_free_model (m);
         return 4;
     }
     FILE* f = std::fopen (argv[2], "wb");

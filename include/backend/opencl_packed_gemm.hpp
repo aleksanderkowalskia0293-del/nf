@@ -13,6 +13,10 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <chrono>
+#include <unordered_map>
+#include <algorithm>
+#include <cstdlib>
 
 namespace nf {
 namespace backend {
@@ -300,8 +304,47 @@ public:
         return ms;
     }
     // Kernel only, device buffers already resident (for benchmarking).
+    // M == 1 (decode): columns per work-group. NF_GPU_PACKED_NC=1|2|4|8 forces one; otherwise it is MEASURED once per (format, N, K) on the actual
+    // device (the best value differs by GPU: Intel HD 4000 liked 4 only for int4; a Tesla T4 was fastest at 4 for int8 as well). The built-in
+    // default (4 for int4, else 1) is kept unless another candidate is at least 10% faster. NF_GPU_PACKED_NC_TUNE=0 disables the measurement.
+    std::unordered_map<uint64_t, int> nc_tuned_;
+    int tuned_nc (const PackedWeightCL& w, cl_mem bx, cl_mem by) {
+        const int def = (w.kind == pk::K_INT4 ? 4 : 1);
+        static const bool tune = [] { const char* e = std::getenv ("NF_GPU_PACKED_NC_TUNE"); return !(e && e[0] == '0'); }();
+        if (!tune) return def;
+        const uint64_t key = ((uint64_t) (uint32_t) w.kind << 56) ^ ((uint64_t) (uint32_t) w.sfmt << 48) ^ ((uint64_t) (uint32_t) w.N << 24) ^ (uint64_t) (uint32_t) w.K;
+        auto it = nc_tuned_.find (key);
+        if (it != nc_tuned_.end ()) return it->second;
+        double best_ms = 1e30, def_ms = 1e30;
+        int best = def;
+        const int cands[4] = {1, 2, 4, 8};
+        for (int nc : cands) {
+            double ms = 1e30;
+            try {
+                launch_nc (w, bx, 1, by, nc);                                                 // warm-up: builds the kernel
+                for (int r = 0; r < 3; ++r) ms = std::min (ms, launch_nc (w, bx, 1, by, nc)); // device-profiled kernel time
+            }
+            catch (...) {
+                continue;
+            } // e.g. this NC does not build on this device
+            if (nc == def) def_ms = ms;
+            if (ms < best_ms) {
+                best_ms = ms;
+                best = nc;
+            }
+        }
+        if (!(best_ms < 0.9 * def_ms)) best = def;
+        nc_tuned_[key] = best;
+        if (const char* v = std::getenv ("NF_GPU_GEMM_VERBOSE"))
+            if (v[0] == '1') std::fprintf (stderr, "[packed-nc-tune] kind=%d N=%d K=%d default NC=%d %.4f ms, best %.4f ms -> NC=%d\n", w.kind, w.N, w.K, def, def_ms, best_ms, best);
+        return best;
+    }
     double launch (const PackedWeightCL& w, cl_mem bx, int M, cl_mem by) {
-        const int mt = (M == 1) ? 1 : pk::MT, nc = (M == 1) ? (m1_nc_ > 0 ? m1_nc_ : (w.kind == pk::K_INT4 ? 4 : 1)) : 1; // M == 1: one row, several columns per work-group
+        const int nc = (M == 1) ? (m1_nc_ > 0 ? m1_nc_ : tuned_nc (w, bx, by)) : 1; // M == 1: one row, several columns per work-group
+        return launch_nc (w, bx, M, by, nc);
+    }
+    double launch_nc (const PackedWeightCL& w, cl_mem bx, int M, cl_mem by, int nc) {
+        const int mt = (M == 1) ? 1 : pk::MT;
         cl_kernel k = kernel (w.kind, w.sfmt, mt, nc);
         int Mi = M, Ki = w.K, Ni = w.N, Gi = w.G, rb = (int) w.rb, nb = (int) w.nb;
         NF_CL_CHECK (clSetKernelArg (k, 0, sizeof (cl_mem), &w.codes));
@@ -316,13 +359,17 @@ public:
         NF_CL_CHECK (clSetKernelArg (k, 9, 4, &nb));
         size_t gs[2] = {(size_t) ((w.N + nc - 1) / nc) * (size_t) ls_, (size_t) ((M + mt - 1) / mt)}, ls[2] = {(size_t) ls_, 1};
         cl_event ev;
+        const auto h0 = std::chrono::steady_clock::now ();
         NF_CL_CHECK (clEnqueueNDRangeKernel (q, k, 2, nullptr, gs, ls, 0, nullptr, &ev));
         NF_CL_CHECK (clWaitForEvents (1, &ev));
-        cl_ulong t0, t1;
-        clGetEventProfilingInfo (ev, CL_PROFILING_COMMAND_START, 8, &t0, nullptr);
-        clGetEventProfilingInfo (ev, CL_PROFILING_COMMAND_END, 8, &t1, nullptr);
+        const double host_ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now () - h0).count ();
+        // Device timestamps need a queue created with CL_QUEUE_PROFILING_ENABLE; the engine's queue has none (the 20261219 Colab run returned
+        // garbage ~1.8e13 ms here and the NC measurement never switched). Use them only if the query succeeds and is plausible, else host time.
+        cl_ulong t0 = 0, t1 = 0;
+        const bool prof = clGetEventProfilingInfo (ev, CL_PROFILING_COMMAND_START, 8, &t0, nullptr) == CL_SUCCESS &&
+                          clGetEventProfilingInfo (ev, CL_PROFILING_COMMAND_END, 8, &t1, nullptr) == CL_SUCCESS && t1 > t0 && (t1 - t0) < 100000000000ull;
         clReleaseEvent (ev);
-        return (double) (t1 - t0) * 1e-6;
+        return prof ? (double) (t1 - t0) * 1e-6 : host_ms;
     }
     // Capabilities worth reporting per device (Phase-4 requirement)
     std::string caps () const {

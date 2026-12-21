@@ -399,6 +399,35 @@ typedef struct NfSpecStats {
 
 NF_API NfStatus nf_get_spec_stats(NfModel model, NfSpecStats* out);
 
+// ---------------------------------------------------------------------------
+// Draft-model speculative decoding (v1.2.2)
+//
+// nf_set_draft_model(model, draft) makes `draft` -- a SECOND loaded model --
+// guess the next tokens for `model`, which verifies a whole guess in one
+// forward pass. Output is exactly what `model` alone would produce (greedy:
+// identical tokens; sampling: identical distribution), only faster when the
+// draft is much cheaper than the main model and agrees with it often. The
+// draft may also be the same model loaded a second time (mmap shares the
+// weights): ~100% acceptance, no speedup -- mainly for testing.
+//
+//   * Both models must share one tokenizer/vocabulary: vocab sizes must match,
+//     and if both handles have a tokenizer a sample of token strings is
+//     compared. Mismatch -> NF_ERR_INVALID_ARG. Context lengths may differ.
+//   * Turns speculation on: if nf_set_generation_params left spec_draft_tokens
+//     at 0, up to 5 tokens are drafted per pass; set it to choose the length.
+//   * `draft` keeps its own KV cache and must not be used for anything else
+//     (generation, batch, chat) while attached; it stays owned by the caller
+//     and may only be attached to ONE model. nf_free_model() on either handle
+//     detaches the pair automatically. Not safe to call while `model` is
+//     generating on another thread.
+//   * Applies to nf_generate_text / nf_generate_ids (single sequence). Batched
+//     generation is already weight-bandwidth efficient and is not speculative.
+//   * Not used on GPU backends (they keep the plain decode loop).
+//   * draft == NULL detaches.
+// ---------------------------------------------------------------------------
+NF_API NfStatus nf_set_draft_model(NfModel model, NfModel draft);
+NF_API int32_t  nf_has_draft_model(NfModel model);   // 1 if a draft model is attached
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

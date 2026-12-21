@@ -20,21 +20,6 @@
 #  include <immintrin.h>
 #  if defined(_WIN32) || defined(_MSC_VER)
 #    include <intrin.h>
-#  else
-#    include <cpuid.h>
-// GCC/Clang (non-Windows): <cpuid.h> defines __cpuid / __cpuidex as 5-argument
-// MACROS, which cannot coexist with MSVC-style functions of the same name.
-// Drop the __cpuid macro and provide the MSVC signature (cpuInfo[4], leaf).
-// (__cpuidex / _xgetbv already exist as real functions in GCC's headers.)
-#    undef __cpuid
-inline void __cpuid (int cpuInfo[4], int function_id) {
-    unsigned int a = 0, b = 0, c = 0, d = 0;
-    __cpuid_count (static_cast<unsigned int> (function_id), 0u, a, b, c, d);
-    cpuInfo[0] = static_cast<int> (a);
-    cpuInfo[1] = static_cast<int> (b);
-    cpuInfo[2] = static_cast<int> (c);
-    cpuInfo[3] = static_cast<int> (d);
-}
 #  endif
 #else
 #  define NF_F16C_X86 0

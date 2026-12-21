@@ -70,6 +70,7 @@ public:
     bool use_rope{false};
     bool use_causal_mask{true};
     float rope_theta{10000.f};
+    RopeCache* rope_cache{nullptr};   // set by bind() when use_rope
     float attention_multiplier{0.0f}; // MuP override (IBM Granite 4.0+); 0.0 = "unset"
 
     void bind (WeightMap& wm, std::string const& prefix, ModelConfig const& cfg) {
@@ -95,8 +96,8 @@ public:
         attention_multiplier = cfg.attention_multiplier;
 
         if (use_rope) {
-            // Initialise the global RoPE cache (idempotent)
-            global_rope_cache ().init (cfg.max_seq_len, d_head, rope_theta);
+            // Table for THIS geometry (shared by all layers/models that use it)
+            rope_cache = &rope_cache_for (cfg.max_seq_len, d_head, rope_theta);
         }
     }
 
@@ -128,7 +129,7 @@ public:
         // pos_offset = number of tokens already in cache (for incremental decode)
         if (use_rope) {
             int pos_offset = kv_cache ? kv_cache->used : 0;
-            auto& rc = global_rope_cache ();
+            auto& rc = *rope_cache;
             // Q: [T, n_heads * d_head]
             rc.apply (Q.data_ptr (), T, n_heads, pos_offset);
             // K: [T, n_kv_heads * d_head]
@@ -256,7 +257,7 @@ public:
             float* k = K.data_ptr () + (size_t) s.offset * d_kv;
             float* v = V.data_ptr () + (size_t) s.offset * d_kv;
             if (use_rope) {
-                auto& rc = global_rope_cache ();
+                auto& rc = *rope_cache;
                 rc.apply (q, s.len, n_heads, s.cache->used);
                 rc.apply (k, s.len, n_kv_heads, s.cache->used);
             }
