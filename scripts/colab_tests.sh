@@ -119,12 +119,16 @@ if stage sycl && [ -x "$SYC/gpu_validate" ]; then
   step 73_validate_sycl_packed_M64     --need-result --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$SYC/gpu_validate" sycl
   step 74_validate_sycl_FULL_packed    --need-result --env NF_GPU_WEIGHTS=packed -- "$SYC/gpu_validate" sycl
   step 75_validate_sycl_FULL_packed_M1 --need-result --env NF_GPU_WEIGHTS=packed --env NF_GPU_PACKED_MAX_M=1 -- "$SYC/gpu_validate" sycl
+  for nc in 1 2 4 8; do step 75_validate_sycl_packed_NC$nc --need-result --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_NC=$nc -- "$SYC/gpu_validate" sycl; done
+  step 75_validate_sycl_packed_NC_auto_verbose --need-result --env NF_GPU_PACKED=1 --env NF_GPU_GEMM_VERBOSE=1 -- "$SYC/gpu_validate" sycl
   step 76_validate_opencl_in_sycl_build --need-result -- "$SYC/gpu_validate" opencl
   step 77_gpu_packed_correctness_sycl  --need-result -- "$SYC/gpu_packed_test" sycl
   step 78_kernel_bench_sycl            --need-result -- "$SYC/gpu_packed_test" sycl --bench
   step 79_bench_sycl_f32               -- "$SYC/bench_qgemm" --full --gpu sycl
   step 79b_bench_sycl_packed           --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$SYC/bench_qgemm" --full --gpu sycl
   step 79c_bench_sycl_FULL_packed      --env NF_GPU_WEIGHTS=packed -- "$SYC/bench_qgemm" --full --gpu sycl
+  step 79e_bench_sycl_packed_NC_auto  --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 --env NF_GPU_GEMM_VERBOSE=1 -- "$SYC/bench_qgemm" --full --gpu sycl   # logs [sycl-packed-nc-tune]
+  step 79f_bench_sycl_packed_NC_tune_off --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 --env NF_GPU_PACKED_NC_TUNE=0 -- "$SYC/bench_qgemm" --full --gpu sycl
   step 79d_bench_opencl_same_build     --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$SYC/bench_qgemm" --full --gpu opencl
 elif stage sycl && [ "${SYCL:-0}" = "1" ]; then
   printf "%-46s %-6s\n" "70_sycl_stage" "SKIP(no build-sycl)" | tee -a "$SUM"

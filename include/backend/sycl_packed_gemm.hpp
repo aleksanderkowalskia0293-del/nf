@@ -7,6 +7,9 @@
 #include "gpu_packed_decode.hpp"
 #include <sycl/sycl.hpp>
 #include <chrono>
+#include <algorithm>
+#include <cstdlib>
+#include <unordered_map>
 #include <cstdio>
 #include <cstdint>
 #include <memory>
@@ -21,6 +24,8 @@ template <int KIND, int SFMT>
 class nf_packed_gemm_kernel;
 template <int KIND, int SFMT>
 class nf_packed_gemm_usm_kernel; // same algorithm on raw USM pointers
+template <int KIND, int SFMT, int NC>
+class nf_packed_gemm_usm_nc_kernel; // M == 1: NC output columns per work-group (same idea as the OpenCL NC kernels)
 template <int KIND, int SFMT>
 class nf_dequant_kernel; // packed -> f32 scratch (large M)      // explicit kernel names: host/device name mismatch is impossible and sycl::is_compatible can be queried
 class nf_f32_gemm_kernel;
@@ -185,6 +190,96 @@ public:
     // ---- USM entry points (used by the backend; x / y are USM pointers the device can read / write) ----
     // y[M,N] = x[M,K] * W^T for small M; returns kernel time in ms
     double launch_ptr (const PackedWeightSycl& w, const float* x, int M, float* y) {
+        if (M == 1) {
+            const int nc = m1_columns (w, x, y);
+            if (nc > 1) return launch_ptr_nc (w, x, y, nc);
+        }
+        return launch_ptr_base (w, x, M, y);
+    }
+
+    // ---- M == 1 (decode): columns per work-group. NF_GPU_PACKED_NC=1|2|4|8 forces one; otherwise measured once per (format, N, K) on the actual
+    // device (Tesla T4, OpenCL: NC=4 was 1.9x faster than NC=1 for int8 decode; the SYCL kernel only had NC=1 and ran 0.25 ms against 0.13 ms).
+    // NC=1 is kept unless another candidate is at least 10% faster. NF_GPU_PACKED_NC_TUNE=0 disables the measurement.
+    std::unordered_map<uint64_t, int> nc_tuned_;
+    int m1_columns (const PackedWeightSycl& w, const float* x, float* y) {
+        static const int forced = [] { const char* e = std::getenv ("NF_GPU_PACKED_NC"); int v = e ? std::atoi (e) : 0; return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 0; }();
+        if (forced) return forced;
+        static const bool tune = [] { const char* e = std::getenv ("NF_GPU_PACKED_NC_TUNE"); return !(e && e[0] == '0'); }();
+        if (!tune) return 1;
+        const uint64_t key = ((uint64_t) (uint32_t) w.kind << 56) ^ ((uint64_t) (uint32_t) w.sfmt << 48) ^ ((uint64_t) (uint32_t) w.N << 24) ^ (uint64_t) (uint32_t) w.K;
+        auto it = nc_tuned_.find (key);
+        if (it != nc_tuned_.end ()) return it->second;
+        const int cands[4] = {1, 2, 4, 8};
+        double best_ms = 1e30, base_ms = 1e30;
+        int best = 1;
+        for (int nc : cands) {
+            double ms = 1e30;
+            try {
+                launch_ptr_nc (w, x, y, nc);   // warm-up (JIT / first launch)
+                for (int r = 0; r < 3; ++r) ms = std::min (ms, launch_ptr_nc (w, x, y, nc));
+            }
+            catch (...) {
+                continue;
+            }
+            if (nc == 1) base_ms = ms;
+            if (ms < best_ms) { best_ms = ms; best = nc; }
+        }
+        if (!(best_ms < 0.9 * base_ms)) best = 1;
+        nc_tuned_[key] = best;
+        if (const char* v = std::getenv ("NF_GPU_GEMM_VERBOSE"))
+            if (v[0] == '1') std::fprintf (stderr, "[sycl-packed-nc-tune] kind=%d N=%d K=%d NC=1 %.4f ms, best %.4f ms -> NC=%d\n", w.kind, w.N, w.K, base_ms, best_ms, best);
+        return best;
+    }
+    double launch_ptr_nc (const PackedWeightSycl& w, const float* x, float* y, int nc) {
+#define NF_SYCL_NC_CASE(KD, SF)                                                                                          \
+    return nc == 2 ? launch_ptr_nc_t<KD, SF, 2> (w, x, y) : nc == 4 ? launch_ptr_nc_t<KD, SF, 4> (w, x, y) : nc == 8 ? launch_ptr_nc_t<KD, SF, 8> (w, x, y) \
+                                                                       : launch_ptr_base (w, x, 1, y)
+#define NF_SYCL_NC_KIND(KD) if (w.sfmt == 1) { NF_SYCL_NC_CASE (KD, 1); } else { NF_SYCL_NC_CASE (KD, 0); }
+        switch (w.kind) {
+            case pk::K_INT8: NF_SYCL_NC_KIND (pk::K_INT8);
+            case pk::K_INT4: NF_SYCL_NC_KIND (pk::K_INT4);
+            case pk::K_E4M3: NF_SYCL_NC_KIND (pk::K_E4M3);
+            case pk::K_E5M2: NF_SYCL_NC_KIND (pk::K_E5M2);
+            case pk::K_FP4: NF_SYCL_NC_KIND (pk::K_FP4);
+            default: NF_SYCL_NC_KIND (pk::K_NF4);
+        }
+#undef NF_SYCL_NC_KIND
+#undef NF_SYCL_NC_CASE
+    }
+    template <int KIND, int SFMT, int NC>
+    double launch_ptr_nc_t (const PackedWeightSycl& w, const float* x, float* y) {
+        const int N = w.N, K = w.K, G = w.G;
+        const int64_t rb = w.rb, nb = w.nb;
+        const uint8_t* codes = w.ucodes;
+        const uint16_t* scales = w.uscales;
+        const float* nf4 = w.unf4;
+        const size_t groups = (size_t) ((N + NC - 1) / NC);
+        const auto t0 = std::chrono::steady_clock::now ();
+        sycl::event ev = q.submit ([&] (sycl::handler& h) {
+            sycl::local_accessor<float, 1> red (sycl::range<1> ((size_t) NC * pk::LS), h);
+            h.parallel_for<nf_packed_gemm_usm_nc_kernel<KIND, SFMT, NC>> (sycl::nd_range<1> (sycl::range<1> (groups * pk::LS), sycl::range<1> (pk::LS)), [=] (sycl::nd_item<1> it) {
+                const int n0 = (int) it.get_group (0) * NC, lane = (int) it.get_local_id (0);
+                for (int c = 0; c < NC; ++c) {
+                    float acc[pk::MT];
+                    acc[0] = 0.f;
+                    if (n0 + c < N) pk::lane_partial_t<KIND, SFMT> (codes + (int64_t) (n0 + c) * rb, scales + (int64_t) (n0 + c) * nb, nf4, x, 1, 0, K, G, lane, acc);
+                    red[c * pk::LS + lane] = acc[0];
+                }
+                sycl::group_barrier (it.get_group ());
+                for (int st = pk::LS / 2; st > 0; st >>= 1) {
+                    if (lane < st)
+                        for (int c = 0; c < NC; ++c) red[c * pk::LS + lane] += red[c * pk::LS + lane + st];
+                    sycl::group_barrier (it.get_group ());
+                }
+                if (lane == 0)
+                    for (int c = 0; c < NC; ++c)
+                        if (n0 + c < N) y[n0 + c] = red[c * pk::LS];
+            });
+        });
+        ev.wait ();
+        return elapsed_ms (ev, t0);
+    }
+    double launch_ptr_base (const PackedWeightSycl& w, const float* x, int M, float* y) {
 #define NF_SYCL_CASE(KD) return w.sfmt == 1 ? launch_ptr_t<KD, 1> (w, x, M, y) : launch_ptr_t<KD, 0> (w, x, M, y)
         switch (w.kind) {
             case pk::K_INT8: NF_SYCL_CASE (pk::K_INT8);
