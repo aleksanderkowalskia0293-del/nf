@@ -215,14 +215,17 @@ public:
         for (int nc : cands) {
             double ms = 1e30;
             try {
-                launch_ptr_nc (w, x, y, nc);   // warm-up (JIT / first launch)
+                launch_ptr_nc (w, x, y, nc); // warm-up (JIT / first launch)
                 for (int r = 0; r < 3; ++r) ms = std::min (ms, launch_ptr_nc (w, x, y, nc));
             }
             catch (...) {
                 continue;
             }
             if (nc == 1) base_ms = ms;
-            if (ms < best_ms) { best_ms = ms; best = nc; }
+            if (ms < best_ms) {
+                best_ms = ms;
+                best = nc;
+            }
         }
         if (!(best_ms < 0.9 * base_ms)) best = 1;
         nc_tuned_[key] = best;
@@ -231,10 +234,13 @@ public:
         return best;
     }
     double launch_ptr_nc (const PackedWeightSycl& w, const float* x, float* y, int nc) {
-#define NF_SYCL_NC_CASE(KD, SF)                                                                                          \
-    return nc == 2 ? launch_ptr_nc_t<KD, SF, 2> (w, x, y) : nc == 4 ? launch_ptr_nc_t<KD, SF, 4> (w, x, y) : nc == 8 ? launch_ptr_nc_t<KD, SF, 8> (w, x, y) \
-                                                                       : launch_ptr_base (w, x, 1, y)
-#define NF_SYCL_NC_KIND(KD) if (w.sfmt == 1) { NF_SYCL_NC_CASE (KD, 1); } else { NF_SYCL_NC_CASE (KD, 0); }
+#define NF_SYCL_NC_CASE(KD, SF)                                                                            \
+    return nc == 2 ? launch_ptr_nc_t<KD, SF, 2> (w, x, y) : nc == 4 ? launch_ptr_nc_t<KD, SF, 4> (w, x, y) \
+                                                        : nc == 8   ? launch_ptr_nc_t<KD, SF, 8> (w, x, y) \
+                                                                    : launch_ptr_base (w, x, 1, y)
+#define NF_SYCL_NC_KIND(KD)                       \
+    if (w.sfmt == 1) { NF_SYCL_NC_CASE (KD, 1); } \
+    else { NF_SYCL_NC_CASE (KD, 0); }
         switch (w.kind) {
             case pk::K_INT8: NF_SYCL_NC_KIND (pk::K_INT8);
             case pk::K_INT4: NF_SYCL_NC_KIND (pk::K_INT4);
@@ -259,12 +265,9 @@ public:
             sycl::local_accessor<float, 1> red (sycl::range<1> ((size_t) NC * pk::LS), h);
             h.parallel_for<nf_packed_gemm_usm_nc_kernel<KIND, SFMT, NC>> (sycl::nd_range<1> (sycl::range<1> (groups * pk::LS), sycl::range<1> (pk::LS)), [=] (sycl::nd_item<1> it) {
                 const int n0 = (int) it.get_group (0) * NC, lane = (int) it.get_local_id (0);
-                for (int c = 0; c < NC; ++c) {
-                    float acc[pk::MT];
-                    acc[0] = 0.f;
-                    if (n0 + c < N) pk::lane_partial_t<KIND, SFMT> (codes + (int64_t) (n0 + c) * rb, scales + (int64_t) (n0 + c) * nb, nf4, x, 1, 0, K, G, lane, acc);
-                    red[c * pk::LS + lane] = acc[0];
-                }
+                float acc[NC]; // one load of the activation vector per step, shared by the NC columns
+                pk::lane_partial_m1_nc_t<KIND, SFMT, NC> (codes, rb, scales, nb, nf4, x, n0, N, K, G, lane, acc);
+                for (int c = 0; c < NC; ++c) red[c * pk::LS + lane] = acc[c];
                 sycl::group_barrier (it.get_group ());
                 for (int st = pk::LS / 2; st > 0; st >>= 1) {
                     if (lane < st)

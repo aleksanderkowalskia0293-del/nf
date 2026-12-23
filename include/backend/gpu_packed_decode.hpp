@@ -169,6 +169,42 @@ NF_PK_FN void lane_partial_t (const uint8_t* crow, const uint16_t* srow, const f
         }
     }
 }
+// M == 1, NC output columns at once (decode): the activation vector of each step is loaded ONCE and shared by all NC columns, as in the OpenCL NC
+// kernel. Activations are 4x the bytes of int8 weights at M = 1, so reloading them per column (calling lane_partial_t NC times) gained nothing:
+// the 20261222 T4 run measured the first SYCL NC kernels no faster than NC = 1. acc[c] = this lane's partial sum for column n0 + c (0 past N).
+template <int KIND, int SFMT, int NC>
+NF_PK_FN void lane_partial_m1_nc_t (const uint8_t* codes, int64_t rb, const uint16_t* scales, int64_t nb, const float* nf4,
+                                    const float* X, int n0, int N, int K, int G, int lane, float* acc) {
+    for (int c = 0; c < NC; ++c) acc[c] = 0.f;
+    const bool g8 = (G & 7) == 0;
+    const int nc = (N - n0 < NC) ? N - n0 : NC;
+    for (int k = lane * VK; k < K; k += LS * VK) {
+        const bool full = g8 && (k + VK <= K);
+        float xv[VK];
+        if (full)
+            NF_PK_MEMCPY (xv, X + k, sizeof (xv));
+        else
+            for (int j = 0; j < VK; ++j) xv[j] = (k + j < K) ? X[k + j] : 0.f;
+        for (int c = 0; c < nc; ++c) {
+            const uint8_t* crow = codes + (int64_t) (n0 + c) * rb;
+            const uint16_t* srow = scales + (int64_t) (n0 + c) * nb;
+            float w[VK];
+            if (full) {
+                const float s0 = scale_t<SFMT> (srow[k / G]);
+                uint8_t cb[VK];
+                load_codes8<KIND> (crow, k, cb);
+                for (int j = 0; j < VK; ++j) w[j] = decode_t<KIND> (cb[j], nf4) * s0;
+            }
+            else {
+                for (int j = 0; j < VK; ++j) {
+                    const int kj = k + j;
+                    w[j] = kj < K ? decode_t<KIND> (code_at_t<KIND> (crow, kj), nf4) * scale_t<SFMT> (srow[kj / G]) : 0.f;
+                }
+            }
+            for (int j = 0; j < VK; ++j) acc[c] += xv[j] * w[j];
+        }
+    }
+}
 // Runtime-format wrapper (host emulator / tests).
 NF_PK_FN void lane_partial (int kind, int sfmt, const uint8_t* crow, const uint16_t* srow, const float* nf4,
                             const float* X, int M, int m0, int K, int G, int lane, float* acc) {
