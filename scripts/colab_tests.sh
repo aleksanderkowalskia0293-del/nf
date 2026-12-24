@@ -135,9 +135,19 @@ elif stage sycl && [ "${SYCL:-0}" = "1" ]; then
 fi
 
 # ---------------------------------------------------------------- 60-69 model runs (optional)
+# Check the input files once, so that a wrong path gives ONE clear failure instead of one per model step.
+if stage model && [ -n "$MODEL$TOK" ] && { [ ! -r "$MODEL" ] || [ ! -r "$TOK" ]; }; then
+  [ -r "$MODEL" ] || echo "# cannot read MODEL='$MODEL'" | tee -a "$SUM"
+  [ -r "$TOK" ] || echo "# cannot read TOK='$TOK'" | tee -a "$SUM"
+  d="$(dirname "${TOK:-$MODEL}")"; echo "# files in $d:" | tee -a "$SUM"; ls -l "$d" 2>&1 | sed 's/^/#   /' | tee -a "$SUM"
+  printf "%-46s %-6s %8d\n" 60_model_inputs FAIL 0 | tee -a "$SUM"
+  MODEL=""; TOK=""
+fi
 if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli; then
   MP="$MODEL"
-  if python3 -c "import numpy" 2>/dev/null && [ -f tools/converter/quantize_nfw.py ]; then
+  if [[ "$(basename "$MODEL")" == *int8* || "$(basename "$MODEL")" == *int4* ]]; then
+    echo "# MODEL name says it is already quantised: using it as-is" | tee -a "$SUM"
+  elif python3 -c "import numpy" 2>/dev/null && [ -f tools/converter/quantize_nfw.py ]; then
     DST="${MODEL%.nfw}.int8.nfw"
     step 60_quantize_int8 -- python3 tools/converter/quantize_nfw.py "$MODEL" "$DST" --quant int8 && [ -f "$DST" ] && MP="$DST"
   else echo "# no numpy or quantize_nfw.py: using the original model file ($MODEL); packed modes do nothing on an f16 model" | tee -a "$SUM"; fi
@@ -155,7 +165,7 @@ if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli;
     step 68c_cli_sycl_FULL_packed --env NF_MEM_REPORT=1 --env NF_GPU_WEIGHTS=packed -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${P[@]}" --tokens 48 --backend sycl
   fi
   step 67_mem_cpu_ctx2048     --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 16 --backend cpu --ctx 2048
-elif stage model; then
+elif stage model && ! grep -q "^60_model_inputs" "$SUM"; then
   echo "# model runs skipped (set MODEL=<file.nfw> TOK=<file.nft>)" | tee -a "$SUM"
 fi
 
