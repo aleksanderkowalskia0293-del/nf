@@ -12,6 +12,7 @@
 #include <mutex>
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <cstdio>
 #include <cstdint>
 #include <cmath>
@@ -41,6 +42,52 @@
 
 namespace nf {
 namespace backend {
+
+// Per-op wall-time accounting for the GPU backend. NF_PROFILE=1 prints a table when the process exits: calls and total milliseconds per op, with
+// small tensors (< 65536 elements) separated from large ones. Times are host wall-clock around the whole dispatch (upload + launch + readback).
+struct GpuOpProfile {
+    static bool on () {
+        static const bool v = [] { const char* e = std::getenv ("NF_PROFILE"); return e && e[0] == '1'; }();
+        return v;
+    }
+    struct Registry {
+        std::mutex m;
+        std::map<std::string, std::pair<long long, double>> rows;
+        ~Registry () {
+            if (rows.empty ()) return;
+            double total = 0;
+            for (auto const& r : rows) total += r.second.second;
+            std::fprintf (stderr, "[profile] %-22s %8s %11s %9s\n", "op", "calls", "total ms", "ms/call");
+            for (auto const& r : rows)
+                std::fprintf (stderr, "[profile] %-22s %8lld %11.1f %9.4f\n", r.first.c_str (), r.second.first, r.second.second, r.second.second / (double) r.second.first);
+            std::fprintf (stderr, "[profile] %-22s %8s %11.1f\n", "sum of GPU-backend ops", "", total);
+        }
+    };
+    struct Scope {
+        const char* name;
+        bool small;
+        std::chrono::steady_clock::time_point t0;
+        Scope (const char* n, int64_t numel) : name (n), small (numel < 65536) {
+            if (on ()) t0 = std::chrono::steady_clock::now ();
+        }
+        ~Scope () {
+            if (!on ()) return;
+            const double ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now () - t0).count ();
+            static Registry reg;
+            std::lock_guard<std::mutex> lk (reg.m);
+            auto& r = reg.rows[std::string (name) + (small ? " (small)" : " (large)")];
+            ++r.first;
+            r.second += ms;
+        }
+    };
+};
+
+// NF_GPU_MIN_ELEMS=<n>: run layer_norm / softmax / gelu / add on the CPU when the tensor has fewer than n elements (a GPU round trip costs far
+// more than the arithmetic for a single 1024-wide token vector). Default 0 = unchanged behaviour until measured on the target device.
+inline bool gpu_too_small (int64_t numel) {
+    static const long long n = [] { const char* e = std::getenv ("NF_GPU_MIN_ELEMS"); return e ? std::atoll (e) : 0LL; }();
+    return n > 0 && numel < n;
+}
 
 // ---------------------------------------------------------------------------
 // OpenCLBackend  — wraps KernelManager + dispatches real OpenCL kernels
@@ -187,6 +234,7 @@ public:
     }
 
     void gemm_weight (Tensor const& x, Tensor const& W, Tensor& C) const override {
+        GpuOpProfile::Scope prof_scope (x.numel () == W.shape[1] ? "gemm_weight M=1" : "gemm_weight M>1", C.numel ());
 #if defined(NF_USE_OPENCL)
         if (available_ && dispatch_gemm (x, W, C, 1.f, 0.f, false, true, /*b_is_weight=*/true)) return;
 #endif
@@ -270,6 +318,7 @@ public:
 
     void gemm (Tensor const& A, Tensor const& B, Tensor& C,
                float alpha, float beta, bool tA, bool tB) const override {
+        GpuOpProfile::Scope prof_scope ("gemm", C.numel ());
 #if defined(NF_USE_OPENCL)
         if (available_ && dispatch_gemm (A, B, C, alpha, beta, tA, tB)) return;
 #endif
@@ -277,26 +326,30 @@ public:
     }
     void layer_norm (Tensor const& x, Tensor const& w, Tensor const& b,
                      Tensor& out, float eps) const override {
+        GpuOpProfile::Scope prof_scope ("layer_norm", x.numel ());
 #if defined(NF_USE_OPENCL)
-        if (available_ && dispatch_layer_norm (x, w, b, out, eps)) return;
+        if (available_ && !gpu_too_small (x.numel ()) && dispatch_layer_norm (x, w, b, out, eps)) return;
 #endif
         fallback_.layer_norm (x, w, b, out, eps);
     }
     void softmax_inplace (Tensor& t) const override {
+        GpuOpProfile::Scope prof_scope ("softmax", t.numel ());
 #if defined(NF_USE_OPENCL)
-        if (available_ && dispatch_softmax (t)) return;
+        if (available_ && !gpu_too_small (t.numel ()) && dispatch_softmax (t)) return;
 #endif
         fallback_.softmax_inplace (t);
     }
     void gelu_inplace (Tensor& t) const override {
+        GpuOpProfile::Scope prof_scope ("gelu", t.numel ());
 #if defined(NF_USE_OPENCL)
-        if (available_ && dispatch_gelu (t)) return;
+        if (available_ && !gpu_too_small (t.numel ()) && dispatch_gelu (t)) return;
 #endif
         fallback_.gelu_inplace (t);
     }
     void add_inplace (Tensor& dst, Tensor const& src) const override {
+        GpuOpProfile::Scope prof_scope ("add", dst.numel ());
 #if defined(NF_USE_OPENCL)
-        if (available_ && dispatch_add_inplace (dst, src)) return;
+        if (available_ && !gpu_too_small (dst.numel ()) && dispatch_add_inplace (dst, src)) return;
 #endif
         fallback_.add_inplace (dst, src);
     }
@@ -309,6 +362,7 @@ public:
     // per-head view layout ops::sdp_attention's batched path builds via
     // Tensor::from_ptr.
     Tensor sdp_attention (Tensor const& Q, Tensor const& K, Tensor const& V, bool causal) const override {
+        GpuOpProfile::Scope prof_scope ("attention", K.numel ());
 #if defined(NF_USE_OPENCL)
         if (available_) {
             Tensor out;

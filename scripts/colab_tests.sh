@@ -164,6 +164,14 @@ if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli;
     step 68b_cli_sycl_packed      --env NF_MEM_REPORT=1 --env NF_GPU_PACKED=1 -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${P[@]}" --tokens 48 --backend sycl
     step 68c_cli_sycl_FULL_packed --env NF_MEM_REPORT=1 --env NF_GPU_WEIGHTS=packed -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${P[@]}" --tokens 48 --backend sycl
   fi
+  # Longer generation, so that one-off costs (kernel builds, autotuning, weight uploads) do not dominate, plus where the GPU time goes (NF_PROFILE=1)
+  # and the opt-in small-tensor CPU cutoff (NF_GPU_MIN_ELEMS). Compare 69a (CPU) with 69b / 69c.
+  G=(run --model "$MP" --tok "$TOK" --prompt "Write a long story about a lighthouse keeper." --greedy --tokens 200)
+  step 69a_long_cpu               -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend cpu
+  step 69b_long_opencl_profile    --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
+  step 69c_long_opencl_min_elems  --env NF_PROFILE=1 --env NF_GPU_MIN_ELEMS=65536 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
+  step 69d_long_opencl_packed_min --env NF_PROFILE=1 --env NF_GPU_MIN_ELEMS=65536 --env NF_GPU_PACKED=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
+  [ -x "$SYC/nf_cli" ] && step 69e_long_sycl_FULL_packed --env NF_GPU_WEIGHTS=packed -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
   step 67_mem_cpu_ctx2048     --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 16 --backend cpu --ctx 2048
 elif stage model && ! grep -q "^60_model_inputs" "$SUM"; then
   echo "# model runs skipped (set MODEL=<file.nfw> TOK=<file.nft>)" | tee -a "$SUM"
