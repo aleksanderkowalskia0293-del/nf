@@ -176,6 +176,7 @@ public:
     // Packed-decode path for quantised weights (decode / small batch). Opt-in: NF_GPU_PACKED=1, M <= NF_GPU_PACKED_MAX_M (default 16).
     // Weights are uploaded ONCE as codes+scales (no f32 copy). Larger M and everything else returns false -> existing f32 path.
     bool gemm_quant_weight (Tensor const& x, Tensor const& W, Tensor& C) const override {
+        GpuOpProfile::Scope prof_scope ("gemm_quant_weight", C.numel ());
 #if defined(NF_USE_OPENCL)
         static const bool enabled = [] { const char* e = std::getenv("NF_GPU_PACKED"); return e && std::string(e) == "1"; }();
         static const int max_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MAX_M"); int v = e ? std::atoi(e) : 16; return v < 1 ? 16 : v; }();

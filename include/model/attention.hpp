@@ -12,6 +12,7 @@
 #include "rope.hpp"
 #include "kv_cache.hpp"
 #include <string>
+#include <cstdlib>
 #include <vector>
 #include <cstdint>
 #include <stdexcept>
@@ -626,7 +627,14 @@ private:
         bool has_custom_scale = (attention_multiplier != 0.0f);
         float scale = has_custom_scale ? attention_multiplier : 1.f / std::sqrt ((float) d_h);
 
-        if (compute::gpu_active ()) {
+        // With a custom scale the fused GPU kernel cannot be used and the GPU path below issues THREE round trips per head (GEMM, softmax, GEMM).
+        // At decode (T = 1) each is a tiny matrix: a Tesla T4 run of 200 tokens spent 17 of 24 s in these 270,000 calls (NF_PROFILE, 20261224),
+        // ~75 us each against ~1 us of arithmetic. So small attention goes to the CPU path (the same one the CPU backend uses).
+        // NF_GPU_ATTN_MIN_WORK = minimum n_heads * T * ctx_len * d_head to use the GPU per-head path (default 2^24; 0 = always GPU, old behaviour).
+        static const long long attn_min_work = [] { const char* e = std::getenv ("NF_GPU_ATTN_MIN_WORK"); return e ? std::atoll (e) : (1LL << 24); }();
+        const bool gpu_attention = !has_custom_scale || (long long) n_h * T * ctx_len * d_h >= attn_min_work;
+
+        if (compute::gpu_active () && gpu_attention) {
             // The fused kernel's contract (see SYCLBackend/OpenCLBackend
             // dispatch_attention) is the standard 1/sqrt(d_head) scale only,
             // so a custom attention_multiplier must skip it entirely and use
