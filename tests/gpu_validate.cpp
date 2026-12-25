@@ -45,7 +45,7 @@ int main (int argc, char** argv) {
         for (uint8_t sf : {SFMT_F16, SFMT_POW2})
             for (int G : {32, 48})
                 for (int K : {31, 100, 1000})
-                    for (int M : {1, 2, 9, 64}) {
+                    for (int M : {1, 2, 9, 64, 65, 333}) { // 65 / 333: the packed path launches 64 rows at a time
                         const int N = 70;
                         const int64_t rb = quant::row_bytes (dt, K), nb = quant::blocks_per_row (K, G);
                         std::shared_ptr<uint16_t> buf (new uint16_t[(size_t) (quant::payload_bytes (dt, (int64_t) N * K, K, G) + 1) / 2](), std::default_delete<uint16_t[]> ());

@@ -173,14 +173,16 @@ public:
     ~OpenCLBackend () override { release_weights (); }
 #endif
 
-    // Packed-decode path for quantised weights (decode / small batch). ON by default (NF_GPU_PACKED=0 disables), M <= NF_GPU_PACKED_MAX_M (default 16).
+    // Packed-decode path for quantised weights (decode / small batch). ON by default (NF_GPU_PACKED=0 disables), M <= NF_GPU_PACKED_MAX_M (default 4096,
+    // launched in chunks of 64 rows so that no single kernel runs long). Default raised from 16: with a 333-token prompt on a T4 it took 3.0 s and
+    // 0.72 GB peak, against 4.7 s and 1.71 GB at 16 (the f32 path copied 196 weights). NF_GPU_PACKED_MAX_M=16 restores the old split.
     // Default since 20261225: on a Tesla T4 the 200-token run took 4.3 s packed vs 6.1 s f32 with 0.70 vs 2.37 GB peak RAM; on a UHD 620 26.0 vs 35.6 s.
     // Weights are uploaded ONCE as codes+scales (no f32 copy). Larger M and everything else returns false -> existing f32 path.
     bool gemm_quant_weight (Tensor const& x, Tensor const& W, Tensor& C) const override {
         GpuOpProfile::Scope prof_scope ("gemm_quant_weight", C.numel ());
 #if defined(NF_USE_OPENCL)
         static const bool enabled = [] { const char* e = std::getenv("NF_GPU_PACKED"); return !(e && std::string(e) == "0"); }();
-        static const int max_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MAX_M"); int v = e ? std::atoi(e) : 16; return v < 1 ? 16 : v; }();
+        static const int max_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MAX_M"); int v = e ? std::atoi(e) : 4096; return v < 1 ? 4096 : v; }();
         if (!enabled || !available_ || !W.is_quant () || x.ndim () != 2 || W.ndim () != 2 || C.ndim () != 2) return false;
         const int M = x.dim (0), K = x.dim (1), N = W.dim (0);
         static const int min_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MIN_M"); int v = e ? std::atoi(e) : 1; return v < 1 ? 1 : v; }(); // 2 = leave M == 1 to the (faster) f32 GEMV
@@ -219,7 +221,8 @@ public:
                 e.w = packed_->upload (W.qdtype, W.qsfmt, W.qgroup, N, K, W.qcodes, W.qscales);
                 it = packed_cache_.emplace (W.qcodes, std::move (e)).first;
             }
-            packed_->run (it->second.w, x.data_ptr (), M, C.data_ptr ());
+            for (int r0 = 0; r0 < M; r0 += 64) // bounded kernel duration (Windows GPU watchdog) and the validated row range per launch
+                packed_->run (it->second.w, x.data_ptr () + (size_t) r0 * K, M - r0 < 64 ? M - r0 : 64, C.data_ptr () + (size_t) r0 * N);
             ++packed_calls_;
             return true;
         }

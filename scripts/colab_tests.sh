@@ -100,7 +100,7 @@ if stage bench && need_exe bench_qgemm 40_bench_qgemm; then
   step 41_bench_opencl_gemm_auto    --env NF_GPU_GEMM_VERBOSE=1 -- "$(ex bench_qgemm)" --full --gpu opencl   # default: measures tiled vs v2 per shape, logs the choice
   step 42_bench_opencl_gemm_old     --env NF_GPU_GEMM=old -- "$(ex bench_qgemm)" --full --gpu opencl
   step 42b_bench_opencl_gemm_v2     --env NF_GPU_GEMM=v2  -- "$(ex bench_qgemm)" --full --gpu opencl
-  step 43_bench_opencl_packed_M16   --env NF_GPU_PACKED=1 -- "$(ex bench_qgemm)" --full --gpu opencl
+  step 43_bench_opencl_packed_M16   --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=16 -- "$(ex bench_qgemm)" --full --gpu opencl
   step 44_bench_opencl_packed_M64   --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$(ex bench_qgemm)" --full --gpu opencl
   step 44b_bench_opencl_packed_NC_auto --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 --env NF_GPU_GEMM_VERBOSE=1 -- "$(ex bench_qgemm)" --full --gpu opencl   # logs [packed-nc-tune] choices
   step 44c_bench_opencl_packed_NC_tune_off --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 --env NF_GPU_PACKED_NC_TUNE=0 -- "$(ex bench_qgemm)" --full --gpu opencl
@@ -180,6 +180,11 @@ if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli;
   # old behaviour (every attention head as three GPU round trips), for comparison with 69b
   step 69g_long_opencl_new_default  --env NF_PROFILE=1 --env NF_GPU_PACKED= -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
   [ -x "$SYC/nf_cli" ] && step 69h_long_sycl_new_default --env NF_GPU_PACKED= -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
+  # long prompt (~330 tokens): peak RAM and time with the engine default against f32
+  LP="$(python3 -c "print('The lighthouse keeper wrote in his journal about the sea and the weather. '*20)")"
+  LPA=(run --model "$MP" --tok "$TOK" --prompt "$LP" --greedy --tokens 32)
+  step 69i_long_prompt_new_default --env NF_MEM_REPORT=1 --env NF_GPU_PACKED= -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${LPA[@]}" --backend opencl
+  step 69j_long_prompt_f32         --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${LPA[@]}" --backend opencl
   step 69f_long_opencl_attn_on_gpu --env NF_PROFILE=1 --env NF_GPU_ATTN_MIN_WORK=0 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
   [ -x "$SYC/nf_cli" ] && step 69e_long_sycl_FULL_packed --env NF_GPU_WEIGHTS=packed -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
   step 67_mem_cpu_ctx2048     --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 16 --backend cpu --ctx 2048

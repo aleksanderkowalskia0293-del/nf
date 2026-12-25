@@ -624,7 +624,8 @@ public:
     bool gemm_quant_weight (Tensor const& x, Tensor const& W, Tensor& C) const override {
         static const bool full_mode = [] { const char* e = std::getenv("NF_GPU_WEIGHTS"); return e && std::string(e) == "packed"; }();
         static const bool small_mode = [] { const char* e = std::getenv("NF_GPU_PACKED"); return !(e && std::string(e) == "0"); }();
-        static const int max_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MAX_M"); int v = e ? std::atoi(e) : 16; return v < 1 ? 16 : v; }();
+        // default 4096 (launched 64 rows at a time); in FULL mode 16, so that larger M keeps using the dequantise-to-scratch tiled GEMM (faster there)
+        static const int max_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MAX_M"); const int d = full_mode ? 16 : 4096; int v = e ? std::atoi(e) : d; return v < 1 ? d : v; }();
         static const int min_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MIN_M"); int v = e ? std::atoi(e) : 1; return v < 1 ? 1 : v; }();
         static const size_t scratch_cap = [] { const char* e = std::getenv("NF_GPU_SCRATCH_MB"); long v = e ? std::atol(e) : 2048; return (size_t)(v < 1 ? 2048 : v) * 1048576ull; }();
         if (!(full_mode || small_mode) || !queue_ || !available_ || !W.is_quant () || x.ndim () != 2 || W.ndim () != 2 || C.ndim () != 2) return false;
@@ -671,7 +672,7 @@ public:
                 auto* pA = static_cast<float*> (a_alloc->ptr);
                 auto* pC = static_cast<float*> (c_alloc->ptr);
                 if (small) {
-                    packed_->launch_ptr (pw, pA, M, pC);
+                    for (int r0 = 0; r0 < M; r0 += 64) packed_->launch_ptr (pw, pA + (size_t) r0 * K, M - r0 < 64 ? M - r0 : 64, pC + (size_t) r0 * N);
                 }
                 else {
                     const size_t elems = (size_t) N * (size_t) K;
@@ -686,7 +687,8 @@ public:
                 copy_to_host (C, c_alloc);
             }
             else {
-                packed_->run (pw, x.data_ptr (), M, C.data_ptr ()); // buffer mode (no USM): small M only (checked above)
+                for (int r0 = 0; r0 < M; r0 += 64) // buffer mode (no USM): M <= max_m checked above
+                    packed_->run (pw, x.data_ptr () + (size_t) r0 * K, M - r0 < 64 ? M - r0 : 64, C.data_ptr () + (size_t) r0 * N);
             }
             ++packed_calls_;
             return true;

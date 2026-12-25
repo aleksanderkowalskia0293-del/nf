@@ -122,7 +122,7 @@ int main (int argc, char** argv) {
             const double med = t[t.size () / 2];
             const bool fused = simd::qgemm_choose (dt, G, K, M) == simd::QPath::Fused;
             const char* pe = std::getenv ("NF_GPU_PACKED");
-            const int pm = std::getenv ("NF_GPU_PACKED_MAX_M") ? std::atoi (std::getenv ("NF_GPU_PACKED_MAX_M")) : 16;
+            const int pm = std::getenv ("NF_GPU_PACKED_MAX_M") ? std::atoi (std::getenv ("NF_GPU_PACKED_MAX_M")) : 4096;
             const char* pw = std::getenv ("NF_GPU_WEIGHTS");
             const bool full_pk = pw && std::string (pw) == "packed";
             const bool gpu_packed = !gpu.empty () && ((full_pk && (M <= pm || gpu == "sycl")) || (!(pe && std::string (pe) == "0") && M <= pm));
