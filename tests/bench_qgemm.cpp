@@ -125,7 +125,7 @@ int main (int argc, char** argv) {
             const int pm = std::getenv ("NF_GPU_PACKED_MAX_M") ? std::atoi (std::getenv ("NF_GPU_PACKED_MAX_M")) : 16;
             const char* pw = std::getenv ("NF_GPU_WEIGHTS");
             const bool full_pk = pw && std::string (pw) == "packed";
-            const bool gpu_packed = !gpu.empty () && ((full_pk && (M <= pm || gpu == "sycl")) || (pe && std::string (pe) == "1" && M <= pm));
+            const bool gpu_packed = !gpu.empty () && ((full_pk && (M <= pm || gpu == "sycl")) || (!(pe && std::string (pe) == "0") && M <= pm));
             std::printf ("| %s | %d | %s | %.3f | %.3f | %.3f | %.1f | %.2f |\n", dtype_name (dt), M, !gpu.empty () ? (gpu_packed ? "gpu packed" : "gpu f32") : (fused ? "fused" : "dequant+gemm"), med, t.front (), t.back (),
                          100.0 * (t.back () - t.front ()) / med, packed_bytes / (med * 1e6));
         }

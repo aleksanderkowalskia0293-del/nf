@@ -45,6 +45,9 @@ if [ -d "$SYC" ]; then
   export PATH="$DPCPP_HOME/bin:$PATH" LD_LIBRARY_PATH="$DPCPP_HOME/lib:${LD_LIBRARY_PATH:-}"
   nvidia-smi -L >/dev/null 2>&1 && : "${ONEAPI_DEVICE_SELECTOR:=${SYCL_DEVICE:-cuda:gpu}}" && export ONEAPI_DEVICE_SELECTOR
 fi
+# Packed quantised weights are now the engine DEFAULT. The steps below were written when f32 was the default and compare the two, so keep them
+# meaning the same thing: f32 unless a step sets NF_GPU_PACKED itself. Steps named *_new_default run with the engine default (empty value).
+export NF_GPU_PACKED=0
 # ---------------------------------------------------------------- 00 system
 step 00_system_info -- bash -c 'lscpu; echo; grep -o -w -E "avx|avx2|fma|f16c|avx512f|avx512vl|avx512_vnni|avx_vnni" /proc/cpuinfo | sort -u | tr "\n" " "; echo; free -h; echo; nvidia-smi 2>&1 | head -15; echo; clinfo -l 2>&1; echo; g++ --version | head -1; cmake --version | head -1'
 GPU_OCL=0; clinfo -l 2>/dev/null | grep -q -i -E "nvidia|intel\(r\) .*graphics|amd" && GPU_OCL=1
@@ -52,7 +55,7 @@ GPU_OCL=0; clinfo -l 2>/dev/null | grep -q -i -E "nvidia|intel\(r\) .*graphics|a
 
 # ---------------------------------------------------------------- 01-08 ctest + env matrix (CPU kernels, formats, engine)
 if stage ctest; then
-step 01_ctest_all -- ctest --test-dir "$B" --output-on-failure --timeout 900
+step 01_ctest_all --env NF_GPU_PACKED= -- ctest --test-dir "$B" --output-on-failure --timeout 900
 if [ "$QUICK" != 1 ]; then
   step 02_ctest_NF_QGEMM=off      --env NF_QGEMM=off      -- ctest --test-dir "$B" --output-on-failure --timeout 900
   step 03_ctest_NF_QK_ISA=avx1    --env NF_QK_ISA=avx1    -- ctest --test-dir "$B" --output-on-failure --timeout 900
@@ -70,6 +73,7 @@ if stage validate && need_exe gpu_validate 10_gpu_validate; then
   step 11_validate_opencl_gemm_old     --need-result --env NF_GPU_GEMM=old -- "$(ex gpu_validate)" opencl
   step 11b_validate_opencl_gemm_v2     --need-result --env NF_GPU_GEMM=v2  -- "$(ex gpu_validate)" opencl
   step 11c_validate_opencl_gemm_auto_verbose --need-result --env NF_GPU_GEMM_VERBOSE=1 -- "$(ex gpu_validate)" opencl
+  step 11d_validate_opencl_new_default --need-result --env NF_GPU_PACKED= -- "$(ex gpu_validate)" opencl
   step 12_validate_opencl_packed       --need-result --env NF_GPU_PACKED=1 -- "$(ex gpu_validate)" opencl
   step 13_validate_opencl_packed_M64   --need-result --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$(ex gpu_validate)" opencl
   if [ "$QUICK" != 1 ]; then
@@ -115,6 +119,7 @@ fi
 if stage sycl && [ -x "$SYC/gpu_validate" ]; then
   step 70_sycl_devices -- bash -c "echo ONEAPI_DEVICE_SELECTOR=${ONEAPI_DEVICE_SELECTOR:-unset}; $DPCPP_HOME/bin/dpsycl-ls 2>&1"
   step 71_validate_sycl_default        --need-result -- "$SYC/gpu_validate" sycl
+  step 71b_validate_sycl_new_default   --need-result --env NF_GPU_PACKED= -- "$SYC/gpu_validate" sycl
   step 72_validate_sycl_packed         --need-result --env NF_GPU_PACKED=1 -- "$SYC/gpu_validate" sycl
   step 73_validate_sycl_packed_M64     --need-result --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$SYC/gpu_validate" sycl
   step 74_validate_sycl_FULL_packed    --need-result --env NF_GPU_WEIGHTS=packed -- "$SYC/gpu_validate" sycl
@@ -155,6 +160,7 @@ if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli;
   # run with peak RSS (GNU time) so the memory numbers are comparable with the Windows runs
   step 61_cli_cpu             --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 48 --backend cpu
   step 62_cli_opencl_default  --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 48 --backend opencl
+  step 62b_cli_opencl_new_default --env NF_MEM_REPORT=1 --env NF_GPU_PACKED= -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 48 --backend opencl
   step 63_cli_opencl_packed   --env NF_MEM_REPORT=1 --env NF_GPU_PACKED=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 48 --backend opencl
   step 64_cli_opencl_gemm_old --env NF_MEM_REPORT=1 --env NF_GPU_GEMM=old -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 48 --backend opencl
   step 65_mem_opencl_kv_f16   --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 16 --backend opencl --kv-cache f16
@@ -172,6 +178,8 @@ if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli;
   step 69c_long_opencl_min_elems  --env NF_PROFILE=1 --env NF_GPU_MIN_ELEMS=65536 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
   step 69d_long_opencl_packed_min --env NF_PROFILE=1 --env NF_GPU_MIN_ELEMS=65536 --env NF_GPU_PACKED=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
   # old behaviour (every attention head as three GPU round trips), for comparison with 69b
+  step 69g_long_opencl_new_default  --env NF_PROFILE=1 --env NF_GPU_PACKED= -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
+  [ -x "$SYC/nf_cli" ] && step 69h_long_sycl_new_default --env NF_GPU_PACKED= -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
   step 69f_long_opencl_attn_on_gpu --env NF_PROFILE=1 --env NF_GPU_ATTN_MIN_WORK=0 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
   [ -x "$SYC/nf_cli" ] && step 69e_long_sycl_FULL_packed --env NF_GPU_WEIGHTS=packed -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
   step 67_mem_cpu_ctx2048     --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 16 --backend cpu --ctx 2048

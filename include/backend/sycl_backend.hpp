@@ -169,7 +169,7 @@ public:
             << "\n  softmax_inplace : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
             << "\n  gelu_inplace    : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
             << "\n  add_inplace     : " << (queue_ ? (dev_upper + " (SYCL kernel)") : "CPU (fallback — no active queue)")
-            << "\n  packed quant gemm: " << (packed_weights_complete () ? "FULL (no f32 weight copy; NF_GPU_WEIGHTS=packed)" : (std::getenv ("NF_GPU_PACKED") && std::string (std::getenv ("NF_GPU_PACKED")) == "1" ? "ENABLED" : "off (set NF_GPU_PACKED=1 or NF_GPU_WEIGHTS=packed)"))
+            << "\n  packed quant gemm: " << (packed_weights_complete () ? "FULL (no f32 weight copy; NF_GPU_WEIGHTS=packed)" : (std::getenv ("NF_GPU_PACKED") && std::string (std::getenv ("NF_GPU_PACKED")) == "0" ? "off (NF_GPU_PACKED=0)" : "ENABLED"))
             << " (" << packed_calls_.load () << " packed launches, " << packed_fail_.load () << " fallbacks)"
             << "\n  attention (fused): " << (queue_ ? (dev_upper + " (fused flash_attention kernel: QK^T + online softmax + weighted-V in one launch)") : "CPU (fallback — no active queue)");
         return oss.str ();
@@ -615,15 +615,15 @@ public:
         return ops::sdp_attention (Q, K, V, causal);
     }
 
-    // Packed weights on the device (no persistent f32 copy). Two modes, both opt-in:
-    //   NF_GPU_PACKED=1        packed kernel for M <= NF_GPU_PACKED_MAX_M (default 16); larger M takes the unchanged f32 path.
+    // Packed weights on the device (no persistent f32 copy). Two modes: the first is on by default, the second is opt-in:
+    //   default (NF_GPU_PACKED=0 disables): packed kernel for M <= NF_GPU_PACKED_MAX_M (default 16); larger M takes the unchanged f32 path.
     //   NF_GPU_WEIGHTS=packed  FULL mode (USM devices): small M as above, larger M dequantises the weight into one reusable device scratch
     //                          buffer (bit-identical to the host dequantiser) and runs the existing tiled GEMM on it. compute::linear then never
     //                          builds `gpu_f32_weight`; device memory for weights = packed size + one f32 scratch (NF_GPU_SCRATCH_MB, default 2048).
     // Anything not handled returns false (flag off, unsupported shape/device, any device error).
     bool gemm_quant_weight (Tensor const& x, Tensor const& W, Tensor& C) const override {
         static const bool full_mode = [] { const char* e = std::getenv("NF_GPU_WEIGHTS"); return e && std::string(e) == "packed"; }();
-        static const bool small_mode = [] { const char* e = std::getenv("NF_GPU_PACKED"); return e && std::string(e) == "1"; }();
+        static const bool small_mode = [] { const char* e = std::getenv("NF_GPU_PACKED"); return !(e && std::string(e) == "0"); }();
         static const int max_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MAX_M"); int v = e ? std::atoi(e) : 16; return v < 1 ? 16 : v; }();
         static const int min_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MIN_M"); int v = e ? std::atoi(e) : 1; return v < 1 ? 1 : v; }();
         static const size_t scratch_cap = [] { const char* e = std::getenv("NF_GPU_SCRATCH_MB"); long v = e ? std::atol(e) : 2048; return (size_t)(v < 1 ? 2048 : v) * 1048576ull; }();
