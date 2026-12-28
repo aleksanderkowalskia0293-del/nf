@@ -74,6 +74,7 @@ if stage validate && need_exe gpu_validate 10_gpu_validate; then
   step 11b_validate_opencl_gemm_v2     --need-result --env NF_GPU_GEMM=v2  -- "$(ex gpu_validate)" opencl
   step 11c_validate_opencl_gemm_auto_verbose --need-result --env NF_GPU_GEMM_VERBOSE=1 -- "$(ex gpu_validate)" opencl
   step 11d_validate_opencl_new_default --need-result --env NF_GPU_PACKED= -- "$(ex gpu_validate)" opencl
+  step 11e_validate_opencl_grouped --need-result --env NF_GPU_PACKED= --env NF_GEMV_GROUP=1 -- "$(ex gpu_validate)" opencl
   step 12_validate_opencl_packed       --need-result --env NF_GPU_PACKED=1 -- "$(ex gpu_validate)" opencl
   step 13_validate_opencl_packed_M64   --need-result --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$(ex gpu_validate)" opencl
   if [ "$QUICK" != 1 ]; then
@@ -191,6 +192,7 @@ if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli;
     step 69l_long_sycl_no_group     --env NF_GPU_PACKED= --env NF_GEMV_GROUP=0 --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
     step 69m_long_sycl_old_staging  --env NF_GPU_PACKED= --env NF_GEMV_GROUP=0 --env NF_SYCL_DEVICE_USM=0 --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
   fi
+  step 69n_long_opencl_grouped    --env NF_GPU_PACKED= --env NF_GEMV_GROUP=1 --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
   step 69f_long_opencl_attn_on_gpu --env NF_PROFILE=1 --env NF_GPU_ATTN_MIN_WORK=0 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
   [ -x "$SYC/nf_cli" ] && step 69e_long_sycl_FULL_packed --env NF_GPU_WEIGHTS=packed -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
   step 67_mem_cpu_ctx2048     --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 16 --backend cpu --ctx 2048

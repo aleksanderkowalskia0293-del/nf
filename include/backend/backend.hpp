@@ -167,6 +167,10 @@ public:
         static const bool enabled = [] { const char* e = std::getenv ("NF_GPU_PACKED"); return !(e && std::string (e) == "0"); }();
         static const int max_m = [] { const char* e = std::getenv ("NF_GPU_PACKED_MAX_M"); int v = e ? std::atoi (e) : 4096; return v < 1 ? 4096 : v; }();
         static const int min_m = [] { const char* e = std::getenv ("NF_GPU_PACKED_MIN_M"); int v = e ? std::atoi (e) : 1; return v < 1 ? 1 : v; }();
+        // OpenCL: grouping is OPT-IN (NF_GEMV_GROUP=1). Tesla T4, 200 tokens (20261228): 0.54 ms per group against 0.077 ms per single call, 9.8 s vs
+        // 5.3 s end to end. The SYCL backend does gain from grouping and keeps it on.
+        static const bool group = [] { const char* e = std::getenv ("NF_GEMV_GROUP"); return e && std::string (e) == "1"; }();
+        if (!group) return false;
         if (!enabled || !available_ || count < 2 || count > 4 || x.ndim () != 2 || !x.data_ptr ()) return false;
         const int M = x.dim (0), K = x.dim (1);
         if (M < min_m || M > max_m) return false;

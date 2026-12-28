@@ -325,9 +325,10 @@ public:
             throw;
         }
         async_ = false;
+        // The LAST read is blocking (in-order queue: it completes after everything before it), the same wait the single-call path uses, instead of
+        // clFinish: clFinish is the suspected cause of the slow grouped calls on NVIDIA; not yet measured.
         for (int i = 0; i < n; ++i)
-            NF_CL_CHECK (clEnqueueReadBuffer (q, by[i], CL_FALSE, 0, sizeof (float) * (size_t) M * w[i]->N, Y[i], 0, nullptr, nullptr));
-        NF_CL_CHECK (clFinish (q));
+            NF_CL_CHECK (clEnqueueReadBuffer (q, by[i], i == n - 1 ? CL_TRUE : CL_FALSE, 0, sizeof (float) * (size_t) M * w[i]->N, Y[i], 0, nullptr, nullptr));
         clReleaseMemObject (bx);
         for (int i = 0; i < n; ++i) clReleaseMemObject (by[i]);
     }
