@@ -30,6 +30,7 @@
 #if defined(NF_USE_SYCL)
 #  include <sycl/sycl.hpp>
 #  include "sycl_packed_gemm.hpp"
+#  include "gpu_profile.hpp"
 #endif
 
 namespace nf {
@@ -372,6 +373,7 @@ public:
 
     void gemm_impl (Tensor const& A, Tensor const& B, Tensor& C,
                     float alpha, float beta, bool transA, bool transB, bool b_is_weight) const {
+        GpuOpProfile::Scope prof_scope (b_is_weight ? "gemm_weight" : "gemm", C.numel ());
         if (!queue_ || !available_) {
             fallback_.gemm (A, B, C, alpha, beta, transA, transB);
             return;
@@ -431,6 +433,7 @@ public:
 
     void layer_norm (Tensor const& x, Tensor const& w, Tensor const& b,
                      Tensor& out, float eps) const override {
+        GpuOpProfile::Scope prof_scope ("layer_norm", x.numel ());
         if (!queue_ || !available_) {
             fallback_.layer_norm (x, w, b, out, eps);
             return;
@@ -486,6 +489,7 @@ public:
     }
 
     void softmax_inplace (Tensor& t) const override {
+        GpuOpProfile::Scope prof_scope ("softmax", t.numel ());
         if (!queue_ || !available_) {
             fallback_.softmax_inplace (t);
             return;
@@ -533,6 +537,7 @@ public:
     }
 
     void gelu_inplace (Tensor& t) const override {
+        GpuOpProfile::Scope prof_scope ("gelu", t.numel ());
         if (!queue_ || !available_) {
             fallback_.gelu_inplace (t);
             return;
@@ -561,6 +566,7 @@ public:
     }
 
     void add_inplace (Tensor& dst, Tensor const& src) const override {
+        GpuOpProfile::Scope prof_scope ("add", dst.numel ());
         if (!queue_ || !available_) {
             fallback_.add_inplace (dst, src);
             return;
@@ -597,6 +603,7 @@ public:
     // Tensor::from_ptr, and matches what AttentionBlock::sdp_heads passes
     // to OpenCLBackend's equivalent method.
     Tensor sdp_attention (Tensor const& Q, Tensor const& K, Tensor const& V, bool causal) const override {
+        GpuOpProfile::Scope prof_scope ("attention", K.numel ());
         if (queue_ && available_) {
             try {
                 Tensor out;
@@ -621,25 +628,59 @@ public:
     //                          buffer (bit-identical to the host dequantiser) and runs the existing tiled GEMM on it. compute::linear then never
     //                          builds `gpu_f32_weight`; device memory for weights = packed size + one f32 scratch (NF_GPU_SCRATCH_MB, default 2048).
     // Anything not handled returns false (flag off, unsupported shape/device, any device error).
-    bool gemm_quant_weight (Tensor const& x, Tensor const& W, Tensor& C) const override {
-        static const bool full_mode = [] { const char* e = std::getenv("NF_GPU_WEIGHTS"); return e && std::string(e) == "packed"; }();
-        static const bool small_mode = [] { const char* e = std::getenv("NF_GPU_PACKED"); return !(e && std::string(e) == "0"); }();
-        // default 4096 (launched 64 rows at a time); in FULL mode 16, so that larger M keeps using the dequantise-to-scratch tiled GEMM (faster there)
-        static const int max_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MAX_M"); const int d = full_mode ? 16 : 4096; int v = e ? std::atoi(e) : d; return v < 1 ? d : v; }();
-        static const int min_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MIN_M"); int v = e ? std::atoi(e) : 1; return v < 1 ? 1 : v; }();
-        static const size_t scratch_cap = [] { const char* e = std::getenv("NF_GPU_SCRATCH_MB"); long v = e ? std::atol(e) : 2048; return (size_t)(v < 1 ? 2048 : v) * 1048576ull; }();
-        if (!(full_mode || small_mode) || !queue_ || !available_ || !W.is_quant () || x.ndim () != 2 || W.ndim () != 2 || C.ndim () != 2) return false;
-        const int M = x.dim (0), K = x.dim (1), N = W.dim (0);
-        if (M < min_m || W.dim (1) != K || C.dim (0) != M || C.dim (1) != N || !x.data_ptr () || !C.data_ptr ()) return false;
-        try {
-            std::lock_guard<std::mutex> lk (packed_mtx_);
-            if (!packed_) {
-                packed_.reset (new SyclPackedGemm (*queue_, /*want_usm=*/true));
-                packed_ok_ = packed_->kernels_compatible ();
+    // Packed activations are staged through DEVICE memory with explicit copies. Shared USM (the previous staging) migrates pages between host
+    // and GPU on every call, which costs far more than a 1024-wide GEMV. NF_SYCL_DEVICE_USM=0 restores it.
+    static bool device_staging () {
+        static const bool on = [] { const char* e = std::getenv ("NF_SYCL_DEVICE_USM"); return !(e && e[0] == '0'); }();
+        return on;
+    }
+    struct DeviceBuf {
+        float* p = nullptr;
+        size_t cap = 0;
+        std::optional<sycl::queue> q;
+        float* get (sycl::queue const& queue, size_t need) {
+            if (need > cap) {
+                if (p) {
+                    q->wait ();
+                    sycl::free (p, *q);
+                }
+                q.emplace (queue);
+                p = sycl::malloc_device<float> (need, *q);
+                cap = p ? need : 0;
+                if (!p) throw std::runtime_error ("SYCL: device allocation failed");
             }
-            if (!packed_ok_) return false; // no device images / unsupported device: use the f32 path
-            const bool small = M <= max_m;
-            if (!small && !(full_mode && packed_->usm ())) return false;
+            return p;
+        }
+        ~DeviceBuf () {
+            if (p) {
+                try {
+                    q->wait ();
+                    sycl::free (p, *q);
+                }
+                catch (...) {
+                }
+            }
+        }
+    };
+    mutable DeviceBuf dev_x_, dev_y_[4];
+
+    // n weights, one input, one wait (the queue is in-order). packed_mtx_ must be held.
+    void run_packed_device (PackedWeightSycl const* const* w, int n, Tensor const& x, Tensor* const* C) const {
+        const int M = x.dim (0), K = x.dim (1);
+        sycl::queue q = *queue_;
+        float* dx = dev_x_.get (q, (size_t) M * K);
+        q.memcpy (dx, x.data_ptr (), (size_t) M * K * sizeof (float));
+        for (int i = 0; i < n; ++i) {
+            const int N = C[i]->dim (1);
+            float* dy = dev_y_[i].get (q, (size_t) M * N);
+            for (int r0 = 0; r0 < M; r0 += 64) packed_->launch_ptr_async (*w[i], dx + (size_t) r0 * K, M - r0 < 64 ? M - r0 : 64, dy + (size_t) r0 * N);
+            q.memcpy (C[i]->data_ptr (), dy, (size_t) M * N * sizeof (float));
+        }
+        q.wait_and_throw ();
+    }
+
+    // Looks up (or uploads) the packed device copy of W. packed_mtx_ must be held and packed_ must exist.
+    auto packed_entry (Tensor const& W, int N, int K) const {
             auto it = packed_cache_.find (W.qcodes);
             const bool hit = it != packed_cache_.end () && it->second.scales == W.qscales && it->second.w.N == N && it->second.w.K == K &&
                              (!it->second.has_owner || !it->second.owner.expired ());
@@ -662,7 +703,67 @@ public:
                 e.w = packed_->upload (W.qdtype, W.qsfmt, W.qgroup, N, K, W.qcodes, W.qscales);
                 it = packed_cache_.emplace (W.qcodes, std::move (e)).first;
             }
+        return it;
+    }
+
+    bool gemm_quant_multi (Tensor const& x, Tensor const* const* W, Tensor* const* C, int count) const override {
+        static const bool enabled = [] { const char* e = std::getenv ("NF_GPU_PACKED"); return !(e && std::string (e) == "0"); }();
+        static const int max_m = [] { const char* e = std::getenv ("NF_GPU_PACKED_MAX_M"); int v = e ? std::atoi (e) : 4096; return v < 1 ? 4096 : v; }();
+        static const bool full_mode = [] { const char* e = std::getenv ("NF_GPU_WEIGHTS"); return e && std::string (e) == "packed"; }();
+        if (!(enabled || full_mode) || !device_staging () || !queue_ || !available_ || count < 2 || count > 4 || x.ndim () != 2 || !x.data_ptr ()) return false;
+        const int M = x.dim (0), K = x.dim (1);
+        if (M > (full_mode ? 16 : max_m)) return false;
+        for (int i = 0; i < count; ++i)
+            if (!W[i]->is_quant () || W[i]->ndim () != 2 || W[i]->dim (1) != K || C[i]->dim (0) != M || C[i]->dim (1) != W[i]->dim (0) || !C[i]->data_ptr ()) return false;
+        GpuOpProfile::Scope prof_scope ("gemm_quant_multi", (int64_t) M * C[0]->dim (1));
+        try {
+            std::lock_guard<std::mutex> lk (packed_mtx_);
+            if (!packed_ || !packed_->usm ()) return false; // the first single call creates it
+            PackedWeightSycl ws[4];
+            PackedWeightSycl const* wp[4];
+            for (int i = 0; i < count; ++i) {
+                ws[i] = packed_entry (*W[i], W[i]->dim (0), K)->second.w;
+                wp[i] = &ws[i];
+            }
+            run_packed_device (wp, count, x, C);
+            packed_calls_ += count;
+            return true;
+        }
+        catch (std::exception const&) {
+            ++packed_fail_;
+            return false;
+        }
+    }
+
+    bool gemm_quant_weight (Tensor const& x, Tensor const& W, Tensor& C) const override {
+        GpuOpProfile::Scope prof_scope ("gemm_quant_weight", C.numel ());
+        static const bool full_mode = [] { const char* e = std::getenv("NF_GPU_WEIGHTS"); return e && std::string(e) == "packed"; }();
+        static const bool small_mode = [] { const char* e = std::getenv("NF_GPU_PACKED"); return !(e && std::string(e) == "0"); }();
+        // default 4096 (launched 64 rows at a time); in FULL mode 16, so that larger M keeps using the dequantise-to-scratch tiled GEMM (faster there)
+        static const int max_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MAX_M"); const int d = full_mode ? 16 : 4096; int v = e ? std::atoi(e) : d; return v < 1 ? d : v; }();
+        static const int min_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MIN_M"); int v = e ? std::atoi(e) : 1; return v < 1 ? 1 : v; }();
+        static const size_t scratch_cap = [] { const char* e = std::getenv("NF_GPU_SCRATCH_MB"); long v = e ? std::atol(e) : 2048; return (size_t)(v < 1 ? 2048 : v) * 1048576ull; }();
+        if (!(full_mode || small_mode) || !queue_ || !available_ || !W.is_quant () || x.ndim () != 2 || W.ndim () != 2 || C.ndim () != 2) return false;
+        const int M = x.dim (0), K = x.dim (1), N = W.dim (0);
+        if (M < min_m || W.dim (1) != K || C.dim (0) != M || C.dim (1) != N || !x.data_ptr () || !C.data_ptr ()) return false;
+        try {
+            std::lock_guard<std::mutex> lk (packed_mtx_);
+            if (!packed_) {
+                packed_.reset (new SyclPackedGemm (*queue_, /*want_usm=*/true));
+                packed_ok_ = packed_->kernels_compatible ();
+            }
+            if (!packed_ok_) return false; // no device images / unsupported device: use the f32 path
+            const bool small = M <= max_m;
+            if (!small && !(full_mode && packed_->usm ())) return false;
+            auto it = packed_entry (W, N, K);
             const PackedWeightSycl& pw = it->second.w;
+            if (packed_->usm () && small && device_staging ()) {
+                PackedWeightSycl const* one[1] = {&pw};
+                Tensor* out[1] = {&C};
+                run_packed_device (one, 1, x, out);
+                ++packed_calls_;
+                return true;
+            }
             if (packed_->usm ()) {
                 // activations / output live in the backend's shared-USM allocations (same staging as gemm())
                 auto* a_alloc = ensure_allocation_for (x);

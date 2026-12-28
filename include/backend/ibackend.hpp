@@ -72,6 +72,9 @@ struct IBackend {
     // Optional: C[M,N] = x[M,K] * W[N,K]^T with W a QUANTISED weight kept packed on the device (no f32 copy). Returns false
     // when this backend/shape/config does not handle it, and the caller falls back to the f32 path. Default: not handled.
     virtual bool gemm_quant_weight (Tensor const& /*x*/, Tensor const& /*W*/, Tensor& /*C*/) const { return false; }
+    // Optional: count quantised GEMVs that SHARE the input x (q/k/v projections, SwiGLU up + gate): C[i] = x * W[i]^T. A backend that handles it
+    // uploads x once and waits once for all results. Returns false (nothing written that matters) when not handled; the caller then does them one by one.
+    virtual bool gemm_quant_multi (Tensor const& /*x*/, Tensor const* const* /*W*/, Tensor* const* /*C*/, int /*count*/) const { return false; }
     // True when gemm_quant_weight handles EVERY batch size for quantised weights on this backend (full packed mode, NF_GPU_WEIGHTS=packed).
     // compute::linear then never materialises the persistent f32 copy of quantised weights (`gpu_f32_weight`).
     virtual bool packed_weights_complete () const { return false; }

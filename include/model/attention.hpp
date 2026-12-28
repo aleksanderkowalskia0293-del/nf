@@ -116,9 +116,12 @@ public:
         // compute::matmul); the transpose stays on CPU (IBackend has no
         // transpose op), so there's still a small CPU step here even in the
         // GPU case.
-        Tensor Q = compute::linear (x, *Wq); // x*Wq^T
-        Tensor K = compute::linear (x, *Wk);
-        Tensor V = compute::linear (x, *Wv);
+        Tensor const* qkv_w[3] = {&*Wq, &*Wk, &*Wv}; // x * W^T for all three: same input, grouped on GPU backends
+        Tensor qkv[3];
+        compute::linear_group (x, qkv_w, qkv, 3);
+        Tensor Q = std::move (qkv[0]);
+        Tensor K = std::move (qkv[1]);
+        Tensor V = std::move (qkv[2]);
 
         // add_bias_inplace has no IBackend equivalent — always CPU.
         if (bq) ops::add_bias_inplace (Q, *bq);
@@ -242,9 +245,12 @@ public:
                 throw std::runtime_error ("AttentionBlock::forward_batch: spans do not cover input rows");
         }
 
-        Tensor Q = compute::linear (x, *Wq);
-        Tensor K = compute::linear (x, *Wk);
-        Tensor V = compute::linear (x, *Wv);
+        Tensor const* qkv_w[3] = {&*Wq, &*Wk, &*Wv}; // x * W^T for all three: same input, grouped on GPU backends
+        Tensor qkv[3];
+        compute::linear_group (x, qkv_w, qkv, 3);
+        Tensor Q = std::move (qkv[0]);
+        Tensor K = std::move (qkv[1]);
+        Tensor V = std::move (qkv[2]);
         if (bq) ops::add_bias_inplace (Q, *bq);
         if (bk) ops::add_bias_inplace (K, *bk);
         if (bv) ops::add_bias_inplace (V, *bv);

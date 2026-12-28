@@ -111,6 +111,53 @@ int main (int argc, char** argv) {
         const size_t p = c.find ("packed quant gemm");
         if (p != std::string::npos) std::printf ("  %s\n", c.substr (p, c.find ('\n', p) - p).c_str ());
     }
+    // Grouped projections (compute::linear_group): 3 quantised weights of different heights sharing one input, every format, M around the
+    // 64-row launch size. A backend that does not group runs them one by one, so the same reference applies.
+    for (uint8_t dt : kQ)
+        for (int M : {1, 9, 64, 70}) {
+            const int K = 100, G = 32, Ns[3] = {70, 17, 33};
+            std::mt19937 r (100 + M);
+            std::normal_distribution<float> nd (0, 1);
+            Tensor W[3];
+            std::vector<float> wd[3];
+            for (int i = 0; i < 3; ++i) {
+                const int N = Ns[i];
+                const int64_t rb = quant::row_bytes (dt, K), nb = quant::blocks_per_row (K, G);
+                std::shared_ptr<uint16_t> buf (new uint16_t[(size_t) (quant::payload_bytes (dt, (int64_t) N * K, K, G) + 1) / 2](), std::default_delete<uint16_t[]> ());
+                uint8_t* codes = reinterpret_cast<uint8_t*> (buf.get ());
+                uint16_t* scales = reinterpret_cast<uint16_t*> (codes + quant::code_bytes (dt, N, K));
+                std::vector<float> row (K);
+                wd[i].resize ((size_t) N * K);
+                for (int n = 0; n < N; ++n) {
+                    for (auto& v : row) v = nd (r);
+                    quant::quantize_row (dt, row.data (), K, G, codes + n * rb, scales + n * nb, SFMT_F16);
+                    quant::dequant_row (dt, codes + n * rb, scales + n * nb, K, G, wd[i].data () + (size_t) n * K, SFMT_F16);
+                }
+                W[i] = Tensor::from_quant_ptr (dt, G, codes, scales, Shape{N, K}, buf, SFMT_F16);
+            }
+            Tensor A = Tensor::uninit (Shape{M, K});
+            for (int64_t i = 0; i < A.numel (); ++i) A.data_ptr ()[i] = nd (r);
+            Tensor const* wp[3] = {&W[0], &W[1], &W[2]};
+            Tensor out[3];
+            for (int pass = 0; pass < 2; ++pass) { // the second pass runs after the backend's packed state certainly exists
+                compute::linear_group (A, wp, out, 3);
+                for (int i = 0; i < 3; ++i)
+                    for (int m = 0; m < M; ++m)
+                        for (int n = 0; n < Ns[i]; ++n) {
+                            double sum = 0, a = 0;
+                            for (int k2 = 0; k2 < K; ++k2) {
+                                const double t = (double) A.data_ptr ()[(size_t) m * K + k2] * wd[i][(size_t) n * K + k2];
+                                sum += t;
+                                a += std::fabs (t);
+                            }
+                            const double e = std::fabs (out[i].data_ptr ()[(size_t) m * Ns[i] + n] - sum) / std::max (a, 1e-30);
+                            worst = std::max (worst, e);
+                            ++checked;
+                            if (!(e <= 1e-5) && bad++ < 5) std::printf ("  FAIL group %s M=%d weight %d err=%.3g\n", dtype_name (dt), M, i, e);
+                        }
+            }
+        }
+
     std::printf ("%s: %d outputs checked, worst normalised error %.3e, %d failures -> %s\n", which.c_str (), checked, worst, bad, bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
 }

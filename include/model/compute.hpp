@@ -145,6 +145,25 @@ inline Tensor linear (Tensor const& x, Tensor const& W) {
     return C;
 }
 
+// Several linear layers applied to the SAME input. With quantised weights on a GPU the backend can share one upload of x and one wait
+// (NF_GEMV_GROUP=0 disables); otherwise this is exactly n calls of linear().
+inline void linear_group (Tensor const& x, Tensor const* const* W, Tensor* out, int n) {
+    static const bool group = [] { const char* e = std::getenv ("NF_GEMV_GROUP"); return !(e && e[0] == '0'); }();
+    if (group && n > 1 && n <= 4 && gpu_active ()) {
+        bool quant = true;
+        for (int i = 0; i < n; ++i) quant = quant && W[i]->is_quant ();
+        if (quant) {
+            Tensor* C[4];
+            for (int i = 0; i < n; ++i) {
+                out[i] = Tensor::uninit (Shape{x.dim (0), W[i]->dim (0)});
+                C[i] = &out[i];
+            }
+            if (nf::backend::active_backend ().gemm_quant_multi (x, W, C, n)) return;
+        }
+    }
+    for (int i = 0; i < n; ++i) out[i] = linear (x, *W[i]);
+}
+
 // h *= silu(g) in one pass (SwiGLU).
 // (IBackend has no SiLU, so this always runs on CPU like ops::silu_inplace did.)
 inline void silu_mul_inplace (Tensor& h, Tensor const& g) { ops::silu_mul_inplace (h, g); }

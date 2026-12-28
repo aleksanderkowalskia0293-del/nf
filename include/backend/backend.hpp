@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <map>
+#include "gpu_profile.hpp"
 #include <cstdio>
 #include <cstdint>
 #include <cmath>
@@ -43,51 +44,6 @@
 namespace nf {
 namespace backend {
 
-// Per-op wall-time accounting for the GPU backend. NF_PROFILE=1 prints a table when the process exits: calls and total milliseconds per op, with
-// small tensors (< 65536 elements) separated from large ones. Times are host wall-clock around the whole dispatch (upload + launch + readback).
-struct GpuOpProfile {
-    static bool on () {
-        static const bool v = [] { const char* e = std::getenv ("NF_PROFILE"); return e && e[0] == '1'; }();
-        return v;
-    }
-    struct Registry {
-        std::mutex m;
-        std::map<std::string, std::pair<long long, double>> rows;
-        ~Registry () {
-            if (rows.empty ()) return;
-            double total = 0;
-            for (auto const& r : rows) total += r.second.second;
-            std::fprintf (stderr, "[profile] %-22s %8s %11s %9s\n", "op", "calls", "total ms", "ms/call");
-            for (auto const& r : rows)
-                std::fprintf (stderr, "[profile] %-22s %8lld %11.1f %9.4f\n", r.first.c_str (), r.second.first, r.second.second, r.second.second / (double) r.second.first);
-            std::fprintf (stderr, "[profile] %-22s %8s %11.1f\n", "sum of GPU-backend ops", "", total);
-        }
-    };
-    struct Scope {
-        const char* name;
-        bool small;
-        std::chrono::steady_clock::time_point t0;
-        Scope (const char* n, int64_t numel) : name (n), small (numel < 65536) {
-            if (on ()) t0 = std::chrono::steady_clock::now ();
-        }
-        ~Scope () {
-            if (!on ()) return;
-            const double ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now () - t0).count ();
-            static Registry reg;
-            std::lock_guard<std::mutex> lk (reg.m);
-            auto& r = reg.rows[std::string (name) + (small ? " (small)" : " (large)")];
-            ++r.first;
-            r.second += ms;
-        }
-    };
-};
-
-// NF_GPU_MIN_ELEMS=<n>: run layer_norm / softmax / gelu / add on the CPU when the tensor has fewer than n elements (a GPU round trip costs far
-// more than the arithmetic for a single 1024-wide token vector). Default 0 = unchanged behaviour until measured on the target device.
-inline bool gpu_too_small (int64_t numel) {
-    static const long long n = [] { const char* e = std::getenv ("NF_GPU_MIN_ELEMS"); return e ? std::atoll (e) : 0LL; }();
-    return n > 0 && numel < n;
-}
 
 // ---------------------------------------------------------------------------
 // OpenCLBackend  — wraps KernelManager + dispatches real OpenCL kernels
@@ -178,26 +134,9 @@ public:
     // 0.72 GB peak, against 4.7 s and 1.71 GB at 16 (the f32 path copied 196 weights). NF_GPU_PACKED_MAX_M=16 restores the old split.
     // Default since 20261225: on a Tesla T4 the 200-token run took 4.3 s packed vs 6.1 s f32 with 0.70 vs 2.37 GB peak RAM; on a UHD 620 26.0 vs 35.6 s.
     // Weights are uploaded ONCE as codes+scales (no f32 copy). Larger M and everything else returns false -> existing f32 path.
-    bool gemm_quant_weight (Tensor const& x, Tensor const& W, Tensor& C) const override {
-        GpuOpProfile::Scope prof_scope ("gemm_quant_weight", C.numel ());
 #if defined(NF_USE_OPENCL)
-        static const bool enabled = [] { const char* e = std::getenv("NF_GPU_PACKED"); return !(e && std::string(e) == "0"); }();
-        static const int max_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MAX_M"); int v = e ? std::atoi(e) : 4096; return v < 1 ? 4096 : v; }();
-        if (!enabled || !available_ || !W.is_quant () || x.ndim () != 2 || W.ndim () != 2 || C.ndim () != 2) return false;
-        const int M = x.dim (0), K = x.dim (1), N = W.dim (0);
-        static const int min_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MIN_M"); int v = e ? std::atoi(e) : 1; return v < 1 ? 1 : v; }(); // 2 = leave M == 1 to the (faster) f32 GEMV
-        if (M < min_m || M > max_m || W.dim (1) != K || C.dim (0) != M || C.dim (1) != N || !x.data_ptr () || !C.data_ptr ()) return false;
-        try {
-            std::lock_guard<std::mutex> lk (packed_mtx_);
-            if (!packed_) packed_.reset (new OpenCLPackedGemm (kernel_manager_.context (), kernel_manager_.queue (), kernel_manager_.device ()));
-            {
-                static const int ls = [] { const char* e = std::getenv("NF_GPU_PACKED_LS"); int v = e ? std::atoi(e) : 64; return (v == 16 || v == 32 || v == 64 || v == 128) ? v : 64; }();
-                packed_->set_ls (ls);
-            }
-            {
-                static const int nc = [] { const char* e = std::getenv("NF_GPU_PACKED_NC"); int v = e ? std::atoi(e) : 0; return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 0; }();
-                packed_->set_m1_nc (nc);
-            }
+    // Looks up (or uploads) the packed device copy of W. packed_mtx_ must be held and packed_ must exist.
+    auto packed_entry (Tensor const& W, int N, int K) const {
             auto it = packed_cache_.find (W.qcodes);
             const bool hit = it != packed_cache_.end () && it->second.scales == W.qscales && it->second.w.N == N && it->second.w.K == K &&
                              (!it->second.has_owner || !it->second.owner.expired ());
@@ -221,6 +160,64 @@ public:
                 e.w = packed_->upload (W.qdtype, W.qsfmt, W.qgroup, N, K, W.qcodes, W.qscales);
                 it = packed_cache_.emplace (W.qcodes, std::move (e)).first;
             }
+        return it;
+    }
+
+    bool gemm_quant_multi (Tensor const& x, Tensor const* const* W, Tensor* const* C, int count) const override {
+        static const bool enabled = [] { const char* e = std::getenv ("NF_GPU_PACKED"); return !(e && std::string (e) == "0"); }();
+        static const int max_m = [] { const char* e = std::getenv ("NF_GPU_PACKED_MAX_M"); int v = e ? std::atoi (e) : 4096; return v < 1 ? 4096 : v; }();
+        static const int min_m = [] { const char* e = std::getenv ("NF_GPU_PACKED_MIN_M"); int v = e ? std::atoi (e) : 1; return v < 1 ? 1 : v; }();
+        if (!enabled || !available_ || count < 2 || count > 4 || x.ndim () != 2 || !x.data_ptr ()) return false;
+        const int M = x.dim (0), K = x.dim (1);
+        if (M < min_m || M > max_m) return false;
+        for (int i = 0; i < count; ++i)
+            if (!W[i]->is_quant () || W[i]->ndim () != 2 || W[i]->dim (1) != K || C[i]->dim (0) != M || C[i]->dim (1) != W[i]->dim (0) || !C[i]->data_ptr ()) return false;
+        GpuOpProfile::Scope prof_scope ("gemm_quant_multi", (int64_t) M * C[0]->dim (1));
+        try {
+            std::lock_guard<std::mutex> lk (packed_mtx_);
+            if (!packed_) return false; // the first single call creates and configures it
+            decltype (packed_entry (*W[0], 0, 0)->second.w) ws[4];
+            const std::remove_reference_t<decltype (ws[0])>* wp[4];
+            for (int i = 0; i < count; ++i) {
+                ws[i] = packed_entry (*W[i], W[i]->dim (0), K)->second.w;
+                wp[i] = &ws[i];
+            }
+            for (int r0 = 0; r0 < M; r0 += 64) {
+                float* y[4];
+                for (int i = 0; i < count; ++i) y[i] = C[i]->data_ptr () + (size_t) r0 * C[i]->dim (1);
+                packed_->run_multi (wp, count, x.data_ptr () + (size_t) r0 * K, M - r0 < 64 ? M - r0 : 64, y);
+            }
+            packed_calls_ += count;
+            return true;
+        }
+        catch (std::exception const&) {
+            ++packed_fail_;
+            return false;
+        }
+    }
+#endif
+
+    bool gemm_quant_weight (Tensor const& x, Tensor const& W, Tensor& C) const override {
+        GpuOpProfile::Scope prof_scope ("gemm_quant_weight", C.numel ());
+#if defined(NF_USE_OPENCL)
+        static const bool enabled = [] { const char* e = std::getenv("NF_GPU_PACKED"); return !(e && std::string(e) == "0"); }();
+        static const int max_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MAX_M"); int v = e ? std::atoi(e) : 4096; return v < 1 ? 4096 : v; }();
+        if (!enabled || !available_ || !W.is_quant () || x.ndim () != 2 || W.ndim () != 2 || C.ndim () != 2) return false;
+        const int M = x.dim (0), K = x.dim (1), N = W.dim (0);
+        static const int min_m = [] { const char* e = std::getenv("NF_GPU_PACKED_MIN_M"); int v = e ? std::atoi(e) : 1; return v < 1 ? 1 : v; }(); // 2 = leave M == 1 to the (faster) f32 GEMV
+        if (M < min_m || M > max_m || W.dim (1) != K || C.dim (0) != M || C.dim (1) != N || !x.data_ptr () || !C.data_ptr ()) return false;
+        try {
+            std::lock_guard<std::mutex> lk (packed_mtx_);
+            if (!packed_) packed_.reset (new OpenCLPackedGemm (kernel_manager_.context (), kernel_manager_.queue (), kernel_manager_.device ()));
+            {
+                static const int ls = [] { const char* e = std::getenv("NF_GPU_PACKED_LS"); int v = e ? std::atoi(e) : 64; return (v == 16 || v == 32 || v == 64 || v == 128) ? v : 64; }();
+                packed_->set_ls (ls);
+            }
+            {
+                static const int nc = [] { const char* e = std::getenv("NF_GPU_PACKED_NC"); int v = e ? std::atoi(e) : 0; return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 0; }();
+                packed_->set_m1_nc (nc);
+            }
+            auto it = packed_entry (W, N, K);
             for (int r0 = 0; r0 < M; r0 += 64) // bounded kernel duration (Windows GPU watchdog) and the validated row range per launch
                 packed_->run (it->second.w, x.data_ptr () + (size_t) r0 * K, M - r0 < 64 ? M - r0 : 64, C.data_ptr () + (size_t) r0 * N);
             ++packed_calls_;

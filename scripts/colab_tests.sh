@@ -179,12 +179,18 @@ if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli;
   step 69d_long_opencl_packed_min --env NF_PROFILE=1 --env NF_GPU_MIN_ELEMS=65536 --env NF_GPU_PACKED=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
   # old behaviour (every attention head as three GPU round trips), for comparison with 69b
   step 69g_long_opencl_new_default  --env NF_PROFILE=1 --env NF_GPU_PACKED= -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
-  [ -x "$SYC/nf_cli" ] && step 69h_long_sycl_new_default --env NF_GPU_PACKED= -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
+  [ -x "$SYC/nf_cli" ] && step 69h_long_sycl_new_default --env NF_GPU_PACKED= --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
   # long prompt (~330 tokens): peak RAM and time with the engine default against f32
   LP="$(python3 -c "print('The lighthouse keeper wrote in his journal about the sea and the weather. '*20)")"
   LPA=(run --model "$MP" --tok "$TOK" --prompt "$LP" --greedy --tokens 32)
   step 69i_long_prompt_new_default --env NF_MEM_REPORT=1 --env NF_GPU_PACKED= -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${LPA[@]}" --backend opencl
   step 69j_long_prompt_f32         --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${LPA[@]}" --backend opencl
+  # A/B for the grouped GEMVs (NF_GEMV_GROUP=0 = one call per projection) and, for SYCL, the old shared-USM staging
+  step 69k_long_opencl_no_group   --env NF_GPU_PACKED= --env NF_GEMV_GROUP=0 --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
+  if [ -x "$SYC/nf_cli" ]; then
+    step 69l_long_sycl_no_group     --env NF_GPU_PACKED= --env NF_GEMV_GROUP=0 --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
+    step 69m_long_sycl_old_staging  --env NF_GPU_PACKED= --env NF_GEMV_GROUP=0 --env NF_SYCL_DEVICE_USM=0 --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
+  fi
   step 69f_long_opencl_attn_on_gpu --env NF_PROFILE=1 --env NF_GPU_ATTN_MIN_WORK=0 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
   [ -x "$SYC/nf_cli" ] && step 69e_long_sycl_FULL_packed --env NF_GPU_WEIGHTS=packed -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
   step 67_mem_cpu_ctx2048     --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 16 --backend cpu --ctx 2048

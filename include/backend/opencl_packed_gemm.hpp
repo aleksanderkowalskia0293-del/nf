@@ -303,6 +303,34 @@ public:
         clReleaseMemObject (by);
         return ms;
     }
+    // n weights, one input: x is uploaded once, all kernels are queued, and there is ONE wait (in-order queue).
+    bool async_ = false; // launch_nc enqueues without waiting
+    void run_multi (const PackedWeightCL* const* w, int n, const float* X, int M, float* const* Y) {
+        cl_int e;
+        cl_mem bx = clCreateBuffer (ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof (float) * (size_t) M * w[0]->K, (void*) X, &e);
+        NF_CL_CHECK (e);
+        cl_mem by[4] = {nullptr, nullptr, nullptr, nullptr};
+        int nc[4];
+        for (int i = 0; i < n; ++i) {
+            by[i] = clCreateBuffer (ctx, CL_MEM_WRITE_ONLY, sizeof (float) * (size_t) M * w[i]->N, nullptr, &e);
+            NF_CL_CHECK (e);
+            nc[i] = (M == 1) ? (m1_nc_ > 0 ? m1_nc_ : tuned_nc (*w[i], bx, by[i])) : 1; // tuning (first call only) runs synchronously
+        }
+        async_ = true;
+        try {
+            for (int i = 0; i < n; ++i) launch_nc (*w[i], bx, M, by[i], nc[i]);
+        }
+        catch (...) {
+            async_ = false;
+            throw;
+        }
+        async_ = false;
+        for (int i = 0; i < n; ++i)
+            NF_CL_CHECK (clEnqueueReadBuffer (q, by[i], CL_FALSE, 0, sizeof (float) * (size_t) M * w[i]->N, Y[i], 0, nullptr, nullptr));
+        NF_CL_CHECK (clFinish (q));
+        clReleaseMemObject (bx);
+        for (int i = 0; i < n; ++i) clReleaseMemObject (by[i]);
+    }
     // Kernel only, device buffers already resident (for benchmarking).
     // M == 1 (decode): columns per work-group. NF_GPU_PACKED_NC=1|2|4|8 forces one; otherwise it is MEASURED once per (format, N, K) on the actual
     // device (the best value differs by GPU: Intel HD 4000 liked 4 only for int4; a Tesla T4 was fastest at 4 for int8 as well). The built-in
@@ -358,6 +386,10 @@ public:
         NF_CL_CHECK (clSetKernelArg (k, 8, 4, &rb));
         NF_CL_CHECK (clSetKernelArg (k, 9, 4, &nb));
         size_t gs[2] = {(size_t) ((w.N + nc - 1) / nc) * (size_t) ls_, (size_t) ((M + mt - 1) / mt)}, ls[2] = {(size_t) ls_, 1};
+        if (async_) {
+            NF_CL_CHECK (clEnqueueNDRangeKernel (q, k, 2, nullptr, gs, ls, 0, nullptr, nullptr));
+            return 0.0;
+        }
         cl_event ev;
         const auto h0 = std::chrono::steady_clock::now ();
         NF_CL_CHECK (clEnqueueNDRangeKernel (q, k, 2, nullptr, gs, ls, 0, nullptr, &ev));

@@ -189,6 +189,24 @@ public:
 
     // ---- USM entry points (used by the backend; x / y are USM pointers the device can read / write) ----
     // y[M,N] = x[M,K] * W^T for small M; returns kernel time in ms
+    // Queue the kernel without waiting (requires the in-order queue this object shares with the backend). The NC measurement, if it is due,
+    // still runs synchronously first.
+    bool async_ = false;
+    void launch_ptr_async (const PackedWeightSycl& w, const float* x, int M, float* y) {
+        const int nc = (M == 1) ? m1_columns (w, x, y) : 1;
+        async_ = true;
+        try {
+            if (nc > 1)
+                launch_ptr_nc (w, x, y, nc);
+            else
+                launch_ptr_base (w, x, M, y);
+        }
+        catch (...) {
+            async_ = false;
+            throw;
+        }
+        async_ = false;
+    }
     double launch_ptr (const PackedWeightSycl& w, const float* x, int M, float* y) {
         if (M == 1) {
             const int nc = m1_columns (w, x, y);
@@ -279,6 +297,7 @@ public:
                         if (n0 + c < N) y[n0 + c] = red[c * pk::LS];
             });
         });
+        if (async_) return 0.0; // in-order queue: the caller waits once after queueing everything
         ev.wait ();
         return elapsed_ms (ev, t0);
     }
@@ -321,6 +340,7 @@ public:
                     for (int i = 0; i < mc; ++i) y[(int64_t) (m0 + i) * N + n] = red[i * pk::LS];
             });
         });
+        if (async_) return 0.0; // in-order queue: the caller waits once after queueing everything
         ev.wait ();
         return elapsed_ms (ev, t0);
     }
