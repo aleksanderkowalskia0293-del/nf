@@ -203,7 +203,9 @@ public:
         // again into [n_heads, ctx, d_h] (expand_kv_heads) for every layer of
         // every token — memory traffic that grows with context and rivals the
         // weights themselves. GPU keeps the dense path (needs those layouts).
-        Tensor merged = compute::gpu_active ()
+        // With a GPU active the dense path is taken only when attention will really run there. Otherwise (small, custom-scale attention, which
+        // sdp_heads sends to the CPU anyway) the dense path's two whole-context copies per layer and token were pure waste.
+        Tensor merged = (compute::gpu_active () && gpu_attention_wanted (T, ctx_len))
                             ? attend_dense (Q, K_ctx, V_ctx, T, ctx_len, causal)
                             : attend_cpu_strided (Q, K_ctx.data_ptr (), V_ctx.data_ptr (), T, ctx_len, causal);
 
@@ -601,6 +603,15 @@ private:
         return out;
     }
 
+        // With a custom scale the fused GPU kernel cannot be used and the GPU path below issues THREE round trips per head (GEMM, softmax, GEMM).
+        // At decode (T = 1) each is a tiny matrix: a Tesla T4 run of 200 tokens spent 17 of 24 s in these 270,000 calls (NF_PROFILE, 20261224),
+        // ~75 us each against ~1 us of arithmetic. So small attention goes to the CPU path (the same one the CPU backend uses).
+        // NF_GPU_ATTN_MIN_WORK = minimum n_heads * T * ctx_len * d_head to use the GPU per-head path (default 2^24; 0 = always GPU, old behaviour).
+    bool gpu_attention_wanted (int T, int ctx_len) const {
+        static const long long attn_min_work = [] { const char* e = std::getenv ("NF_GPU_ATTN_MIN_WORK"); return e ? std::atoll (e) : (1LL << 24); }();
+        return attention_multiplier == 0.0f || (long long) n_heads * T * ctx_len * d_head >= attn_min_work;
+    }
+
     // Scaled dot-product attention across heads
     // Q:  [n_h, T, d_h]   K,V: [n_h, ctx, d_h]  -> [n_h, T, d_h]
     //
@@ -633,12 +644,7 @@ private:
         bool has_custom_scale = (attention_multiplier != 0.0f);
         float scale = has_custom_scale ? attention_multiplier : 1.f / std::sqrt ((float) d_h);
 
-        // With a custom scale the fused GPU kernel cannot be used and the GPU path below issues THREE round trips per head (GEMM, softmax, GEMM).
-        // At decode (T = 1) each is a tiny matrix: a Tesla T4 run of 200 tokens spent 17 of 24 s in these 270,000 calls (NF_PROFILE, 20261224),
-        // ~75 us each against ~1 us of arithmetic. So small attention goes to the CPU path (the same one the CPU backend uses).
-        // NF_GPU_ATTN_MIN_WORK = minimum n_heads * T * ctx_len * d_head to use the GPU per-head path (default 2^24; 0 = always GPU, old behaviour).
-        static const long long attn_min_work = [] { const char* e = std::getenv ("NF_GPU_ATTN_MIN_WORK"); return e ? std::atoll (e) : (1LL << 24); }();
-        const bool gpu_attention = !has_custom_scale || (long long) n_h * T * ctx_len * d_h >= attn_min_work;
+        const bool gpu_attention = gpu_attention_wanted (T, ctx_len);
 
         if (compute::gpu_active () && gpu_attention) {
             // The fused kernel's contract (see SYCLBackend/OpenCLBackend

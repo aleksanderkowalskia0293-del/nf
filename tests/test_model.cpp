@@ -582,6 +582,39 @@ void test_gpu_routing_matches_cpu () {
     std::cout << "  GPU vs CPU forward max_diff = " << max_diff << "\n";
 }
 
+// KV-cached decoding with a custom attention scale and shared K/V heads (the Granite-style configuration): with a GPU backend active this takes
+// the in-place (strided) CPU attention, and must give the same logits as the CPU backend at the prompt and at every decode step.
+void test_gpu_cached_decode_custom_scale () {
+    auto cfg = make_test_cfg ();
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.attention_multiplier = 0.25f;
+    auto run = [&] {
+        TransformerModel m;
+        m.init (cfg);
+        m.wm = WeightMap::random_init (cfg);
+        m.bind_weights ();
+        std::vector<float> all;
+        auto keep = [&] (Tensor const& t) { all.insert (all.end (), t.data_ptr (), t.data_ptr () + t.numel ()); };
+        keep (m.forward ({1, 5, 10, 15, 20}, true));
+        for (int id : {7, 9, 11, 13}) keep (m.forward ({id}, true));
+        return all;
+    };
+    nf::backend::BackendRegistry::instance ().set_cpu ();
+    const std::vector<float> a = run ();
+    if (!(nf::backend::BackendRegistry::instance ().try_sycl () || nf::backend::BackendRegistry::instance ().try_opencl ())) {
+        std::cout << "  (no SYCL/OpenCL device: skipping)\n";
+        nf::backend::BackendRegistry::instance ().set_cpu ();
+        return;
+    }
+    const std::vector<float> b = run ();
+    nf::backend::BackendRegistry::instance ().set_cpu ();
+    CHECK (a.size () == b.size ());
+    float max_diff = 0.f;
+    for (size_t i = 0; i < a.size () && i < b.size (); ++i) max_diff = std::max (max_diff, std::fabs (a[i] - b[i]));
+    CHECK (max_diff < 1e-3f);
+}
+
 void test_gpu_routing_falls_back_on_cpu_backend () {
     // Explicitly on CpuBackend: compute:: calls must be indistinguishable
     // from calling ops:: directly (this is the "only routes when non-CPU"
@@ -647,6 +680,7 @@ int main () {
 #if defined(NF_USE_SYCL) || defined(NF_USE_OPENCL)
     RUN (test_gpu_routing_falls_back_on_cpu_backend);
     RUN (test_gpu_routing_matches_cpu);
+    RUN (test_gpu_cached_decode_custom_scale);
 #endif
 
     std::cout << "Results: " << g_pass << " passed, " << g_fail << " failed\n"

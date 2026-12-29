@@ -193,6 +193,15 @@ if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli;
     step 69o_long_sycl_grouped       --env NF_GPU_PACKED= --env NF_GEMV_GROUP=1 --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
   fi
   step 69n_long_opencl_grouped    --env NF_GPU_PACKED= --env NF_GEMV_GROUP=1 --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
+  # Long context (~2000 tokens). Each backend runs 8 and 72 new tokens: (t72 - t8) / 64 = decode time per token at this context length, with the
+  # prompt processing cancelled out. Skipped with QUICK=1 (the CPU prompt pass is slow on 2 cores).
+  if [ "$QUICK" != 1 ]; then
+    CP="$(python3 -c "print('The lighthouse keeper wrote in his journal about the sea and the weather. '*125)")"
+    for n in 8 72; do
+      step 69p_ctx2k_cpu_tok$n     -- "$(ex nf_cli)" run --model "$MP" --tok "$TOK" --prompt "$CP" --greedy --tokens $n --backend cpu
+      step 69q_ctx2k_opencl_tok$n  --env NF_GPU_PACKED= --env NF_PROFILE=1 -- "$(ex nf_cli)" run --model "$MP" --tok "$TOK" --prompt "$CP" --greedy --tokens $n --backend opencl
+    done
+  fi
   step 69f_long_opencl_attn_on_gpu --env NF_PROFILE=1 --env NF_GPU_ATTN_MIN_WORK=0 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
   [ -x "$SYC/nf_cli" ] && step 69e_long_sycl_FULL_packed --env NF_GPU_WEIGHTS=packed -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
   step 67_mem_cpu_ctx2048     --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 16 --backend cpu --ctx 2048
