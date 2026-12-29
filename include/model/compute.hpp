@@ -145,10 +145,12 @@ inline Tensor linear (Tensor const& x, Tensor const& W) {
     return C;
 }
 
-// Several linear layers applied to the SAME input. With quantised weights on a GPU the backend can share one upload of x and one wait
-// (NF_GEMV_GROUP=0 disables); otherwise this is exactly n calls of linear().
+// Several linear layers applied to the SAME input. With quantised weights on a GPU the backend can share one upload of x and one wait.
+// OFF by default: NF_GEMV_GROUP=1 enables it. No gain was measured on a Tesla T4 (20261228: SYCL within run-to-run noise, OpenCL clearly
+// slower, 0.53 ms per group against 0.07-0.09 ms per single call). Kept to be re-measured on other GPUs, e.g. datacenter parts.
+// When off, or not handled by the backend, this is exactly n calls of linear().
 inline void linear_group (Tensor const& x, Tensor const* const* W, Tensor* out, int n) {
-    static const bool group = [] { const char* e = std::getenv ("NF_GEMV_GROUP"); return !(e && e[0] == '0'); }();
+    static const bool group = [] { const char* e = std::getenv ("NF_GEMV_GROUP"); return e && std::string (e) == "1"; }();
     if (group && n > 1 && n <= 4 && gpu_active ()) {
         bool quant = true;
         for (int i = 0; i < n; ++i) quant = quant && W[i]->is_quant ();

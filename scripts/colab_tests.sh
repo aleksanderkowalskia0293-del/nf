@@ -121,6 +121,7 @@ if stage sycl && [ -x "$SYC/gpu_validate" ]; then
   step 70_sycl_devices -- bash -c "echo ONEAPI_DEVICE_SELECTOR=${ONEAPI_DEVICE_SELECTOR:-unset}; $DPCPP_HOME/bin/dpsycl-ls 2>&1"
   step 71_validate_sycl_default        --need-result -- "$SYC/gpu_validate" sycl
   step 71b_validate_sycl_new_default   --need-result --env NF_GPU_PACKED= -- "$SYC/gpu_validate" sycl
+  step 71c_validate_sycl_grouped      --need-result --env NF_GPU_PACKED= --env NF_GEMV_GROUP=1 -- "$SYC/gpu_validate" sycl
   step 72_validate_sycl_packed         --need-result --env NF_GPU_PACKED=1 -- "$SYC/gpu_validate" sycl
   step 73_validate_sycl_packed_M64     --need-result --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$SYC/gpu_validate" sycl
   step 74_validate_sycl_FULL_packed    --need-result --env NF_GPU_WEIGHTS=packed -- "$SYC/gpu_validate" sycl
@@ -186,11 +187,10 @@ if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli;
   LPA=(run --model "$MP" --tok "$TOK" --prompt "$LP" --greedy --tokens 32)
   step 69i_long_prompt_new_default --env NF_MEM_REPORT=1 --env NF_GPU_PACKED= -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${LPA[@]}" --backend opencl
   step 69j_long_prompt_f32         --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${LPA[@]}" --backend opencl
-  # A/B for the grouped GEMVs (NF_GEMV_GROUP=0 = one call per projection) and, for SYCL, the old shared-USM staging
-  step 69k_long_opencl_no_group   --env NF_GPU_PACKED= --env NF_GEMV_GROUP=0 --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
+  # SYCL: the old shared-USM staging for comparison, and the opt-in grouped GEMVs (NF_GEMV_GROUP=1; off by default)
   if [ -x "$SYC/nf_cli" ]; then
-    step 69l_long_sycl_no_group     --env NF_GPU_PACKED= --env NF_GEMV_GROUP=0 --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
-    step 69m_long_sycl_old_staging  --env NF_GPU_PACKED= --env NF_GEMV_GROUP=0 --env NF_SYCL_DEVICE_USM=0 --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
+    step 69m_long_sycl_old_staging  --env NF_GPU_PACKED= --env NF_SYCL_DEVICE_USM=0 --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
+    step 69o_long_sycl_grouped       --env NF_GPU_PACKED= --env NF_GEMV_GROUP=1 --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
   fi
   step 69n_long_opencl_grouped    --env NF_GPU_PACKED= --env NF_GEMV_GROUP=1 --env NF_PROFILE=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
   step 69f_long_opencl_attn_on_gpu --env NF_PROFILE=1 --env NF_GPU_ATTN_MIN_WORK=0 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
