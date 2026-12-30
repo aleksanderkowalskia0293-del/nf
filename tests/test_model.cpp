@@ -1,3 +1,4 @@
+#include <random>
 // =============================================================================
 // NanoForge Tests — TransformerModel forward pass
 // Tests shape correctness, KV-cache consistency, and generation loop.
@@ -529,6 +530,27 @@ void test_model_presets () {
     std::cout << "  " << medium.summary () << "\n";
 }
 
+// Decode attention packs the query heads that share a K/V head into one kernel call. It must equal the head-by-head result exactly, for several
+// pack sizes, with a context spanning more than one 64-key tile.
+void test_packed_decode_attention_matches_per_head () {
+    const int dh = 16, ctx = 150;
+    for (int rep : {2, 4, 8}) {
+        const int nkv = 2, nh = nkv * rep, dkv = nkv * dh;
+        std::mt19937 rng (7 + rep);
+        std::uniform_real_distribution<float> u (-1.f, 1.f);
+        std::vector<float> Q ((size_t) nh * dh), K ((size_t) ctx * dkv), V ((size_t) ctx * dkv), a ((size_t) nh * dh), b ((size_t) nh * dh);
+        for (auto* v : {&Q, &K, &V})
+            for (auto& x : *v) x = u (rng);
+        for (int h = 0; h < nh; ++h)
+            AttentionBlock::flash_attn_head_strided (Q.data () + h * dh, nh * dh, K.data () + (h / rep) * dh, dkv, V.data () + (h / rep) * dh, dkv,
+                                                     a.data () + h * dh, nh * dh, 1, ctx, dh, 0.3f, true);
+        for (int g = 0; g < nkv; ++g)
+            AttentionBlock::flash_attn_head_strided (Q.data () + g * rep * dh, dh, K.data () + g * dh, dkv, V.data () + g * dh, dkv,
+                                                     b.data () + g * rep * dh, dh, rep, ctx, dh, 0.3f, false);
+        CHECK (a == b);
+    }
+}
+
 #if defined(NF_USE_SYCL) || defined(NF_USE_OPENCL)
 // ---------------------------------------------------------------------------
 // GPU routing tests — only built when a GPU backend is compiled in. Verifies
@@ -602,6 +624,17 @@ void test_gpu_cached_decode_custom_scale () {
     };
     nf::backend::BackendRegistry::instance ().set_cpu ();
     const std::vector<float> a = run ();
+    {   // the cached decode (query heads packed per K/V head) must agree with one full forward of the same ids (head by head, no packing)
+        TransformerModel m;
+        m.init (cfg);
+        m.wm = WeightMap::random_init (cfg);
+        m.bind_weights ();
+        Tensor full = m.forward ({1, 5, 10, 15, 20, 7, 9, 11, 13}, false);
+        const int V = cfg.vocab_size;
+        float d = 0.f;
+        for (int i = 0; i < V; ++i) d = std::max (d, std::fabs (full.data_ptr ()[full.numel () - V + i] - a[a.size () - V + i]));
+        CHECK (d < 1e-3f);
+    }
     if (!(nf::backend::BackendRegistry::instance ().try_sycl () || nf::backend::BackendRegistry::instance ().try_opencl ())) {
         std::cout << "  (no SYCL/OpenCL device: skipping)\n";
         nf::backend::BackendRegistry::instance ().set_cpu ();
@@ -614,6 +647,7 @@ void test_gpu_cached_decode_custom_scale () {
     for (size_t i = 0; i < a.size () && i < b.size (); ++i) max_diff = std::max (max_diff, std::fabs (a[i] - b[i]));
     CHECK (max_diff < 1e-3f);
 }
+
 
 void test_gpu_routing_falls_back_on_cpu_backend () {
     // Explicitly on CpuBackend: compute:: calls must be indistinguishable
@@ -677,6 +711,7 @@ int main () {
     }
     RUN (test_model_presets);
 
+    RUN (test_packed_decode_attention_matches_per_head);
 #if defined(NF_USE_SYCL) || defined(NF_USE_OPENCL)
     RUN (test_gpu_routing_falls_back_on_cpu_backend);
     RUN (test_gpu_routing_matches_cpu);
