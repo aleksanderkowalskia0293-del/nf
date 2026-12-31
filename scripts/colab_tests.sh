@@ -75,6 +75,7 @@ if stage validate && need_exe gpu_validate 10_gpu_validate; then
   step 11c_validate_opencl_gemm_auto_verbose --need-result --env NF_GPU_GEMM_VERBOSE=1 -- "$(ex gpu_validate)" opencl
   step 11d_validate_opencl_new_default --need-result --env NF_GPU_PACKED= -- "$(ex gpu_validate)" opencl
   step 11e_validate_opencl_grouped --need-result --env NF_GPU_PACKED= --env NF_GEMV_GROUP=1 -- "$(ex gpu_validate)" opencl
+  step 11f_validate_opencl_unpack_all_M --need-result --env NF_GPU_PACKED= --env NF_GPU_UNPACK=1 --env NF_GPU_UNPACK_MIN_M=1 -- "$(ex gpu_validate)" opencl
   step 12_validate_opencl_packed       --need-result --env NF_GPU_PACKED=1 -- "$(ex gpu_validate)" opencl
   step 13_validate_opencl_packed_M64   --need-result --env NF_GPU_PACKED=1 --env NF_GPU_PACKED_MAX_M=64 -- "$(ex gpu_validate)" opencl
   if [ "$QUICK" != 1 ]; then
@@ -200,6 +201,8 @@ if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli;
     for n in 8 72; do
       step 69p_ctx2k_cpu_tok$n     -- "$(ex nf_cli)" run --model "$MP" --tok "$TOK" --prompt "$CP" --greedy --tokens $n --backend cpu
       step 69q_ctx2k_opencl_tok$n  --env NF_GPU_PACKED= --env NF_PROFILE=1 -- "$(ex nf_cli)" run --model "$MP" --tok "$TOK" --prompt "$CP" --greedy --tokens $n --backend opencl
+      # long prompt with the packed kernel only (69q unpacks to f32 scratch on a discrete GPU)
+      step 69u_ctx2k_opencl_no_unpack_tok$n --env NF_GPU_PACKED= --env NF_GPU_UNPACK=0 --env NF_PROFILE=1 -- "$(ex nf_cli)" run --model "$MP" --tok "$TOK" --prompt "$CP" --greedy --tokens $n --backend opencl
       # GPU attention paths (device KV cache, scaled fused kernel) are on by default on a discrete GPU: 69q above uses them; this one has them off
       step 69t_ctx2k_opencl_no_gpu_attn_tok$n --env NF_GPU_PACKED= --env NF_GPU_KV_ATTN=0 --env NF_GPU_FUSED_ATTN=0 --env NF_PROFILE=1 -- "$(ex nf_cli)" run --model "$MP" --tok "$TOK" --prompt "$CP" --greedy --tokens $n --backend opencl
       # the same with the KV cache resident on the GPU and decode attention run there (opt-in NF_GPU_KV_ATTN=1)

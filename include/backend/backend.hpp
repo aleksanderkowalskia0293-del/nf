@@ -85,6 +85,7 @@ class OpenCLBackend : public IBackend {
     mutable std::unordered_map<const uint8_t*, PackedEntry> packed_cache_;
     mutable std::mutex packed_mtx_;
     mutable std::atomic<uint64_t> packed_calls_{0}, packed_fail_{0};
+    mutable std::atomic<uint64_t> unpack_calls_{0}; // long prompts decoded once to scratch, then a normal GEMM
 
     void release_weights () const {
         {
@@ -236,6 +237,56 @@ public:
     mutable std::unique_ptr<OpenCLKVAttention> kv_attn_; // destroyed before the kernel manager's context (declared after it)
 #endif
 
+#if defined(NF_USE_OPENCL)
+    // Long prompts (M >= NF_GPU_UNPACK_MIN_M, default 64): the packed kernel decodes the weights again for every 8 rows. Decode them once into a
+    // device scratch buffer and use the register-blocked GEMM instead (Tesla T4, 1884-token prompt: packed calls took 7 s of 9.5 s GPU time).
+    // NF_GPU_UNPACK=1 / 0 forces it; unset = on for discrete GPUs. packed_mtx_ is held. false -> the caller runs the packed kernel.
+    bool unpack_gemm (const PackedWeightCL& w, Tensor const& x, Tensor& C, int M, int N, int K) const {
+        const char* v = std::getenv ("NF_GPU_UNPACK");
+        if (v ? v[0] != '1' : !offload_attention_by_default ()) return false;
+        const char* mm = std::getenv ("NF_GPU_UNPACK_MIN_M");
+        if (M < (mm ? std::atoi (mm) : 64)) return false;
+        cl_context ctx = kernel_manager_.context ();
+        cl_command_queue q = kernel_manager_.queue ();
+        cl_mem wf = nullptr;
+        try {
+            wf = packed_->unpack (w);
+        }
+        catch (std::exception const&) {
+            return false; // e.g. the matrix does not fit in device memory
+        }
+        for (int r0 = 0; r0 < M; r0 += 256) { // bounded kernel duration
+            const int m = M - r0 < 256 ? M - r0 : 256, bm = m <= 32 ? 32 : 64;
+            cl_kernel k = kernel_manager_.gemm_nt_kernel (bm);
+            if (!k) return false;
+            cl_int e1, e2;
+            cl_mem a = clCreateBuffer (ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (size_t) m * K * sizeof (float),
+                                       (void*) (x.data_ptr () + (size_t) r0 * K), &e1);
+            cl_mem c = clCreateBuffer (ctx, CL_MEM_READ_WRITE, (size_t) m * N * sizeof (float), nullptr, &e2);
+            bool ok = e1 == CL_SUCCESS && e2 == CL_SUCCESS;
+            if (ok) {
+                const float alpha = 1.f, beta = 0.f;
+                clSetKernelArg (k, 0, sizeof (int), &m);
+                clSetKernelArg (k, 1, sizeof (int), &N);
+                clSetKernelArg (k, 2, sizeof (int), &K);
+                clSetKernelArg (k, 3, sizeof (float), &alpha);
+                clSetKernelArg (k, 4, sizeof (float), &beta);
+                clSetKernelArg (k, 5, sizeof (cl_mem), &a);
+                clSetKernelArg (k, 6, sizeof (cl_mem), &wf);
+                clSetKernelArg (k, 7, sizeof (cl_mem), &c);
+                const size_t local[2] = {16, 16};
+                const size_t global[2] = {(size_t) (N + 63) / 64 * 16, (size_t) (m + bm - 1) / bm * 16};
+                ok = clEnqueueNDRangeKernel (q, k, 2, nullptr, global, local, 0, nullptr, nullptr) == CL_SUCCESS &&
+                     clEnqueueReadBuffer (q, c, CL_TRUE, 0, (size_t) m * N * sizeof (float), C.data_ptr () + (size_t) r0 * N, 0, nullptr, nullptr) == CL_SUCCESS;
+            }
+            if (a) clReleaseMemObject (a);
+            if (c) clReleaseMemObject (c);
+            if (!ok) return false;
+        }
+        return true;
+    }
+#endif
+
     bool gemm_quant_weight (Tensor const& x, Tensor const& W, Tensor& C) const override {
         GpuOpProfile::Scope prof_scope ("gemm_quant_weight", C.numel ());
 #if defined(NF_USE_OPENCL)
@@ -257,6 +308,10 @@ public:
                 packed_->set_m1_nc (nc);
             }
             auto it = packed_entry (W, N, K);
+            if (unpack_gemm (it->second.w, x, C, M, N, K)) {
+                ++unpack_calls_;
+                return true;
+            }
             for (int r0 = 0; r0 < M; r0 += 64) // bounded kernel duration (Windows GPU watchdog) and the validated row range per launch
                 packed_->run (it->second.w, x.data_ptr () + (size_t) r0 * K, M - r0 < 64 ? M - r0 : 64, C.data_ptr () + (size_t) r0 * N);
             ++packed_calls_;
@@ -300,7 +355,7 @@ public:
             << "\n  softmax_inplace : " << (available_ ? (dev + " (OpenCL kernel)") : "CPU (fallback — backend not initialised)")
             << "\n  gelu_inplace    : " << (available_ ? (dev + " (OpenCL kernel)") : "CPU (fallback — backend not initialised)")
             << "\n  add_inplace     : " << (available_ ? (dev + " (OpenCL kernel)") : "CPU (fallback — backend not initialised)")
-            << "\n  packed quant gemm: " << (std::getenv ("NF_GPU_PACKED") && std::string (std::getenv ("NF_GPU_PACKED")) == "0" ? "off (NF_GPU_PACKED=0)" : "ENABLED") << " (" << packed_calls_.load () << " packed launches, " << packed_fail_.load () << " fallbacks)"
+            << "\n  packed quant gemm: " << (std::getenv ("NF_GPU_PACKED") && std::string (std::getenv ("NF_GPU_PACKED")) == "0" ? "off (NF_GPU_PACKED=0)" : "ENABLED") << " (" << unpack_calls_.load () << " unpacked GEMMs, " << packed_calls_.load () << " packed launches, " << packed_fail_.load () << " fallbacks)"
             << "\n  attention (fused): " << (available_ ? (dev + " (fused flash_attention kernel: QK^T + online softmax + weighted-V in one launch)") : "CPU (fallback — backend not initialised)");
 #else
         oss << "\n  (compiled without NF_USE_OPENCL — all ops CPU)";

@@ -157,6 +157,17 @@ void qgemm(__global const uchar* codes, __global const ushort* scales, __global 
     }
     if (l == 0) for (int c = 0; c < NC; ++c) { const int n = n0 + c; if (n < N) for (int i = 0; i < mc; ++i) Y[(long)(m0 + i) * N + n] = red[(c * MT + i) * LS]; }
 }
+
+// Decode a whole packed matrix [N,K] to f32 (scratch for long prompts: decode ONCE, then a normal GEMM, instead of once per 8 input rows).
+__kernel void unpack(__global const uchar* codes, __global const ushort* scales, __global float* W, int K, int G, int rb, int nb)
+{
+    const int k = get_global_id(0) * VK, n = get_global_id(1);
+    __global const uchar* cr = codes + (long)n * rb;
+    __global const ushort* sr = scales + (long)n * nb;
+    __global float* o = W + (long)n * K;
+    if ((G & 7) == 0 && k + VK <= K) vstore8(dec8(cr, k) * scale_of(sr, k / G), 0, o + k);
+    else for (int kj = k; kj < min(k + VK, K); ++kj) o[kj] = dec(code_at(cr, kj)) * scale_of(sr, kj / G);
+}
 )CLC";
 
 #define NF_CL_CHECK(x)                                                                                         \
@@ -213,6 +224,8 @@ public:
         device_name = nm;
     }
     ~OpenCLPackedGemm () {
+        for (auto& u : unpack_) clReleaseKernel (u.second);
+        if (scratch_) clReleaseMemObject (scratch_);
         for (auto& kv : kernels_) {
             clReleaseKernel (kv.second.first);
             clReleaseProgram (kv.second.second);
@@ -431,7 +444,45 @@ public:
         return b;
     }
 
+    // W decoded to f32 in a reused scratch buffer (queued on the in-order queue, not waited for). The buffer is owned by this object.
+    cl_mem unpack (const PackedWeightCL& w) {
+        const size_t need = (size_t) w.N * w.K * sizeof (float);
+        if (need > scratch_cap_) {
+            if (scratch_) clReleaseMemObject (scratch_);
+            scratch_cap_ = 0;
+            cl_int e;
+            scratch_ = clCreateBuffer (ctx, CL_MEM_READ_WRITE, need, nullptr, &e);
+            NF_CL_CHECK (e);
+            scratch_cap_ = need;
+        }
+        kernel (w.kind, w.sfmt); // builds the program that also holds "unpack"
+        const long long key = (long long) (w.kind * 2 + w.sfmt);
+        auto it = unpack_.find (key);
+        if (it == unpack_.end ()) {
+            const long long qkey = (long long) (w.kind * 2 + w.sfmt) | ((long long) ls_ << 8) | ((long long) pk::MT << 24) | ((long long) 1 << 32);
+            cl_int e;
+            cl_kernel u = clCreateKernel (kernels_.at (qkey).second, "unpack", &e);
+            NF_CL_CHECK (e);
+            it = unpack_.emplace (key, u).first;
+        }
+        cl_kernel u = it->second;
+        const int rb = (int) w.rb, nb = (int) w.nb;
+        NF_CL_CHECK (clSetKernelArg (u, 0, sizeof (cl_mem), &w.codes));
+        NF_CL_CHECK (clSetKernelArg (u, 1, sizeof (cl_mem), &w.scales));
+        NF_CL_CHECK (clSetKernelArg (u, 2, sizeof (cl_mem), &scratch_));
+        NF_CL_CHECK (clSetKernelArg (u, 3, sizeof (int), &w.K));
+        NF_CL_CHECK (clSetKernelArg (u, 4, sizeof (int), &w.G));
+        NF_CL_CHECK (clSetKernelArg (u, 5, sizeof (int), &rb));
+        NF_CL_CHECK (clSetKernelArg (u, 6, sizeof (int), &nb));
+        const size_t gs[2] = {(size_t) (w.K + pk::VK - 1) / pk::VK, (size_t) w.N};
+        NF_CL_CHECK (clEnqueueNDRangeKernel (q, u, 2, nullptr, gs, nullptr, 0, nullptr, nullptr));
+        return scratch_;
+    }
+
 private:
+    std::map<long long, cl_kernel> unpack_;
+    cl_mem scratch_ = nullptr;
+    size_t scratch_cap_ = 0;
     std::map<long long, std::pair<cl_kernel, cl_program>> kernels_;
     cl_kernel kernel (int kind, int sfmt, int mt = pk::MT, int nc = 1) {
         const long long key = (long long) (kind * 2 + sfmt) | ((long long) ls_ << 8) | ((long long) mt << 24) | ((long long) nc << 32);
