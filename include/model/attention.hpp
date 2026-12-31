@@ -205,9 +205,11 @@ public:
         // weights themselves. GPU keeps the dense path (needs those layouts).
         // With a GPU active the dense path is taken only when attention will really run there. Otherwise (small, custom-scale attention, which
         // sdp_heads sends to the CPU anyway) the dense path's two whole-context copies per layer and token were pure waste.
-        Tensor merged = (compute::gpu_active () && gpu_attention_wanted (T, ctx_len))
-                            ? attend_dense (Q, K_ctx, V_ctx, T, ctx_len, causal)
-                            : attend_cpu_strided (Q, K_ctx.data_ptr (), V_ctx.data_ptr (), T, ctx_len, causal);
+        Tensor merged;
+        if (!device_kv_attention (Q, K_ctx, V_ctx, kv_cache, T, ctx_len, merged))
+            merged = (compute::gpu_active () && gpu_attention_wanted (T, ctx_len))
+                         ? attend_dense (Q, K_ctx, V_ctx, T, ctx_len, causal)
+                         : attend_cpu_strided (Q, K_ctx.data_ptr (), V_ctx.data_ptr (), T, ctx_len, causal);
 
         // --- Output projection ---------------------------------------------
         Tensor out = compute::linear (merged, *Wo);
@@ -630,6 +632,24 @@ private:
         // At decode (T = 1) each is a tiny matrix: a Tesla T4 run of 200 tokens spent 17 of 24 s in these 270,000 calls (NF_PROFILE, 20261224),
         // ~75 us each against ~1 us of arithmetic. So small attention goes to the CPU path (the same one the CPU backend uses).
         // NF_GPU_ATTN_MIN_WORK = minimum n_heads * T * ctx_len * d_head to use the GPU per-head path (default 2^24; 0 = always GPU, old behaviour).
+    // Decode attention on the GPU against a device-resident KV cache. OPT-IN: NF_GPU_KV_ATTN=1, from NF_GPU_KV_MIN_CTX tokens of context
+    // (default 512; below that the CPU path is expected to be cheaper than a round trip per layer). F32 cache, one query row.
+    bool device_kv_attention (Tensor const& Q, Tensor const& K_ctx, Tensor const& V_ctx, KVCache* cache, int T, int ctx_len, Tensor& merged) const {
+        const char* on = std::getenv ("NF_GPU_KV_ATTN"); // read per call: cheap next to a layer, and tests can switch it
+        if (!on || on[0] != '1' || !cache || T != 1 || !cache->has_raw_f32 () || !compute::gpu_active ()) return false;
+        const char* mc = std::getenv ("NF_GPU_KV_MIN_CTX");
+        if (ctx_len < (mc ? std::atoi (mc) : 512)) return false;
+        const float scale = attention_multiplier != 0.0f ? attention_multiplier : 1.f / std::sqrt ((float) d_head);
+        Tensor out = Tensor::uninit (Shape{1, n_heads * d_head});
+        if (!nf::backend::active_backend ().kv_decode_attention (cache->device.p, Q.data_ptr (), K_ctx.data_ptr (), V_ctx.data_ptr (), ctx_len,
+                                                                 cache->max_seq_len, n_kv_heads * d_head, cache->low_write, n_heads, n_kv_heads,
+                                                                 d_head, scale, out.data_ptr ()))
+            return false;
+        cache->low_write = cache->used;
+        merged = std::move (out);
+        return true;
+    }
+
     bool gpu_attention_wanted (int T, int ctx_len) const {
         static const long long attn_min_work = [] { const char* e = std::getenv ("NF_GPU_ATTN_MIN_WORK"); return e ? std::atoll (e) : (1LL << 24); }();
         return attention_multiplier == 0.0f || (long long) n_heads * T * ctx_len * d_head >= attn_min_work;

@@ -200,8 +200,12 @@ if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli;
     for n in 8 72; do
       step 69p_ctx2k_cpu_tok$n     -- "$(ex nf_cli)" run --model "$MP" --tok "$TOK" --prompt "$CP" --greedy --tokens $n --backend cpu
       step 69q_ctx2k_opencl_tok$n  --env NF_GPU_PACKED= --env NF_PROFILE=1 -- "$(ex nf_cli)" run --model "$MP" --tok "$TOK" --prompt "$CP" --greedy --tokens $n --backend opencl
+      # the same with the KV cache resident on the GPU and decode attention run there (opt-in NF_GPU_KV_ATTN=1)
+      step 69r_ctx2k_opencl_devkv_tok$n --env NF_GPU_PACKED= --env NF_GPU_KV_ATTN=1 --env NF_PROFILE=1 -- "$(ex nf_cli)" run --model "$MP" --tok "$TOK" --prompt "$CP" --greedy --tokens $n --backend opencl
     done
   fi
+  # the device-KV unit and model tests on the real GPU (they also run in the ctest stage)
+  step 69s_test_model_on_gpu -- "$(ex test_model)"
   step 69f_long_opencl_attn_on_gpu --env NF_PROFILE=1 --env NF_GPU_ATTN_MIN_WORK=0 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${G[@]}" --backend opencl
   [ -x "$SYC/nf_cli" ] && step 69e_long_sycl_FULL_packed --env NF_GPU_WEIGHTS=packed -- ${TIMEBIN:+$TIMEBIN -v} "$SYC/nf_cli" "${G[@]}" --backend sycl
   step 67_mem_cpu_ctx2048     --env NF_MEM_REPORT=1 -- ${TIMEBIN:+$TIMEBIN -v} "$(ex nf_cli)" "${P[@]}" --tokens 16 --backend cpu --ctx 2048

@@ -1,4 +1,5 @@
 #include <random>
+#include <cstdlib>
 // =============================================================================
 // NanoForge Tests — TransformerModel forward pass
 // Tests shape correctness, KV-cache consistency, and generation loop.
@@ -648,6 +649,76 @@ void test_gpu_cached_decode_custom_scale () {
     CHECK (max_diff < 1e-3f);
 }
 
+static void set_env_var (const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s (name, value);
+#else
+    setenv (name, value, 1);
+#endif
+}
+
+// The device-resident KV copy must follow the cache through appends, rewinds, reset() and buffer growth, and match the CPU attention kernel.
+void test_device_kv_attention_tracks_the_cache () {
+    if (!(nf::backend::BackendRegistry::instance ().try_sycl () || nf::backend::BackendRegistry::instance ().try_opencl ())) {
+        std::cout << "  (no SYCL/OpenCL device: skipping)\n";
+        nf::backend::BackendRegistry::instance ().set_cpu ();
+        return;
+    }
+    const int nh = 4, nkv = 2, dh = 32, dkv = nkv * dh, cap = 4096;
+    KVCache kc (cap, nkv, dh);
+    std::mt19937 rng (11);
+    std::uniform_real_distribution<float> u (-1.f, 1.f);
+    std::vector<float> Q ((size_t) nh * dh), out ((size_t) nh * dh), ref ((size_t) nh * dh);
+    auto add = [&] (int n) {
+        std::vector<float> k ((size_t) n * dkv), v ((size_t) n * dkv);
+        for (auto& x : k) x = u (rng);
+        for (auto& x : v) x = u (rng);
+        kc.append (k.data (), v.data (), n);
+    };
+    bool handled = true;
+    auto check = [&] {
+        for (auto& x : Q) x = u (rng);
+        const int L = kc.used;
+        if (!nf::backend::active_backend ().kv_decode_attention (kc.device.p, Q.data (), kc.raw_f32_K (), kc.raw_f32_V (), L, cap, dkv, kc.low_write, nh,
+                                                                 nkv, dh, 0.2f, out.data ())) {
+            handled = false;
+            return;
+        }
+        kc.low_write = kc.used;
+        for (int h = 0; h < nh; ++h)
+            AttentionBlock::flash_attn_head_strided (Q.data () + h * dh, nh * dh, kc.raw_f32_K () + (h / 2) * dh, dkv, kc.raw_f32_V () + (h / 2) * dh, dkv,
+                                                     ref.data () + h * dh, nh * dh, 1, L, dh, 0.2f, true);
+        float d = 0.f;
+        for (size_t i = 0; i < out.size (); ++i) d = std::max (d, std::fabs (out[i] - ref[i]));
+        if (!(d < 1e-4f)) std::cout << "  context " << L << ": max difference " << d << "\n";
+        CHECK (d < 1e-4f);
+    };
+    for (int n : {1, 30, 1, 1, 200}) { add (n); if (handled) check (); }   // around the 32-key segment edges
+    if (!handled) {
+        std::cout << "  (backend has no device KV attention: skipping)\n";
+        nf::backend::BackendRegistry::instance ().set_cpu ();
+        return;
+    }
+    kc.truncate (50); add (7); check ();           // rewind, then different rows at the same positions
+    add (1500); check ();                          // device buffers must grow
+    kc.truncate (10); add (1); add (1); check ();  // two appends between two calls
+    kc.truncate (5); check ();                     // rewind without a new row
+    add (3); check ();
+    kc.reset (); add (3); check ();
+    KVCache copy = kc;
+    CHECK (!copy.device.p);                        // a copy never shares device rows
+    nf::backend::BackendRegistry::instance ().set_cpu ();
+}
+
+// The same through the model: cached decoding with NF_GPU_KV_ATTN=1 gives the CPU backend's logits.
+void test_gpu_cached_decode_device_kv () {
+    set_env_var ("NF_GPU_KV_ATTN", "1");
+    set_env_var ("NF_GPU_KV_MIN_CTX", "1");
+    test_gpu_cached_decode_custom_scale ();
+    set_env_var ("NF_GPU_KV_ATTN", "0");
+}
+
+
 
 void test_gpu_routing_falls_back_on_cpu_backend () {
     // Explicitly on CpuBackend: compute:: calls must be indistinguishable
@@ -716,6 +787,8 @@ int main () {
     RUN (test_gpu_routing_falls_back_on_cpu_backend);
     RUN (test_gpu_routing_matches_cpu);
     RUN (test_gpu_cached_decode_custom_scale);
+    RUN (test_device_kv_attention_tracks_the_cache);
+    RUN (test_gpu_cached_decode_device_kv);
 #endif
 
     std::cout << "Results: " << g_pass << " passed, " << g_fail << " failed\n"

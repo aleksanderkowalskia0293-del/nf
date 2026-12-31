@@ -35,6 +35,7 @@
 #endif
 #if defined(NF_USE_OPENCL)
 #  include "opencl_packed_gemm.hpp"
+#  include "opencl_kv_attention.hpp"
 #endif
 
 #if defined(NF_USE_SYCL)
@@ -199,6 +200,22 @@ public:
             return false;
         }
     }
+#endif
+
+#if defined(NF_USE_OPENCL)
+    bool kv_decode_attention (std::shared_ptr<void>& mirror, const float* Q, const float* K, const float* V, int ctx_len, int capacity, int d_kv,
+                              int first_dirty, int n_heads, int n_kv_heads, int d_head, float scale, float* out) const override {
+        if (!available_) return false;
+        GpuOpProfile::Scope prof_scope ("kv_attention", (int64_t) ctx_len * d_kv);
+        std::lock_guard<std::mutex> lk (kv_mtx_);
+        if (!kv_attn_) {
+            if (!kernel_manager_.context () || !kernel_manager_.queue ()) return false;
+            kv_attn_ = std::make_unique<OpenCLKVAttention> (kernel_manager_.context (), kernel_manager_.queue ());
+        }
+        return kv_attn_->run (mirror, Q, K, V, ctx_len, capacity, d_kv, first_dirty, n_heads, n_kv_heads, d_head, scale, out);
+    }
+    mutable std::mutex kv_mtx_;
+    mutable std::unique_ptr<OpenCLKVAttention> kv_attn_; // destroyed before the kernel manager's context (declared after it)
 #endif
 
     bool gemm_quant_weight (Tensor const& x, Tensor const& W, Tensor& C) const override {

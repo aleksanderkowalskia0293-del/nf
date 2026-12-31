@@ -153,6 +153,19 @@ inline void dequantize_row_q8_0 (const int8_t* src, float scale, float* dst, int
 // filled left-to-right as generation proceeds (matches existing usage in
 // transformer.hpp — reset_kv_cache() / kv_caches[l].used).
 // ---------------------------------------------------------------------------
+// Holds a backend's device-resident copy of a cache. A COPIED cache starts without one, so two caches never share device rows.
+struct KVDeviceSlot {
+    std::shared_ptr<void> p;
+    KVDeviceSlot () = default;
+    KVDeviceSlot (const KVDeviceSlot&) noexcept {}
+    KVDeviceSlot& operator= (const KVDeviceSlot&) noexcept {
+        p.reset ();
+        return *this;
+    }
+    KVDeviceSlot (KVDeviceSlot&&) noexcept = default;
+    KVDeviceSlot& operator= (KVDeviceSlot&&) noexcept = default;
+};
+
 struct KVCache {
     KVCacheDType dtype{KVCacheDType::F32};
     int max_seq_len{0};
@@ -170,6 +183,8 @@ struct KVCache {
     // --- Q8_0 storage -----------------------------------------------------
     UninitVec<int8_t> K_q8, V_q8;
     UninitVec<float> K_scale, V_scale; // one scale per token row
+    mutable KVDeviceSlot device;  // device copy (F32 only), filled by IBackend::kv_decode_attention
+    mutable int low_write{0};     // lowest row written since that copy was last brought up to date
 
     KVCache () = default;
 
@@ -240,6 +255,7 @@ struct KVCache {
     void append (const float* k_src, const float* v_src, int T) {
         if (used + T > max_seq_len)
             throw std::runtime_error ("KVCache::append: exceeds max_seq_len");
+        low_write = std::min (low_write, used); // also covers rewrites after truncate() / reset()
 
         switch (dtype) {
             case KVCacheDType::F32: {
