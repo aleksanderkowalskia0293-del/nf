@@ -183,8 +183,8 @@ struct KVCache {
     // --- Q8_0 storage -----------------------------------------------------
     UninitVec<int8_t> K_q8, V_q8;
     UninitVec<float> K_scale, V_scale; // one scale per token row
-    mutable KVDeviceSlot device;  // device copy (F32 only), filled by IBackend::kv_decode_attention
-    mutable int low_write{0};     // lowest row written since that copy was last brought up to date
+    mutable KVDeviceSlot device;       // device copy (F32 only), filled by IBackend::kv_decode_attention
+    mutable int low_write{0};          // lowest row written since that copy was last brought up to date
 
     KVCache () = default;
 

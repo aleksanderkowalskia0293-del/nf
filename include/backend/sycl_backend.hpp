@@ -681,28 +681,28 @@ public:
 
     // Looks up (or uploads) the packed device copy of W. packed_mtx_ must be held and packed_ must exist.
     auto packed_entry (Tensor const& W, int N, int K) const {
-            auto it = packed_cache_.find (W.qcodes);
-            const bool hit = it != packed_cache_.end () && it->second.scales == W.qscales && it->second.w.N == N && it->second.w.K == K &&
-                             (!it->second.has_owner || !it->second.owner.expired ());
-            if (!hit) {
-                if (it != packed_cache_.end ()) {
-                    packed_->release (it->second.w);
-                    packed_cache_.erase (it);
-                }
-                for (auto i = packed_cache_.begin (); i != packed_cache_.end ();) // drop entries whose weights were freed
-                    if (i->second.has_owner && i->second.owner.expired ()) {
-                        packed_->release (i->second.w);
-                        i = packed_cache_.erase (i);
-                    }
-                    else
-                        ++i;
-                PackedEntry e;
-                e.owner = W.q_owner;
-                e.has_owner = (bool) W.q_owner;
-                e.scales = W.qscales;
-                e.w = packed_->upload (W.qdtype, W.qsfmt, W.qgroup, N, K, W.qcodes, W.qscales);
-                it = packed_cache_.emplace (W.qcodes, std::move (e)).first;
+        auto it = packed_cache_.find (W.qcodes);
+        const bool hit = it != packed_cache_.end () && it->second.scales == W.qscales && it->second.w.N == N && it->second.w.K == K &&
+                         (!it->second.has_owner || !it->second.owner.expired ());
+        if (!hit) {
+            if (it != packed_cache_.end ()) {
+                packed_->release (it->second.w);
+                packed_cache_.erase (it);
             }
+            for (auto i = packed_cache_.begin (); i != packed_cache_.end ();) // drop entries whose weights were freed
+                if (i->second.has_owner && i->second.owner.expired ()) {
+                    packed_->release (i->second.w);
+                    i = packed_cache_.erase (i);
+                }
+                else
+                    ++i;
+            PackedEntry e;
+            e.owner = W.q_owner;
+            e.has_owner = (bool) W.q_owner;
+            e.scales = W.qscales;
+            e.w = packed_->upload (W.qdtype, W.qsfmt, W.qgroup, N, K, W.qcodes, W.qscales);
+            it = packed_cache_.emplace (W.qcodes, std::move (e)).first;
+        }
         return it;
     }
 

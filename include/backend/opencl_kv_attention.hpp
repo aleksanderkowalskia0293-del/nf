@@ -11,7 +11,8 @@
 #include <memory>
 #include <string>
 
-namespace nf { namespace backend {
+namespace nf {
+namespace backend {
 
 static constexpr char KV_ATTN_SOURCE[] =
     "#define SEG 32\n"
@@ -179,4 +180,5 @@ private:
     size_t cQ_ = 0, cP_ = 0, cO_ = 0;
 };
 
-}} // namespace nf::backend
+}
+} // namespace nf::backend

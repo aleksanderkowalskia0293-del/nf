@@ -200,6 +200,8 @@ if stage model && [ -n "$MODEL" ] && [ -n "$TOK" ] && need_exe nf_cli 60_nf_cli;
     for n in 8 72; do
       step 69p_ctx2k_cpu_tok$n     -- "$(ex nf_cli)" run --model "$MP" --tok "$TOK" --prompt "$CP" --greedy --tokens $n --backend cpu
       step 69q_ctx2k_opencl_tok$n  --env NF_GPU_PACKED= --env NF_PROFILE=1 -- "$(ex nf_cli)" run --model "$MP" --tok "$TOK" --prompt "$CP" --greedy --tokens $n --backend opencl
+      # GPU attention paths (device KV cache, scaled fused kernel) are on by default on a discrete GPU: 69q above uses them; this one has them off
+      step 69t_ctx2k_opencl_no_gpu_attn_tok$n --env NF_GPU_PACKED= --env NF_GPU_KV_ATTN=0 --env NF_GPU_FUSED_ATTN=0 --env NF_PROFILE=1 -- "$(ex nf_cli)" run --model "$MP" --tok "$TOK" --prompt "$CP" --greedy --tokens $n --backend opencl
       # the same with the KV cache resident on the GPU and decode attention run there (opt-in NF_GPU_KV_ATTN=1)
       step 69r_ctx2k_opencl_devkv_tok$n --env NF_GPU_PACKED= --env NF_GPU_KV_ATTN=1 --env NF_PROFILE=1 -- "$(ex nf_cli)" run --model "$MP" --tok "$TOK" --prompt "$CP" --greedy --tokens $n --backend opencl
     done

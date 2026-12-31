@@ -75,6 +75,11 @@ struct IBackend {
     // Optional: count quantised GEMVs that SHARE the input x (q/k/v projections, SwiGLU up + gate): C[i] = x * W[i]^T. A backend that handles it
     // uploads x once and waits once for all results. Returns false (nothing written that matters) when not handled; the caller then does them one by one.
     virtual bool gemm_quant_multi (Tensor const& /*x*/, Tensor const* const* /*W*/, Tensor* const* /*C*/, int /*count*/) const { return false; }
+    // Optional: the fused attention kernel with an explicit score scale (models with a custom attention multiplier). Q: [n_h, T, d_h],
+    // K, V: [n_h, ctx_len, d_h]. Returns false when not handled.
+    virtual bool sdp_attention_scaled (Tensor const& /*Q*/, Tensor const& /*K*/, Tensor const& /*V*/, bool /*causal*/, float /*scale*/, Tensor& /*out*/) const { return false; }
+    // True where the GPU attention paths (device KV cache, scaled fused kernel) are on without being asked for: discrete GPUs, where they were measured.
+    virtual bool offload_attention_by_default () const { return false; }
     // Optional: decode attention (ONE query row) with the K/V rows resident on the device. K, V: host cache [ctx_len, d_kv]; rows from first_dirty on
     // changed since the previous call on this `mirror`. Q and out: [n_heads * d_head]. Returns false when not handled.
     virtual bool kv_decode_attention (std::shared_ptr<void>& /*mirror*/, const float* /*Q*/, const float* /*K*/, const float* /*V*/, int /*ctx_len*/, int /*capacity*/,

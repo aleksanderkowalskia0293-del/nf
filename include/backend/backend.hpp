@@ -138,29 +138,29 @@ public:
 #if defined(NF_USE_OPENCL)
     // Looks up (or uploads) the packed device copy of W. packed_mtx_ must be held and packed_ must exist.
     auto packed_entry (Tensor const& W, int N, int K) const {
-            auto it = packed_cache_.find (W.qcodes);
-            const bool hit = it != packed_cache_.end () && it->second.scales == W.qscales && it->second.w.N == N && it->second.w.K == K &&
-                             (!it->second.has_owner || !it->second.owner.expired ());
-            if (!hit) {
-                if (it != packed_cache_.end ()) {
-                    packed_->release (it->second.w);
-                    packed_cache_.erase (it);
-                }
-                for (auto i = packed_cache_.begin (); i != packed_cache_.end ();) // drop entries whose weights were freed
-                    if (i->second.has_owner && i->second.owner.expired ()) {
-                        packed_->release (i->second.w);
-                        i = packed_cache_.erase (i);
-                    }
-                    else
-                        ++i;
-                PackedEntry e;
-                e.owner = W.q_owner;
-                e.has_owner = (bool) W.q_owner;
-                e.codes = W.qcodes;
-                e.scales = W.qscales;
-                e.w = packed_->upload (W.qdtype, W.qsfmt, W.qgroup, N, K, W.qcodes, W.qscales);
-                it = packed_cache_.emplace (W.qcodes, std::move (e)).first;
+        auto it = packed_cache_.find (W.qcodes);
+        const bool hit = it != packed_cache_.end () && it->second.scales == W.qscales && it->second.w.N == N && it->second.w.K == K &&
+                         (!it->second.has_owner || !it->second.owner.expired ());
+        if (!hit) {
+            if (it != packed_cache_.end ()) {
+                packed_->release (it->second.w);
+                packed_cache_.erase (it);
             }
+            for (auto i = packed_cache_.begin (); i != packed_cache_.end ();) // drop entries whose weights were freed
+                if (i->second.has_owner && i->second.owner.expired ()) {
+                    packed_->release (i->second.w);
+                    i = packed_cache_.erase (i);
+                }
+                else
+                    ++i;
+            PackedEntry e;
+            e.owner = W.q_owner;
+            e.has_owner = (bool) W.q_owner;
+            e.codes = W.qcodes;
+            e.scales = W.qscales;
+            e.w = packed_->upload (W.qdtype, W.qsfmt, W.qgroup, N, K, W.qcodes, W.qscales);
+            it = packed_cache_.emplace (W.qcodes, std::move (e)).first;
+        }
         return it;
     }
 
@@ -203,6 +203,24 @@ public:
 #endif
 
 #if defined(NF_USE_OPENCL)
+    bool sdp_attention_scaled (Tensor const& Q, Tensor const& K, Tensor const& V, bool causal, float scale, Tensor& out) const override {
+        if (!available_) return false;
+        GpuOpProfile::Scope prof_scope ("attention_scaled", K.numel ());
+        return dispatch_attention (Q, K, V, causal, out, scale);
+    }
+    // Measured on a discrete GPU only (Tesla T4: decode at 1900 context 0.063 -> 0.013 s per token with the device KV cache). On an integrated GPU,
+    // which shares memory with the CPU, it is unmeasured: opt in with NF_GPU_KV_ATTN=1 / NF_GPU_FUSED_ATTN=1.
+    bool offload_attention_by_default () const override {
+        static const bool discrete = [this] {
+            cl_device_id d = available_ ? kernel_manager_.device () : nullptr;
+            cl_device_type type = 0;
+            cl_bool unified = CL_TRUE;
+            if (!d || clGetDeviceInfo (d, CL_DEVICE_TYPE, sizeof (type), &type, nullptr) != CL_SUCCESS) return false;
+            if (clGetDeviceInfo (d, CL_DEVICE_HOST_UNIFIED_MEMORY, sizeof (unified), &unified, nullptr) != CL_SUCCESS) return false;
+            return (type & CL_DEVICE_TYPE_GPU) != 0 && unified == CL_FALSE;
+        }();
+        return discrete;
+    }
     bool kv_decode_attention (std::shared_ptr<void>& mirror, const float* Q, const float* K, const float* V, int ctx_len, int capacity, int d_kv,
                               int first_dirty, int n_heads, int n_kv_heads, int d_head, float scale, float* out) const override {
         if (!available_) return false;
@@ -825,7 +843,7 @@ private:
     // scores), matching ops::sdp_attention's batched-path result shape
     // [n_h, T, d_h].
     bool dispatch_attention (Tensor const& Q, Tensor const& K, Tensor const& V,
-                             bool causal, Tensor& out) const {
+                             bool causal, Tensor& out, float custom_scale = 0.f) const {
         if (Q.ndim () != 3 || K.ndim () != 3 || V.ndim () != 3) return false;
         int n_h = Q.dim (0);
         int T = Q.dim (1);
@@ -861,7 +879,7 @@ private:
             return false;
         }
 
-        float scale = 1.0f / std::sqrt (static_cast<float> (d_h));
+        float scale = custom_scale != 0.f ? custom_scale : 1.0f / std::sqrt (static_cast<float> (d_h));
         int causal_i = causal ? 1 : 0;
         // Kernel signature: flash_attention(n_h, T, ctx_len, d_h, scale, causal, Q, K, V, out)
         clSetKernelArg (k, 0, sizeof (int), &n_h);

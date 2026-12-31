@@ -625,7 +625,7 @@ void test_gpu_cached_decode_custom_scale () {
     };
     nf::backend::BackendRegistry::instance ().set_cpu ();
     const std::vector<float> a = run ();
-    {   // the cached decode (query heads packed per K/V head) must agree with one full forward of the same ids (head by head, no packing)
+    { // the cached decode (query heads packed per K/V head) must agree with one full forward of the same ids (head by head, no packing)
         TransformerModel m;
         m.init (cfg);
         m.wm = WeightMap::random_init (cfg);
@@ -650,11 +650,11 @@ void test_gpu_cached_decode_custom_scale () {
 }
 
 static void set_env_var (const char* name, const char* value) {
-#if defined(_WIN32)
+#  if defined(_WIN32)
     _putenv_s (name, value);
-#else
+#  else
     setenv (name, value, 1);
-#endif
+#  endif
 }
 
 // The device-resident KV copy must follow the cache through appends, rewinds, reset() and buffer growth, and match the CPU attention kernel.
@@ -693,20 +693,69 @@ void test_device_kv_attention_tracks_the_cache () {
         if (!(d < 1e-4f)) std::cout << "  context " << L << ": max difference " << d << "\n";
         CHECK (d < 1e-4f);
     };
-    for (int n : {1, 30, 1, 1, 200}) { add (n); if (handled) check (); }   // around the 32-key segment edges
+    for (int n : {1, 30, 1, 1, 200}) {
+        add (n);
+        if (handled) check ();
+    } // around the 32-key segment edges
     if (!handled) {
         std::cout << "  (backend has no device KV attention: skipping)\n";
         nf::backend::BackendRegistry::instance ().set_cpu ();
         return;
     }
-    kc.truncate (50); add (7); check ();           // rewind, then different rows at the same positions
-    add (1500); check ();                          // device buffers must grow
-    kc.truncate (10); add (1); add (1); check ();  // two appends between two calls
-    kc.truncate (5); check ();                     // rewind without a new row
-    add (3); check ();
-    kc.reset (); add (3); check ();
+    kc.truncate (50);
+    add (7);
+    check (); // rewind, then different rows at the same positions
+    add (1500);
+    check (); // device buffers must grow
+    kc.truncate (10);
+    add (1);
+    add (1);
+    check (); // two appends between two calls
+    kc.truncate (5);
+    check (); // rewind without a new row
+    add (3);
+    check ();
+    kc.reset ();
+    add (3);
+    check ();
     KVCache copy = kc;
-    CHECK (!copy.device.p);                        // a copy never shares device rows
+    CHECK (!copy.device.p); // a copy never shares device rows
+    nf::backend::BackendRegistry::instance ().set_cpu ();
+}
+
+// The fused GPU kernel with a custom scale must match the CPU kernel (prompt processing of custom-scale models goes through it).
+void test_fused_attention_with_custom_scale () {
+    if (!(nf::backend::BackendRegistry::instance ().try_sycl () || nf::backend::BackendRegistry::instance ().try_opencl ())) {
+        std::cout << "  (no SYCL/OpenCL device: skipping)\n";
+        nf::backend::BackendRegistry::instance ().set_cpu ();
+        return;
+    }
+    std::mt19937 rng (23);
+    std::uniform_real_distribution<float> u (-1.f, 1.f);
+    const int nh = 4;
+    for (int dh : {16, 64})
+        for (int T : {1, 5, 70})
+            for (int extra : {0, 3, 200}) // ctx = T + extra: with and without earlier (cached) positions, across 64-key tiles
+                for (bool causal : {true, false}) {
+                    const int ctx = T + extra;
+                    Tensor Q = Tensor::uninit (Shape{nh, T, dh}), K = Tensor::uninit (Shape{nh, ctx, dh}), V = Tensor::uninit (Shape{nh, ctx, dh}), out;
+                    for (Tensor* t : {&Q, &K, &V})
+                        for (int64_t i = 0; i < t->numel (); ++i) t->data_ptr ()[i] = u (rng);
+                    if (!nf::backend::active_backend ().sdp_attention_scaled (Q, K, V, causal, 0.3f, out)) {
+                        std::cout << "  (backend has no scaled fused attention: skipping)\n";
+                        nf::backend::BackendRegistry::instance ().set_cpu ();
+                        return;
+                    }
+                    std::vector<float> ref ((size_t) nh * T * dh);
+                    for (int h = 0; h < nh; ++h)
+                        AttentionBlock::flash_attn_head_strided (Q.data_ptr () + (size_t) h * T * dh, dh, K.data_ptr () + (size_t) h * ctx * dh, dh,
+                                                                 V.data_ptr () + (size_t) h * ctx * dh, dh, ref.data () + (size_t) h * T * dh, dh,
+                                                                 T, ctx, dh, 0.3f, causal);
+                    float d = 0.f;
+                    for (size_t i = 0; i < ref.size (); ++i) d = std::max (d, std::fabs (ref[i] - out.data_ptr ()[i]));
+                    if (!(d < 1e-4f)) std::cout << "  dh " << dh << " T " << T << " ctx " << ctx << " causal " << causal << ": " << d << "\n";
+                    CHECK (d < 1e-4f);
+                }
     nf::backend::BackendRegistry::instance ().set_cpu ();
 }
 
@@ -717,7 +766,6 @@ void test_gpu_cached_decode_device_kv () {
     test_gpu_cached_decode_custom_scale ();
     set_env_var ("NF_GPU_KV_ATTN", "0");
 }
-
 
 
 void test_gpu_routing_falls_back_on_cpu_backend () {
@@ -788,6 +836,7 @@ int main () {
     RUN (test_gpu_routing_matches_cpu);
     RUN (test_gpu_cached_decode_custom_scale);
     RUN (test_device_kv_attention_tracks_the_cache);
+    RUN (test_fused_attention_with_custom_scale);
     RUN (test_gpu_cached_decode_device_kv);
 #endif
 

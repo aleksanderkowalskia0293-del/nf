@@ -628,15 +628,14 @@ private:
         return out;
     }
 
-        // With a custom scale the fused GPU kernel cannot be used and the GPU path below issues THREE round trips per head (GEMM, softmax, GEMM).
-        // At decode (T = 1) each is a tiny matrix: a Tesla T4 run of 200 tokens spent 17 of 24 s in these 270,000 calls (NF_PROFILE, 20261224),
-        // ~75 us each against ~1 us of arithmetic. So small attention goes to the CPU path (the same one the CPU backend uses).
-        // NF_GPU_ATTN_MIN_WORK = minimum n_heads * T * ctx_len * d_head to use the GPU per-head path (default 2^24; 0 = always GPU, old behaviour).
-    // Decode attention on the GPU against a device-resident KV cache. OPT-IN: NF_GPU_KV_ATTN=1, from NF_GPU_KV_MIN_CTX tokens of context
+    // With a custom scale the fused GPU kernel cannot be used and the GPU path below issues THREE round trips per head (GEMM, softmax, GEMM).
+    // At decode (T = 1) each is a tiny matrix: a Tesla T4 run of 200 tokens spent 17 of 24 s in these 270,000 calls (NF_PROFILE, 20261224),
+    // ~75 us each against ~1 us of arithmetic. So small attention goes to the CPU path (the same one the CPU backend uses).
+    // NF_GPU_ATTN_MIN_WORK = minimum n_heads * T * ctx_len * d_head to use the GPU per-head path (default 2^24; 0 = always GPU, old behaviour).
+    // Decode attention on the GPU against a device-resident KV cache (NF_GPU_KV_ATTN, see offload_attention), from NF_GPU_KV_MIN_CTX tokens of context
     // (default 512; below that the CPU path is expected to be cheaper than a round trip per layer). F32 cache, one query row.
     bool device_kv_attention (Tensor const& Q, Tensor const& K_ctx, Tensor const& V_ctx, KVCache* cache, int T, int ctx_len, Tensor& merged) const {
-        const char* on = std::getenv ("NF_GPU_KV_ATTN"); // read per call: cheap next to a layer, and tests can switch it
-        if (!on || on[0] != '1' || !cache || T != 1 || !cache->has_raw_f32 () || !compute::gpu_active ()) return false;
+        if (!cache || T != 1 || !cache->has_raw_f32 () || !compute::gpu_active () || !offload_attention ("NF_GPU_KV_ATTN")) return false;
         const char* mc = std::getenv ("NF_GPU_KV_MIN_CTX");
         if (ctx_len < (mc ? std::atoi (mc) : 512)) return false;
         const float scale = attention_multiplier != 0.0f ? attention_multiplier : 1.f / std::sqrt ((float) d_head);
@@ -648,6 +647,12 @@ private:
         cache->low_write = cache->used;
         merged = std::move (out);
         return true;
+    }
+
+    // env = 1 / 0 forces a GPU attention path on or off; unset = the backend's default (on for discrete GPUs). Read per call so tests can switch it.
+    static bool offload_attention (const char* env) {
+        const char* v = std::getenv (env);
+        return v ? v[0] == '1' : nf::backend::active_backend ().offload_attention_by_default ();
     }
 
     bool gpu_attention_wanted (int T, int ctx_len) const {
@@ -704,6 +709,11 @@ private:
                 // returning something other than [n_h,T,d_h]) falls through
                 // to the explicit gemm-based path rather than propagating a
                 // shape mismatch to the caller.
+            }
+            else if (offload_attention ("NF_GPU_FUSED_ATTN")) {
+                // Custom scale: the same fused kernel with that scale, one launch per layer instead of three GPU calls per head.
+                Tensor out;
+                if (nf::backend::active_backend ().sdp_attention_scaled (Q, K, V, causal, attention_multiplier, out)) return out;
             }
 
             // GPU backends (sycl_backend.hpp / OpenCLBackend's dispatch_*)
